@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/dpup/prefab/errors"
@@ -75,7 +76,7 @@ func (s *impl) Login(ctx context.Context, in *LoginRequest) (*LoginResponse, err
 
 		if resp != nil && resp.RedirectUri != "" {
 			// Send a 302 redirect.
-			logging.Infow(ctx, "Sending redirect", "redirectUri", resp.RedirectUri)
+			logging.Infow(ctx, "Sending redirect", "redirectUri", redirectForLog(resp.RedirectUri))
 			if e := serverutil.SendStatusCode(ctx, http.StatusFound); e != nil {
 				logging.Errorw(ctx, "auth: failed to send status code", "error", e)
 			}
@@ -322,4 +323,16 @@ func (s *impl) logDelegation(ctx context.Context, adminIdentity, assumedIdentity
 		"assumed_session", assumedIdentity.SessionID,
 		"reason", reason,
 	)
+}
+
+// redirectForLog reduces a redirect target to scheme, host and path. The query
+// and fragment are where providers put things that should not be kept in logs:
+// an OAuth state and PKCE challenge on the way to the provider, a token or
+// code on the way back.
+func redirectForLog(target string) string {
+	u, err := url.Parse(target)
+	if err != nil {
+		return "[unparseable]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }

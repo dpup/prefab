@@ -181,3 +181,19 @@ func TestIdentity_Unauthenticated(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNotFound)
 }
+
+func TestRedirectForLog(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://accounts.google.com/o/oauth2/auth?client_id=x&state=SECRET&code_challenge=SECRET": "https://accounts.google.com/o/oauth2/auth",
+		"https://app.example.com/done?token=SECRET#frag=SECRET":                                    "https://app.example.com/done",
+		"https://user:SECRET@app.example.com/x":                                                    "https://app.example.com/x",
+		"/dashboard?token=SECRET":                                                                  "/dashboard",
+		"/dashboard":                                                                               "/dashboard",
+		"":                                                                                         "",
+		"http://bad host/?state=SECRET":                                                            "[unparseable]",
+	} {
+		got := redirectForLog(in)
+		assert.Equal(t, want, got, in)
+		assert.NotContains(t, got, "SECRET", in)
+	}
+}

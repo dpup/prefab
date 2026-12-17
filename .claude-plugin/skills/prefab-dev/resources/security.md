@@ -40,6 +40,15 @@ can call `prefab.CSRFCookieName(ctx)`.
   gateway response that sets a cookie is sent with `Cache-Control: no-store`. Use `serverutil.SendNoStore(ctx)` (GRPC) or
   `serverutil.SetNoStore(w)` (HTTP) for your own user-specific responses.
 
+Google server-side login is bound to the browser that started it by a 5 minute
+`HttpOnly` cookie (`__Host-pf-google-oauth`, or `pf-google-oauth` on
+http://localhost) that also holds the PKCE verifier. When starting the login
+with `fetch`, pass `credentials: 'include'` so the cookie is stored; only the
+most recently started login per browser can complete (another site can cancel
+a login in progress by making the browser start a new one; it cannot do more
+than that). Send a Google `idtoken` with `POST`, never `GET`: over HTTP anything
+but a plain `POST` is rejected.
+
 ```yaml
 # Behind a TLS-terminating proxy
 address: https://app.example.com
