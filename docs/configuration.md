@@ -533,7 +533,18 @@ server:
     hstsExpiration: 31536000s
     hstsIncludeSubdomains: true
     hstsPreload: true
+
+    # Cookie security. Leave unset when `address` is an https URL or the
+    # server terminates TLS itself. Set true behind a TLS-terminating proxy
+    # when `address` is not https; set false only for plain-http deployments.
+    # secureCookies: true
 ```
+
+`address` matters for cookies: with an `https://` address cookies are `Secure`
+and use the `__Host-` name prefix. An `http://` address yields non-`Secure`
+cookies only for localhost; for any other host cookies are `Secure` (with a
+startup warning) unless `server.security.secureCookies` is set explicitly. See
+[Security: Cookies](security.md#cookies).
 
 ### Authentication Configuration
 
@@ -574,6 +585,8 @@ When you call `prefab.New()`, the following validations are performed:
 - **server.maxMsgSizeBytes**: Must be positive if set
 - **server.security.hstsExpiration**: Must be positive if set
 - **server.security.corsMaxAge**: Must be non-negative if set
+- **server.security.secureCookies**: Must be a boolean (`true`/`false`) if set (an
+  empty value counts as unset)
 - **auth.expiration**: Must be positive if set
 
 If any validation fails, the server will panic with a clear error message:

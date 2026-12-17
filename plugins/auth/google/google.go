@@ -315,6 +315,11 @@ func (p *GooglePlugin) redirectToGoogle(ctx context.Context, dest string, state 
 // keeps the code clean.
 func (p *GooglePlugin) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	// The request URL holds an authorization code and the response redirects it
+	// onwards, so neither may be cached.
+	serverutil.SetNoStore(w)
+
 	code := r.URL.Query().Get("code")
 	rawState := r.URL.Query().Get("state")
 

@@ -47,7 +47,114 @@ Prefab implements CSRF protection in two ways:
    </form>
    ```
 
-   The token can be requested from `/api/meta/config` or found in the `pf-ct` cookie.
+   Request the token from `/api/meta/config`. It is also stored in a cookie,
+   named `__Host-pf-ct` on HTTPS deployments and `pf-ct` on http://localhost
+   (see [Cookies](#cookies)); the endpoint works the same in both.
+
+## Cookies
+
+Prefab issues two cookies: the identity cookie (session) and the CSRF cookie.
+
+| Cookie   | HTTPS deployment | http://localhost | Attributes                                 |
+| -------- | ---------------- | ---------------- | ------------------------------------------ |
+| Identity | `__Host-pf-id`   | `pf-id`          | `HttpOnly`, `SameSite=Lax`, `Path=/`       |
+| CSRF     | `__Host-pf-ct`   | `pf-ct`          | readable by JS, `SameSite=Lax`, `Path=/`   |
+
+Neither cookie ever has a `Domain` attribute.
+
+### When cookies are Secure
+
+Cookies are `Secure`, and use the `__Host-` names, when any of these is true:
+
+- `address` is an `https://` URL,
+- the server terminates TLS itself (`server.tls.*` / `prefab.WithTLS`),
+- `server.security.secureCookies: true` is set (or `prefab.WithSecureCookies(true)`,
+  or `PF__SERVER__SECURITY__SECURE_COOKIES=true`),
+- `address` is anything else that is not an `http://` URL for a loopback host,
+  such as `http://app.example.com` or `http://10.0.0.5:8000` (see below),
+- `address` is a localhost URL but the request carries `X-Forwarded-Proto: https`
+  (a safety net for a proxy in front of a server whose `address` was never set;
+  prefab logs a warning, fix the `address`).
+
+Cookies are not `Secure` only when `address` is an `http://` URL for a loopback
+host (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), which is the
+development default, or when `server.security.secureCookies: false` is set
+(which logs a warning at startup).
+
+For an `http://` address on a host that is not loopback, with no TLS and no
+explicit setting, prefab cannot tell a TLS-terminating proxy from a plain-http
+deployment. It fails closed: cookies are `Secure`, and a warning at startup
+names `server.security.secureCookies`. If the service really is reached over
+plain http, browsers will not store those cookies and nobody can sign in until
+you set `server.security.secureCookies: false`. The server never refuses to
+start because of this; the only cookie setting that stops it is a
+`secureCookies` value that is not a boolean.
+
+One mistake is not caught by configuration alone: a production deployment
+behind a TLS-terminating proxy whose `address` was left at the
+`http://localhost:8000` default. If the proxy sends `X-Forwarded-Proto: https`,
+cookies are `Secure` as described above. If it does not, **cookies are issued
+without `Secure`**. Prefab logs a warning, once per server, when a request to
+such a server has a `Host` or `X-Forwarded-Host` that is not loopback or carries
+any `X-Forwarded-*` or `Forwarded` header, but it does not change the cookie.
+Always set `address` to the public URL in production.
+
+```yaml
+# Behind a TLS-terminating proxy or load balancer: set the public URL.
+address: https://app.example.com
+
+# Or, if `address` cannot be https, say so explicitly:
+server:
+  security:
+    secureCookies: true
+```
+
+`secureCookies: false` is for services that browsers really reach over plain
+http. Never set it on a deployment that is served over HTTPS.
+
+### The `__Host-` prefix
+
+Browsers only accept a `__Host-` cookie when it is `Secure`, has `Path=/` and has
+no `Domain`, so it can only have been set by the exact host over HTTPS. Without
+the prefix, any sibling subdomain (or a plain-http page on the same host) can
+set `pf-id` for the parent domain and plant a session of its choosing ("cookie
+tossing"). For that reason a secure deployment reads only the `__Host-` names;
+a cookie called `pf-id` or `pf-ct` is ignored there.
+
+Client code does not need the cookie names: request the CSRF token from
+`/api/meta/config` and send credentials with `credentials: "include"`. Server
+code can use `auth.IdentityCookieName(ctx)` and `prefab.CSRFCookieName(ctx)`.
+
+### SameSite
+
+Both cookies are `SameSite=Lax`.
+
+- The identity cookie cannot be `Strict`: magic-link and Google logins end with
+  a redirect that started on another site (the mail client, accounts.google.com).
+  Browsers do not send `Strict` cookies on such a redirect chain, so the user
+  would land on the application signed out, as would anyone following a link to
+  it. `Lax` keeps the cookie off cross-site POSTs, fetches and iframes, but a
+  cross-site top-level `GET` navigation does carry the session, so `GET`
+  endpoints must not change state.
+- The CSRF cookie gains nothing from `Strict`: it is only checked together with
+  the `csrf-token` request parameter, which another site cannot know, and `Lax`
+  already keeps it off cross-site POSTs. `Strict` would withhold it when a user
+  arrives from another site, causing a new token to be issued on that
+  navigation and invalidating the one held by the user's other tabs.
+
+### Caching
+
+Every response from the auth service (`/api/auth/login`, `/api/auth/logout`,
+`/api/auth/me`, `/api/auth/assume`), the CSRF token endpoint (`/api/meta/config`)
+and login provider callbacks is sent with `Cache-Control: no-store` and
+`Pragma: no-cache`, including redirects and errors. The gateway forces these
+headers onto every response under `/api/auth/` and `/api/meta/`, so they are
+also present on responses produced before a handler runs: a CSRF rejection, a
+malformed request body, an unknown path or an unsupported method. In addition,
+any other gateway (`/api/...`) response that sets a cookie is forced to
+`no-store`. To mark your
+own responses, call `serverutil.SendNoStore(ctx)` from a GRPC handler or
+`serverutil.SetNoStore(w)` from an HTTP handler.
 
 ## Security Headers
 
@@ -119,7 +226,9 @@ When using authentication plugins, follow these security practices:
    )
    ```
 
-4. **Use HTTPS in production** to protect tokens and cookies.
+4. **Use HTTPS in production** to protect tokens and cookies, and set `address`
+   to the public `https://` URL so cookies are issued `Secure` with the
+   `__Host-` prefix (see [Cookies](#cookies)).
 
 5. **Allowlist redirect targets on other origins.** The `redirect_uri` accepted
    by login and logout must be a path on the server (`/dashboard`) or an

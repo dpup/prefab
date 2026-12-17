@@ -243,7 +243,7 @@ When a request arrives, the auth plugin walks a chain of identity extractors and
 
 1. **`Authorization: Bearer <opaque-token>`** — resolved by the OAuth plugin. If the token is valid, the request is authenticated as the OAuth subject and the scopes are exposed via `oauth.HasScope`, `oauth.OAuthScopesFromContext`, etc. **If the bearer is unknown or expired, the request is rejected with 401 — the server does not fall back to cookie authentication.** This prevents a revoked OAuth token from silently being treated as unauthenticated.
 2. **`Authorization: Bearer <jwt>`** — resolved by the auth plugin's JWT header extractor.
-3. **`Cookie: pf-id=<jwt>`** — resolved by the auth plugin's cookie extractor.
+3. **`Cookie: __Host-pf-id=<jwt>`** (`pf-id` on http://localhost) — resolved by the auth plugin's cookie extractor.
 
 Net: a request with both a cookie and a Bearer is authenticated by the Bearer. Only requests with no Bearer fall back to the cookie.
 

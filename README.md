@@ -151,6 +151,12 @@ Clients can access identity information through the `auth.Identity()` RPC or the
 
 Authentication can be performed through bearer tokens or cookies.
 
+The identity cookie is `HttpOnly`, `SameSite=Lax` and, on any HTTPS deployment,
+`Secure` and named `__Host-pf-id` (plain `pf-id` only on http://localhost). See
+[Cookies](docs/security.md#cookies) for how `Secure` is decided and when to set
+`server.security.secureCookies`. All auth responses are sent with
+`Cache-Control: no-store`.
+
 Importantly, the authentication plugins make an authenticated identity available,
 however, it does not handle authorization. That must be handled by application
 code.
@@ -290,10 +296,13 @@ For the double-submit method, the CSRF Token can be requested from the
 endpoint will extend the expiration. The token should be passed to the server in
 a `csrf-token` query param.
 
-The token can also be found in the `pf-ct` cookie. If you are using the cookie
-instead of requesting the token from the config endpoint then your server code
-will need to call `prefab.SendCSRFToken(ctx, signingKey)` at somepoint in the
-user journey to ensure the cookie is set.
+The token can also be read from its cookie, which is named `__Host-pf-ct` when
+cookies are Secure (any HTTPS deployment) and `pf-ct` on plain-http localhost.
+Prefer the config endpoint, which works the same in both. If you are using the
+cookie instead of requesting the token from the config endpoint then your server
+code will need to call `prefab.SendCSRFToken(ctx, signingKey)` at somepoint in
+the user journey to ensure the cookie is set. Server code can get the name from
+`prefab.CSRFCookieName(ctx)`.
 
 Example XHR:
 

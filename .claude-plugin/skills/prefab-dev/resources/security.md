@@ -14,6 +14,41 @@ rpc CreateResource(Request) returns (Response) {
 }
 ```
 
+Clients get the CSRF token from `/api/meta/config`. The token cookie is named
+`__Host-pf-ct` on HTTPS deployments and `pf-ct` on http://localhost; server code
+can call `prefab.CSRFCookieName(ctx)`.
+
+## Cookies
+
+- Identity cookie: `__Host-pf-id` (HTTPS) / `pf-id` (http://localhost), `HttpOnly`, `SameSite=Lax`.
+- CSRF cookie: `__Host-pf-ct` (HTTPS) / `pf-ct` (http://localhost), `SameSite=Lax`.
+- Cookies are `Secure` with the `__Host-` prefix when `address` is `https://`, the
+  server terminates TLS itself, or `server.security.secureCookies: true` is set.
+  They are non-Secure only for an `http://localhost`-style `address` or an explicit
+  `server.security.secureCookies: false`.
+- Any other setup (e.g. `address: http://app.example.com` without TLS) fails
+  closed: cookies are `Secure` and a startup warning names
+  `server.security.secureCookies`. Browsers do not store them over plain http, so
+  set `address` to the public https URL, or set `secureCookies` explicitly.
+- `address` left at the localhost default behind a proxy that does not send
+  `X-Forwarded-Proto: https` still yields non-Secure cookies (prefab only logs a
+  warning). Always set `address` in production.
+- A secure deployment ignores cookies with the un-prefixed names (cookie-tossing defense).
+- Never read cookie names as string literals in server code: use
+  `auth.IdentityCookieName(ctx)` / `prefab.CSRFCookieName(ctx)`.
+- Everything under `/api/auth/` and `/api/meta/` (errors included) and any other
+  gateway response that sets a cookie is sent with `Cache-Control: no-store`. Use `serverutil.SendNoStore(ctx)` (GRPC) or
+  `serverutil.SetNoStore(w)` (HTTP) for your own user-specific responses.
+
+```yaml
+# Behind a TLS-terminating proxy
+address: https://app.example.com
+# or, when address cannot be https:
+server:
+  security:
+    secureCookies: true
+```
+
 ## Authentication Security
 
 - Use strong signing keys (minimum 256 bits)

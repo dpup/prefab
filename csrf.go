@@ -23,7 +23,8 @@ const (
 	// See https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#employing-custom-request-headers-for-ajaxapi
 	csrfHeader = "x-csrf-protection"
 
-	// Cookie name used for storing the CSRF token.
+	// Base name of the cookie used for storing the CSRF token. On the wire the
+	// name is "__Host-pf-ct" whenever the cookie is Secure, see CSRFCookieName.
 	csrfCookie = "pf-ct"
 
 	// Query param and metadata key used for double-submit cookie pattern.
@@ -37,7 +38,12 @@ const (
 )
 
 // SendCSRFToken sends a CSRF token in the response cookies and returns the
-// value for use in the response body.
+// value for use in the response body. The response is marked uncacheable by
+// the gateway because it sets a cookie.
+//
+// The cookie is named by CSRFCookieName: "__Host-pf-ct" when cookies are
+// Secure, which stops a sibling subdomain or a plain-http page from planting
+// a token of its own, and "pf-ct" for plain-http local development.
 func SendCSRFToken(ctx context.Context, signingKey []byte) string {
 	ct := csrfTokenFromCookie(ctx)
 	if ct == "" {
@@ -45,12 +51,20 @@ func SendCSRFToken(ctx context.Context, signingKey []byte) string {
 	}
 
 	// Resend the cookie so we can push out expiration.
-	isSecure := strings.HasPrefix(serverutil.AddressFromContext(ctx), "https")
+	//
+	// SameSite stays Lax rather than Strict. Strict would add nothing: the
+	// cookie is only checked on requests that also carry the token as a
+	// parameter, which a cross-site attacker cannot know, and Lax already keeps
+	// it off cross-site POSTs. Strict would however withhold the cookie when a
+	// user arrives from another site, so this function would mint a new token on
+	// that navigation and invalidate the one held by the user's other tabs.
+	//
+	// Path must be "/" and Domain must stay unset for the __Host- prefix.
 	err := serverutil.SendCookie(ctx, &http.Cookie{
-		Name:     csrfCookie,
+		Name:     CSRFCookieName(ctx),
 		Value:    ct,
 		Path:     "/",
-		Secure:   isSecure,
+		Secure:   serverutil.SecureCookies(ctx),
 		HttpOnly: false, // Per OWASP recommendation.
 		Expires:  time.Now().Add(csrfExpiration),
 		SameSite: http.SameSiteLaxMode,
@@ -93,7 +107,9 @@ func VerifyCSRF(ctx context.Context, signingKey []byte) error {
 
 func csrfTokenFromCookie(ctx context.Context) string {
 	cookies := serverutil.CookiesFromIncomingContext(ctx)
-	c, ok := cookies[csrfCookie]
+	// Only the name that matches this deployment is read. Accepting the plain
+	// name on a secure deployment would let a sibling subdomain plant a token.
+	c, ok := cookies[CSRFCookieName(ctx)]
 	if !ok {
 		return ""
 	}
