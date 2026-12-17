@@ -1,6 +1,7 @@
 package google
 
 import (
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,10 @@ import (
 
 const (
 	stateExpiration = time.Minute * 5
+
+	// stateKeyInfo is the HKDF context label that binds the derived key to this
+	// one purpose. Changing it invalidates any state parameters in flight.
+	stateKeyInfo = "prefab google oauth state v1"
 )
 
 // Wraps client state with extra information needed by the server side flow.
@@ -36,12 +41,31 @@ func (p *GooglePlugin) newOauthState(code string, redirectUri string) *oauthStat
 		TimeStamp:     time.Now(),
 	}
 
-	// Use the client secret to sign the state.
-	h := hmac.New(sha256.New, []byte(p.clientSecret))
-	h.Write([]byte(s.Encode()))
-	s.Signature = hex.EncodeToString(h.Sum(nil))
+	s.Signature = hex.EncodeToString(p.signState(s))
 
 	return s
+}
+
+// stateKey derives a dedicated HMAC key for signing the state parameter from
+// the Google client secret, so the secret itself is only ever used to
+// authenticate to Google.
+func (p *GooglePlugin) stateKey() []byte {
+	key, err := hkdf.Key(sha256.New, []byte(p.clientSecret), nil, stateKeyInfo, sha256.Size)
+	if err != nil {
+		// The requested length is a constant well inside the HKDF limit, so this
+		// only happens when the runtime refuses the secret itself (FIPS-only
+		// mode rejects keys shorter than 112 bits).
+		panic("google: failed to derive oauth state key: " + err.Error())
+	}
+	return key
+}
+
+// signState returns the MAC over the encoded state. The caller must ensure
+// s.Signature is empty.
+func (p *GooglePlugin) signState(s *oauthState) []byte {
+	h := hmac.New(sha256.New, p.stateKey())
+	h.Write([]byte(s.Encode()))
+	return h.Sum(nil)
 }
 
 func (p *GooglePlugin) parseState(s string) (*oauthState, error) {
@@ -67,11 +91,7 @@ func (p *GooglePlugin) parseState(s string) (*oauthState, error) {
 	}
 	state.Signature = ""
 
-	h := hmac.New(sha256.New, []byte(p.clientSecret))
-	h.Write([]byte(state.Encode()))
-	expected := h.Sum(nil)
-
-	if !hmac.Equal(actual, expected) {
+	if !hmac.Equal(actual, p.signState(&state)) {
 		return nil, errors.NewC("google: state parameter has invalid signature", codes.InvalidArgument)
 	}
 

@@ -7,6 +7,17 @@ may change between minor versions).
 
 ## [Unreleased]
 
+### Security
+
+- **Google OAuth state is signed with a derived key.** The `state` parameter was
+  HMAC-signed with the Google client secret itself. It is now signed with a
+  dedicated key derived from the secret via HKDF-SHA256 with a fixed label, so
+  the client secret has a single purpose. State parameters issued by the old
+  version do not verify on the new one and vice versa, so Google logins that
+  start on one version and finish on the other must be restarted. That covers
+  logins in flight at deploy and, in a rolling deploy, any login that crosses
+  versions until the rollout completes (#51).
+
 ### Changed
 
 - **Breaking: the minimum Go version is now 1.26** (`go 1.26.12` in `go.mod`).
