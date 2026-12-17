@@ -212,9 +212,7 @@ func TestDownloadContentType(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rr.Code)
 	assert.Equal(t, pngData(), rr.Body.Bytes())
-	// Content-Type header is set (mime type detection is platform-dependent)
-	// Just verify the header exists
-	rr.Header().Get("Content-Type") // called for coverage
+	assert.Equal(t, "image/png", rr.Header().Get("Content-Type"))
 }
 
 // errorBackend is a Backend that always fails on Save

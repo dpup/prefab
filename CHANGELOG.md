@@ -199,6 +199,10 @@ finished. More breaking changes will be added to this list before it ships.
   unannotated and ran unauthorized. It is now a startup error, and `Internal` if reached.
 - **Breaking:** **`upload.maxFiles` now limits files.** It counted distinct form field names, so any number of files sent under one field name passed. File parts are now counted individually, and the request is rejected when the limit is crossed, before the extra file's content is read.
 - **Upload limits are enforced while the request is streamed.** `upload.maxMemory` caps the whole request body (a `Content-Length` above it is refused unread), the new `upload.maxFileSize` caps each file, and a file of a disallowed type is refused after its first 512 bytes. All files are validated before any is written to the backend, so a request rejected by validation stores nothing. (A backend failure part-way through a request is not rolled back: files saved before it stay stored. Names are content hashes, so these are files the caller was allowed to store, at the paths they would have had anyway.) Uploads are no longer parsed with `ParseMultipartForm` and never use temporary files; a request with a `Content-Length` allocates about its own size.
+- **Breaking:** **Upload downloads are safe by default for every content type.** The download handler sent an empty `Content-Type` and no `Content-Disposition`, leaving the browser to guess what an uploaded file was; with `text/html` or `text/xml` in `upload.validTypes` that allowed stored XSS on the application's origin. Now only raster images (`.jpg .png .gif .webp .bmp .ico`) are served inline, with their exact type. Everything else is sent with `Content-Disposition: attachment`, and anything a browser could execute (HTML, XML/SVG, scripts, style sheets, unknown extensions) is typed `application/octet-stream`. Every download response carries `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
+- **Download content types no longer depend on the host.** The `Content-Type` and the stored file extension come from fixed tables in the upload plugin instead of the operating system's MIME database.
+- **Downloads are not publicly cacheable by default.** Responses send `Cache-Control: private, no-cache` and an `ETag`; browsers revalidate before reusing a copy and revalidation is authorized like any other request. Error responses are `no-store`.
+- The upload plugin logs a startup warning when `upload.validTypes` allows types that can carry active content (`text/html`, `text/xml`, `text/plain`, `application/octet-stream`, ...).
 
 ### Added
 
@@ -273,6 +277,8 @@ finished. More breaking changes will be added to this list before it ships.
 - authz logs a startup warning listing `WithPublicMethods` entries that match no registered
   method or service.
 - `upload.maxFileSize` config key and `upload.WithMaxFileSize`, `upload.WithMaxFiles`, `upload.WithMaxMemory` options.
+- `upload.WithDownloadCacheControl` and the `upload.downloadCacheControl` config key set the `Cache-Control` header of successful downloads (default `private, no-cache`), for applications whose files are public and can be cached long-term, e.g. `public, max-age=31536000, immutable`. Invalid values stop startup; a value that lets shared caches store files logs a warning when authz is installed.
+- `serverutil.UncompressedWriter` returns a response writer that bypasses the server's gzip compression, for handlers that serve byte ranges or strong ETags.
 
 ### Changed
 
@@ -362,6 +368,11 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** `prefab.New` panics when `upload.maxFiles` or `upload.maxMemory` is zero or negative, or `upload.maxFileSize` is negative or larger than `upload.maxMemory`. The message names the key.
 - **Breaking:** A multipart part with a non-empty `filename` is treated as a file whatever its disposition type and whether or not it has a field name; parts with `Content-Disposition: attachment; filename=...` or with no `name` were ignored before. Non-file form fields are discarded without buffering and count towards `upload.maxMemory`.
 - The upload response lists files in the order they were sent.
+- **Breaking:** Non-image downloads (PDF, text, audio, video, archives) are sent as attachments. Audio, video and fonts keep their real `Content-Type`, so embedding them still works.
+- **Breaking:** Files of non-default types are stored under a fixed extension per detected type (`text/html` is always `.html`). On hosts whose MIME database preferred another extension, re-uploading the same content now yields a different path. Existing files remain readable.
+- **Breaking:** `upload.validTypes` entries are matched case-insensitively, ignoring surrounding whitespace and parameters. Entries such as `Text/HTML` or `text/html; charset=utf-8`, which never matched anything before, now allow that type.
+- **Breaking:** Downloads are no longer gzip-compressed by the server, whatever the client's `Accept-Encoding`. The bytes sent are the bytes stored, so the byte ranges and strong `ETag` added in this release mean the same thing for every client.
+- The download endpoint answers `If-None-Match` and single-range `Range` requests. Multi-range requests receive the full file. The `ETag` is the content hash from the stored name, so a matching `If-None-Match` is answered with `304` after authorization without reading the file from the backend.
 
 ### Deprecated
 
@@ -397,6 +408,8 @@ finished. More breaking changes will be added to this list before it ships.
   `grpc.ServiceDesc`) no longer panic in the CSRF and authz interceptors.
   `serverutil.MethodOption` returns "no option" for such methods instead of panicking.
 - `upload.Plugin()` ignored its registered config defaults when no config file or environment variable set them: every setting was a zero value and `prefab.New` panicked with `http: invalid pattern`. Settings are now resolved on first use, after defaults are loaded. Options still override config.
+- Downloads of the default image types were sent with an empty `Content-Type` header.
+- The upload plugin logs a startup warning for `upload.validTypes` entries that content detection never reports and that therefore had no effect (`image/svg+xml`, `text/javascript`, `text/css`, `application/json`, `audio/basic`, ...).
 
 ### Documentation
 
@@ -429,6 +442,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `docs/authz.md`: "Strict Mode (Require Annotations)" and the object-id requirement.
 - `uploads.md` documents the three limits, what each bounds, which parts count as files, the error responses, what is stored when a request fails, the memory one request uses, the absence of a concurrency limit and of a read deadline (with `server.readTimeout` as the remedy), and the built-in backends (replacing a hand-written filesystem backend example that joined paths unsafely).
 - The upload package documentation and `uploads.md` no longer describe stored names as a "salted hash". Names are the plain SHA-256 of the content: identical content has an identical path that anyone holding the content can compute, and access control is the authz check on download.
+- `uploads.md`: allowed-type guidance, how types are detected, the download response table, that the inline list is fixed (no option for PDF and the like in this release), caching behaviour and the trade-offs of each `Cache-Control` choice.
 
 ## [0.6.2] - 2026-12-17
 
