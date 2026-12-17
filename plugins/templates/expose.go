@@ -518,13 +518,13 @@ func (p *TemplatePlugin) skippedReport() string {
 // .Config`, `range .Config`, `template "x" .Config`, `.Config | ...`), or a
 // reference to "." inside {{with}} and {{range}}. All of those read from the
 // same filtered map and render as empty for keys that are not exposed.
-func (p *TemplatePlugin) checkConfigRefs() (warnings []string, err error) {
-	if p.templates == nil {
-		return nil, nil
-	}
+//
+// It must be given a set that has not been executed yet: it reads the parse
+// trees, which html/template rewrites on first execution.
+func (p *TemplatePlugin) checkConfigRefs(set *template.Template) (warnings []string, err error) {
 	secrets := secretKeys()
 	all := prefab.Config.All()
-	tmpls := p.templates.Templates()
+	tmpls := set.Templates()
 	sort.Slice(tmpls, func(i, j int) bool { return tmpls[i].Name() < tmpls[j].Name() })
 	for _, t := range tmpls {
 		if t.Tree == nil || t.Tree.Root == nil {

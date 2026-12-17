@@ -66,14 +66,14 @@ func TestLoad(t *testing.T) {
 		p := Plugin()
 		err := p.Load([]string{tempDir})
 		require.NoError(t, err)
-		assert.Contains(t, p.dirs, tempDir)
+		assert.Contains(t, p.current.Load().dirs, tempDir)
 	})
 
 	t.Run("LoadMultipleDirs", func(t *testing.T) {
 		p := &TemplatePlugin{} // Use empty plugin to avoid default dirs
 		err := p.Load([]string{tempDir, tempDir})
 		require.NoError(t, err)
-		assert.Len(t, p.dirs, 2)
+		assert.Len(t, p.current.Load().dirs, 2)
 	})
 }
 

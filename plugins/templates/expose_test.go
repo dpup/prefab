@@ -66,10 +66,15 @@ func writeTemplates(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-// captureNotices records the startup notices a plugin writes.
+// captureNotices records the startup notices a plugin writes, other than the
+// alwaysParse warning (the repo's prefab.yaml, which tests load, enables it).
 func captureNotices(p *TemplatePlugin) *[]string {
 	var out []string
-	p.logf = func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	p.logf = func(format string, args ...any) {
+		if msg := fmt.Sprintf(format, args...); msg != alwaysParseWarning {
+			out = append(out, msg)
+		}
+	}
 	return &out
 }
 

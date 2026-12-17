@@ -242,6 +242,7 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** A template file that reads a literal config key that is not exposed (for example
   `{{index .Config "app.version"}}`) fails to load, with an error naming the template and the key.
   Inside `{{define}}` blocks the same finding is logged as a warning.
+- `templates`: a warning is logged at startup when `templates.alwaysParse` is enabled. It is a development-only setting; the default remains `false`.
 
 ### Deprecated
 
@@ -263,6 +264,8 @@ finished. More breaking changes will be added to this list before it ships.
   call and then served responses without the header.
 - Setting a list key from a `PF__` environment variable silently produced an
   empty list (and discarded the list from `prefab.yaml`).
+- `templates`: `Render` and `Load` are now safe for concurrent use. With `templates.alwaysParse: true` concurrent renders rebuilt and mutated one shared template set, which could crash the process or render the wrong output; `Load` concurrent with `Render` had the same race. Templates are now parsed into a new set that is swapped in atomically, and `alwaysParse` parses into a private set per render.
+- `templates`: `Load` can be called after templates have been rendered (it used to fail with `html/template: cannot Parse after Execute` unless `alwaysParse` was on), and a `Load` that fails no longer leaves a partly parsed template set or the failed directory installed.
 
 ### Documentation
 
@@ -286,6 +289,7 @@ finished. More breaking changes will be added to this list before it ships.
   (`PF__EMAIL__SMTP__USERNAME`, `PF__EMAIL__SMTP__PASSWORD`).
 - Corrected the template docs: `.Config` is a flat map keyed by the full dotted name
   (`{{index .Config "app.version"}}`), not a nested structure.
+- Documented `templates.alwaysParse` as development-only (docs, plugin skill resource, sample `prefab.yaml`) and the concurrency guarantees of `Render` and `Load`.
 
 ## [0.6.2] - 2026-12-17
 
