@@ -72,6 +72,12 @@ type PluginWithServerOptions interface {
     ServerOptions() []ServerOption
 }
 
+// prefab.StartValidatorPlugin: called after every plugin's Init, just before
+// the server listens. Return an error to abort startup.
+type PluginWithStartValidation interface {
+    ValidateStart(ctx context.Context) error
+}
+
 type PluginWithShutdown interface {
     Shutdown(ctx context.Context) error
 }
@@ -83,8 +89,9 @@ type PluginWithShutdown interface {
 2. **Dependency Resolution** - Dependencies are resolved based on `Deps()`
 3. **ServerOptions** - `ServerOptions()` is called to gather options
 4. **Initialization** - `Init()` is called in dependency order
-5. **Running** - Server runs with all plugins active
-6. **Shutdown** - `Shutdown()` is called in reverse order
+5. **Start validation** - `ValidateStart()` is called once every plugin is initialized
+6. **Running** - Server runs with all plugins active
+7. **Shutdown** - `Shutdown()` is called in reverse order
 
 ## Example: Metrics Plugin
 

@@ -30,6 +30,17 @@ type InitializablePlugin interface {
 	Init(ctx context.Context, r *Registry) error
 }
 
+// Implemented if the plugin needs to check the assembled server before it
+// starts serving.
+type StartValidatorPlugin interface {
+	// ValidateStart is called once, after every plugin has been initialized and
+	// immediately before the server starts listening. Nothing can be registered
+	// with the server after this point, so what the plugin sees (for example
+	// Server.GRPCServiceInfo, via ServerFromContext) is final. Returning an
+	// error aborts startup.
+	ValidateStart(ctx context.Context) error
+}
+
 // Implemented if the plugin needs to be shutdown.
 type ShutdownPlugin interface {
 	// Shutdown the plugin.
@@ -106,6 +117,20 @@ func (r *Registry) Init(ctx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+// ValidateStart calls ValidateStart on every plugin that implements
+// StartValidatorPlugin, in registration order. It is called by the server after
+// Init and stops at the first error.
+func (r *Registry) ValidateStart(ctx context.Context) error {
+	for _, key := range r.keys {
+		if p, ok := r.plugins[key].(StartValidatorPlugin); ok {
+			if err := p.ValidateStart(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

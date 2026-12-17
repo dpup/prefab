@@ -49,6 +49,35 @@ func (ap *AuthzPlugin) DebugHandler(resp http.ResponseWriter, req *http.Request)
 	resp.Write([]byte("--------\n\n"))
 
 	ap.writePolicies(resp)
+	ap.writeStrictMode(resp)
+}
+
+// writeStrictMode renders whether unannotated methods are denied and which
+// methods are public.
+func (ap *AuthzPlugin) writeStrictMode(resp http.ResponseWriter) {
+	resp.Write([]byte("\nStrict Mode\n"))
+	resp.Write([]byte("-----------\n\n"))
+	if ap.requireAnnotations {
+		resp.Write([]byte("  ON: methods without an authz annotation are denied unless public\n\n"))
+	} else {
+		resp.Write([]byte("  OFF: methods without an authz annotation are not authorized\n\n"))
+	}
+
+	public := make([]string, 0, len(builtinPublicServices)+len(ap.publicServices)+len(ap.publicMethods))
+	for _, service := range builtinPublicServices {
+		public = append(public, "/"+service+"/* (built-in)")
+	}
+	for service := range ap.publicServices {
+		public = append(public, "/"+service+"/*")
+	}
+	for method := range ap.publicMethods {
+		public = append(public, method)
+	}
+	slices.Sort(public)
+	resp.Write([]byte("  Public methods:\n"))
+	for _, entry := range public {
+		resp.Write([]byte("    " + entry + "\n"))
+	}
 }
 
 // writePolicies renders the policy table in a stable order. Wildcard policies

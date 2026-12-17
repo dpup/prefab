@@ -5,6 +5,8 @@ import (
 
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
+
+	"google.golang.org/grpc/codes"
 )
 
 // RoleDescriberFn adapts a function to the RoleDescriber interface..
@@ -28,7 +30,7 @@ func AsRoleDescriber[T any](describer TypedRoleDescriber[T]) RoleDescriber {
 	return RoleDescriberFn(func(ctx context.Context, subject auth.Identity, object any, scope Scope) ([]Role, error) {
 		typedObject, ok := object.(T)
 		if !ok {
-			return nil, errors.Codef(0, "expected object type %T, got %T", *new(T), object)
+			return nil, errors.Codef(codes.Internal, "authz: expected object type %T, got %T", *new(T), object)
 		}
 		return describer(ctx, subject, typedObject, scope)
 	})
@@ -39,7 +41,7 @@ func AsObjectFetcher[K comparable, T any](fetcher TypedObjectFetcher[K, T]) Obje
 	return ObjectFetcherFn(func(ctx context.Context, key any) (any, error) {
 		typedKey, ok := key.(K)
 		if !ok {
-			return nil, errors.Codef(0, "expected key type %T, got %T", *new(K), key)
+			return nil, errors.Codef(codes.Internal, "authz: expected key type %T, got %T", *new(K), key)
 		}
 		return fetcher(ctx, typedKey)
 	})

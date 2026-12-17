@@ -21,6 +21,32 @@ message GetDocumentRequest {
 }
 ```
 
+A method with `(prefab.authz.resource)` must have exactly one request field
+tagged `(prefab.authz.id)`: without it the server fails to start, and an unset
+id is rejected with `InvalidArgument` (`""`/`0` for plain proto3 fields; declare
+the field `optional` if `0` is a real id, then only "not sent" is rejected).
+A resource without an action is a startup error too. All misannotated methods
+are listed in one startup error. Action-only methods (no resource) need no id.
+
+## Strict Mode
+
+Unannotated RPCs are open by default. Turn on strict mode so that every RPC
+(unary and streaming) must be annotated or explicitly public; it will become
+the default in a later release:
+
+```go
+authz.Plugin(
+    authz.RequireAnnotations(), // or config: authz.requireAnnotations: true
+    authz.WithPublicMethods("/acme.StatusService/Ping", "/grpc.health.v1.Health/*"),
+)
+```
+
+`prefab.MetaService` and `prefab.auth.AuthService` are public by default (they
+do their own checks); reflection and health are not. Annotated methods are
+always authorized, public marker or not. Without strict mode a startup notice
+is logged; `authz.requireAnnotations: false` silences it. `WithPublicMethods`
+entries that match no registered method are listed in a startup warning.
+
 ## Server Setup
 
 ```go

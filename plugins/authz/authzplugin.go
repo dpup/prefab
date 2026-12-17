@@ -35,7 +35,7 @@ type Builder struct {
 // NewBuilder creates a new builder for the authz plugin.
 func NewBuilder() *Builder {
 	return &Builder{
-		plugin: &AuthzPlugin{},
+		plugin: newPlugin(),
 	}
 }
 
@@ -84,7 +84,7 @@ func (b *Builder) WithRoleDescriberFn(objectKey string, describer func(ctx conte
 
 // Plugin returns a new AuthzPlugin.
 func Plugin(opts ...AuthzOption) *AuthzPlugin {
-	ap := &AuthzPlugin{}
+	ap := newPlugin()
 	for _, opt := range opts {
 		opt(ap)
 	}
@@ -186,6 +186,12 @@ type AuthzPlugin struct {
 	roleParents    map[Role]Role
 	auditLogger    AuditLogger
 	debugEnabled   bool
+
+	// Strict mode, see strict.go.
+	requireAnnotations bool
+	strictConfigured   bool // strict mode was explicitly turned on or off
+	publicMethods      map[string]bool
+	publicServices     map[string]bool
 }
 
 // From plugin.Plugin.
@@ -335,12 +341,19 @@ func (ap *AuthzPlugin) Interceptor(ctx context.Context, req interface{}, info *g
 	// Get the Authz spec from the method descriptor.
 	objectKey, action, defaultEffect := MethodOptions(info)
 	if action == "" {
-		// No policies to enforce.
+		// No policies to enforce, unless strict mode requires an annotation.
+		if err := ap.checkUnannotated(ctx, info.FullMethod); err != nil {
+			return nil, err
+		}
 		return handler(ctx, req)
 	}
 
 	// Get the object and scope from the request object.
-	objectID, scopeStr, err := FieldOptions(req.(proto.Message))
+	msg, ok := req.(proto.Message)
+	if !ok {
+		return nil, errors.Codef(codes.Internal, "authz error: %s received a non-proto request %T", info.FullMethod, req)
+	}
+	objectID, scopeStr, err := requestObject(objectKey, info.FullMethod, msg)
 	if err != nil {
 		return nil, err
 	}

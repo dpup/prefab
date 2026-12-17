@@ -12,6 +12,7 @@ Plugins in Prefab implement one or more interfaces:
 - `prefab.DependentPlugin`: Allows plugins to specify other plugins they depend on
 - `prefab.OptionalDependentPlugin`: Allows plugins to specify optional dependencies
 - `prefab.InitializablePlugin`: Allows plugins to be initialized in dependency order
+- `prefab.StartValidatorPlugin`: `ValidateStart(ctx)` is called after every plugin has been initialized and immediately before the server starts listening; returning an error aborts startup. Use it to check the assembled server (for example `prefab.ServerFromContext(ctx)` and `Server.GRPCServiceInfo()`)
 - `prefab.OptionProvider`: Allows plugins to modify server behavior, add services, or handlers
 
 ## Common Plugins

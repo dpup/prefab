@@ -190,6 +190,13 @@ finished. More breaking changes will be added to this list before it ships.
 - **CSRF `auto` mode fails closed on ambiguous method metadata** for unary and streaming
   methods: a duplicated, empty or unrecognised `pf-http-method` value is verified rather than
   skipped. (Same rule as the gateway-metadata change; list once in the assembled changelog.)
+- **authz: object IDs fail closed.** A method annotated with `(prefab.authz.resource)` whose
+  request had no `(prefab.authz.id)` field, or an empty id, reached the object fetcher with a
+  nil/empty key, and was allowed if the application's fetcher and describer tolerated it. A
+  missing id field is now a startup error and an unset id is rejected with `InvalidArgument`
+  before the fetcher runs.
+- **authz: a resource annotation without an action is rejected.** Such a method was treated as
+  unannotated and ran unauthorized. It is now a startup error, and `Internal` if reached.
 
 ### Added
 
@@ -249,6 +256,20 @@ finished. More breaking changes will be added to this list before it ships.
 - `authz.AuthzPlugin.StreamInterceptor`, `authz.MethodOptionsByName`.
 - `logging.StreamInterceptor`, `logging.PanicMessage`, `serverutil.MethodDescriptor`,
   `serverutil.MethodOptionByName`.
+- **authz strict mode.** `authz.RequireAnnotations()` (config `authz.requireAnnotations`) denies
+  unary and streaming RPCs that have no authz annotation unless they are listed with
+  `authz.WithPublicMethods`. `prefab.MetaService` and `prefab.auth.AuthService` are public by
+  default. Off by default in this release; it will become the default later.
+- `authz.WithRequireAnnotations`, `authz.WithPublicMethods`, `AuthzPlugin.IsPublic`,
+  `AuthzPlugin.MarkPublic`, `AuthzPlugin.SetRequireAnnotations`, builder equivalents, and
+  `authz.ConfigKeyRequireAnnotations`.
+- `prefab.ServerFromContext` and `Server.GRPCServiceInfo`, for plugins that inspect the
+  registered gRPC services.
+- `prefab.StartValidatorPlugin` (`ValidateStart(ctx) error`) and `Registry.ValidateStart`: a
+  plugin hook that runs after every plugin has been initialized and before the server listens;
+  an error aborts startup.
+- authz logs a startup warning listing `WithPublicMethods` entries that match no registered
+  method or service.
 
 ### Changed
 
@@ -323,6 +344,17 @@ finished. More breaking changes will be added to this list before it ships.
 - SSE streams now carry the caller's identity: `auth.IdentityFromContext` works in streaming
   handlers.
 - Streaming calls are logged by the gRPC logging interceptor, as unary calls are.
+- **Breaking:** the server fails to start if a registered gRPC method has
+  `(prefab.authz.resource)` and its request type does not have exactly one field tagged
+  `(prefab.authz.id)`, or has `(prefab.authz.resource)` without `(prefab.authz.action)`. All such
+  methods are listed in one error.
+- **Breaking:** requests to resource-annotated methods with an unset id field are rejected with
+  `InvalidArgument`. For plain proto3 fields the zero value counts as unset; for `optional`
+  fields only a field that was not sent does.
+- The authz plugin logs a startup notice when strict mode is neither enabled nor explicitly
+  disabled.
+- `authz.AsObjectFetcher` / `AsRoleDescriber` return `Internal` on a type mismatch (previously an
+  error with code 0).
 
 ### Deprecated
 
@@ -386,6 +418,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `docs/authz.md`: "Identity Delegation (AssumeIdentity)".
 - `docs/security.md`: "Streaming RPCs and SSE" (interceptors, CSRF on streams, CSRF and SSE,
   identity on SSE). `docs/authz.md`: "Streaming RPCs".
+- `docs/authz.md`: "Strict Mode (Require Annotations)" and the object-id requirement.
 
 ## [0.6.2] - 2026-12-17
 
