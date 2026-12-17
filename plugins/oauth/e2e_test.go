@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -96,6 +98,8 @@ func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
 	b := oauth.NewBuilder().
 		WithClient(oauth.Client{ID: "third", Secret: "third-secret", Name: "Third Party",
 			RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read", "write", "admin"}}).
+		WithClient(oauth.Client{ID: "first-spa", Public: true, Trusted: true, Name: "Our SPA",
+			RedirectURIs: []string{e2eRedirect}}).
 		WithIssuer(s.base)
 	s.plugin = b.Build()
 
@@ -188,11 +192,31 @@ func e2eAuthorizeQuery(clientID, scope string) url.Values {
 	}
 }
 
-// authorizeInBrowser runs the authorization request in the signed-in browser
-// and returns the code delivered to the client.
+var e2eHiddenInput = regexp.MustCompile(`<input type="hidden" name="([^"]*)" value="([^"]*)">`)
+
+// e2eConsentForm returns the hidden fields of a consent page, as a browser
+// would submit them, or nil if the body is not a consent page.
+func e2eConsentForm(body string) url.Values {
+	var form url.Values
+	for _, m := range e2eHiddenInput.FindAllStringSubmatch(body, -1) {
+		if form == nil {
+			form = url.Values{}
+		}
+		form.Set(html.UnescapeString(m[1]), html.UnescapeString(m[2]))
+	}
+	return form
+}
+
+// authorizeInBrowser runs the authorization request in the signed-in browser,
+// approves the consent page if one is shown, and returns the code delivered
+// to the client.
 func (s *e2eServer) authorizeInBrowser(t *testing.T, browser *http.Client, clientID, scope string) string {
 	t.Helper()
 	resp, body := s.do(t, browser, http.MethodGet, "/oauth/authorize?"+e2eAuthorizeQuery(clientID, scope).Encode(), nil, nil)
+	if form := e2eConsentForm(body); resp.StatusCode == http.StatusOK && form != nil {
+		form.Set(oauth.ConsentDecisionField, oauth.ConsentApprove)
+		resp, body = s.do(t, browser, http.MethodPost, "/oauth/authorize", form, nil)
+	}
 	loc, err := url.Parse(resp.Header.Get("Location"))
 	require.NoError(t, err)
 	code := loc.Query().Get("code")
@@ -322,4 +346,231 @@ func TestE2E_BlocklistErrorsFailClosed(t *testing.T) {
 	assert.Equal(t, http.StatusOK, s.whoami(t, access))
 	status, tok = s.refresh(t, refresh)
 	require.Equal(t, http.StatusOK, status, "%v", tok)
+}
+
+// The authorization endpoint is for a user in a browser. A client that holds
+// an access token for a user must not be able to stand in for that user
+// there: the identity chain accepts the token, but holding it is not the
+// user being present. These are the two attacks from the review of the
+// consent change, plus the routes by which the same credential can arrive.
+func TestE2E_AuthorizeRefusesTokenHolders(t *testing.T) {
+	s := startE2E(t)
+	access, _ := s.grant(t) // the user really did approve scope=read for "third"
+
+	codeIn := func(resp *http.Response) string {
+		loc, err := url.Parse(resp.Header.Get("Location"))
+		require.NoError(t, err)
+		return loc.Query().Get("code")
+	}
+	requireRefused := func(t *testing.T, resp *http.Response, body string) {
+		t.Helper()
+		assert.Empty(t, codeIn(resp), "a code was issued: %s", resp.Header.Get("Location"))
+		assert.Nil(t, e2eConsentForm(body), "a consent form was rendered for a token holder")
+		loc, err := url.Parse(resp.Header.Get("Location"))
+		require.NoError(t, err)
+		assert.Equal(t, "access_denied", loc.Query().Get("error"), "status %d, body %s", resp.StatusCode, body)
+		assert.Equal(t, "app.example.com", loc.Host)
+	}
+
+	carriers := map[string]map[string]string{
+		"Authorization: Bearer":         {"Authorization": "Bearer " + access},
+		"Authorization: bearer":         {"Authorization": "bearer " + access},
+		"bare Authorization":            {"Authorization": access},
+		"Authorization: Bearer garbage": {"Authorization": "Bearer not-a-token"},
+	}
+
+	// Attack 1: a scope=read token approves read, write and admin for its
+	// own client by driving the consent flow itself.
+	for name, hdr := range carriers {
+		t.Run("self-approving wider scope/"+name, func(t *testing.T) {
+			attacker := e2eClient(t)
+			resp, body := s.do(t, attacker, http.MethodGet,
+				"/oauth/authorize?"+e2eAuthorizeQuery("third", "read write admin").Encode(), nil, hdr)
+			requireRefused(t, resp, body)
+		})
+	}
+
+	// Attack 2: the same third-party token obtains first-party tokens through
+	// a Trusted public client, with the attacker's own PKCE pair.
+	for name, hdr := range carriers {
+		t.Run("minting through a trusted client/"+name, func(t *testing.T) {
+			resp, body := s.do(t, e2eClient(t), http.MethodGet,
+				"/oauth/authorize?"+e2eAuthorizeQuery("first-spa", "anything").Encode(), nil, hdr)
+			requireRefused(t, resp, body)
+		})
+	}
+
+	// The consent POST applies the same rule. Give the attacker everything a
+	// real consent page would: a form and cookie obtained in a browser
+	// session. Submitting it with the token attached is still refused.
+	t.Run("consent POST with a bearer token", func(t *testing.T) {
+		browser := s.browser(t)
+		resp, page := s.do(t, browser, http.MethodGet,
+			"/oauth/authorize?"+e2eAuthorizeQuery("third", "read write admin").Encode(), nil, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		form := e2eConsentForm(page)
+		require.NotNil(t, form)
+		form.Set(oauth.ConsentDecisionField, oauth.ConsentApprove)
+
+		for name, hdr := range carriers {
+			refused, body := s.do(t, browser, http.MethodPost, "/oauth/authorize", form, hdr)
+			assert.Empty(t, codeIn(refused), name)
+			assert.Contains(t, refused.Header.Get("Location"), "error=access_denied", "%s: %d %s", name, refused.StatusCode, body)
+		}
+
+		// Control: the refusals did not use the form up, and the browser
+		// alone, which is the user, can still approve.
+		resp, body := s.do(t, browser, http.MethodPost, "/oauth/authorize", form, nil)
+		require.NotEmpty(t, codeIn(resp), "%d %s", resp.StatusCode, body)
+	})
+
+	// The server drops Grpc-Metadata-* request headers, so a token sent that
+	// way is not a credential at all: without a session there is no user to
+	// ask and nothing is issued.
+	t.Run("Grpc-Metadata-Authorization is inert", func(t *testing.T) {
+		hdr := map[string]string{"Grpc-Metadata-Authorization": "Bearer " + access}
+		for _, client := range []string{"third", "first-spa"} {
+			resp, body := s.do(t, e2eClient(t), http.MethodGet,
+				"/oauth/authorize?"+e2eAuthorizeQuery(client, "read").Encode(), nil, hdr)
+			assert.Empty(t, codeIn(resp), "%s: a code was issued: %s", client, resp.Header.Get("Location"))
+			assert.Nil(t, e2eConsentForm(body), "%s: a consent form was rendered", client)
+		}
+	})
+
+	// Control: the same requests from a signed-in browser work.
+	t.Run("a browser session is still accepted", func(t *testing.T) {
+		browser := s.browser(t)
+		code := s.authorizeInBrowser(t, browser, "first-spa", "anything")
+		status, tok := s.exchange(t, "first-spa", "", code)
+		require.Equal(t, http.StatusOK, status, "%v", tok)
+	})
+}
+
+// The consent key must follow the server's effective CSRF key, including one
+// set with prefab.WithCSRFSigningKey. Reading only the server.csrfSigningKey
+// config value (which the repository's prefab.yaml sets, for every server in
+// this test) would make all three servers below agree.
+func TestE2E_ConsentKeyFollowsWithCSRFSigningKey(t *testing.T) {
+	const keyX = "csrf-key-x-set-through-the-option-0123456789"
+	const keyY = "csrf-key-y-set-through-the-option-0123456789"
+	a := startE2E(t, prefab.WithCSRFSigningKey(keyX))
+	sameKey := startE2E(t, prefab.WithCSRFSigningKey(keyX))
+	otherKey := startE2E(t, prefab.WithCSRFSigningKey(keyY))
+
+	// One browser. Its cookies are sent to all three servers: they share a
+	// host, and cookies are not scoped by port.
+	browser := a.browser(t)
+	form := func() url.Values {
+		resp, page := a.do(t, browser, http.MethodGet, "/oauth/authorize?"+e2eAuthorizeQuery("third", "read").Encode(), nil, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, page)
+		f := e2eConsentForm(page)
+		require.NotNil(t, f)
+		f.Set(oauth.ConsentDecisionField, oauth.ConsentApprove)
+		return f
+	}
+
+	resp, body := otherKey.do(t, browser, http.MethodPost, "/oauth/authorize", form(), nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "an instance with another CSRF key must ask again")
+	assert.NotNil(t, e2eConsentForm(body))
+	assert.Empty(t, resp.Header.Get("Location"))
+
+	resp, body = sameKey.do(t, browser, http.MethodPost, "/oauth/authorize", form(), nil)
+	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "an instance with the same CSRF key must accept the form: %s", body)
+	assert.Contains(t, resp.Header.Get("Location"), "code=")
+}
+
+// The authorization endpoint refuses credentials in the Authorization header.
+// It does not, and cannot, tell a browser from a program: the identity cookie
+// is a bearer credential. This pins what the documentation says about that:
+// a script holding a session cookie can obtain a grant as the browser can,
+// the grant outlives that session's logout, and /oauth/revoke ends it.
+func TestE2E_SessionCookieIsABearerCredential(t *testing.T) {
+	s := startE2E(t)
+	authorize := "/oauth/authorize?" + e2eAuthorizeQuery("first-spa", "anything").Encode()
+	codeIn := func(resp *http.Response) string {
+		loc, err := url.Parse(resp.Header.Get("Location"))
+		require.NoError(t, err)
+		return loc.Query().Get("code")
+	}
+
+	// A script signs in and is handed the identity token itself.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, s.base+"/api/auth/login",
+		strings.NewReader(`{"provider":"fakeauth","issue_token":true}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Csrf-Protection", "1")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	var login map[string]any
+	require.NoError(t, json.Unmarshal(raw, &login), string(raw))
+	jwt, _ := login["token"].(string)
+	require.NotEmpty(t, jwt, string(raw))
+
+	// The cookie's name, as a browser of this (plain http) server knows it.
+	browser := s.browser(t)
+	base, err := url.Parse(s.base)
+	require.NoError(t, err)
+	var cookieName string
+	for _, c := range browser.Jar.Cookies(base) {
+		if strings.HasSuffix(c.Name, auth.IdentityTokenCookieName) {
+			cookieName = c.Name
+		}
+	}
+	require.NotEmpty(t, cookieName, "no identity cookie in the browser's jar")
+
+	// In the Authorization header the identity token is refused.
+	resp, _ = s.do(t, e2eClient(t), http.MethodGet, authorize, nil, map[string]string{"Authorization": "Bearer " + jwt})
+	assert.Empty(t, codeIn(resp))
+	assert.Contains(t, resp.Header.Get("Location"), "error=access_denied")
+
+	// An OAuth access token is not an identity token, wherever it is put.
+	access, _ := s.grant(t)
+	for name, hdr := range map[string]map[string]string{
+		"identity cookie":       {"Cookie": cookieName + "=" + access},
+		"gateway cookie header": {"Grpc-Metadata-Grpcgateway-Cookie": cookieName + "=" + access},
+		"pf-header metadata":    {"Grpc-Metadata-Pf-Header-Authorization": "Bearer " + access},
+	} {
+		resp, _ = s.do(t, e2eClient(t), http.MethodGet, authorize, nil, hdr)
+		assert.Empty(t, codeIn(resp), name)
+	}
+	resp, _ = s.do(t, e2eClient(t), http.MethodGet, authorize+"&access_token="+url.QueryEscape(access), nil, nil)
+	assert.Empty(t, codeIn(resp), "access_token query parameter")
+	// Nor is an identity token a credential in a Grpc-Metadata-* header.
+	resp, _ = s.do(t, e2eClient(t), http.MethodGet, authorize, nil,
+		map[string]string{"Grpc-Metadata-Grpcgateway-Cookie": cookieName + "=" + jwt})
+	assert.Empty(t, codeIn(resp), "identity token in a Grpc-Metadata cookie header")
+
+	// The same identity token as the identity cookie, no browser involved,
+	// is the user: this is inherent, and documented.
+	cookie := map[string]string{"Cookie": cookieName + "=" + jwt}
+	resp, body := s.do(t, e2eClient(t), http.MethodGet, authorize, nil, cookie)
+	code := codeIn(resp)
+	require.NotEmpty(t, code, "%d %s", resp.StatusCode, body)
+	status, tok := s.exchange(t, "first-spa", "", code)
+	require.Equal(t, http.StatusOK, status, "%v", tok)
+	scriptAccess, _ := tok["access_token"].(string)
+	scriptRefresh, _ := tok["refresh_token"].(string)
+	require.NotEmpty(t, scriptAccess)
+
+	// Logging that session out blocks it, and does not end the grant.
+	resp, _ = s.do(t, e2eClient(t), http.MethodGet, "/api/auth/logout", nil, cookie)
+	require.Less(t, resp.StatusCode, 400, "logout")
+	require.NotEmpty(t, s.blocklist.keys(), "the session was not blocked by logout")
+	resp, _ = s.do(t, e2eClient(t), http.MethodGet, authorize, nil, cookie)
+	assert.Empty(t, codeIn(resp), "the logged-out session can still authorize")
+	assert.Equal(t, http.StatusOK, s.whoami(t, scriptAccess), "the grant ended with the session; the documentation says it does not")
+	if scriptRefresh != "" {
+		status, tok = s.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {scriptRefresh}, "client_id": {"first-spa"}})
+		require.Equal(t, http.StatusOK, status, "%v", tok)
+		scriptAccess, _ = tok["access_token"].(string)
+	}
+
+	// Revocation is what ends it.
+	resp, body = s.do(t, &http.Client{}, http.MethodPost, "/oauth/revoke",
+		url.Values{"token": {scriptAccess}, "client_id": {"first-spa"}}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, body)
+	assert.NotEqual(t, http.StatusOK, s.whoami(t, scriptAccess))
 }

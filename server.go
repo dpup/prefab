@@ -85,6 +85,9 @@ type Server struct {
 	// Context that is propagated to gateway handlers.
 	baseContext context.Context
 
+	// The key the server signs CSRF tokens with, see CSRFSigningKeyFromContext.
+	csrfSigningKey []byte
+
 	// Handles original request and multiplexes to grpcServer or httpMux.
 	httpServer *http.Server
 
@@ -417,4 +420,23 @@ func ServerFromContext(ctx context.Context) (*Server, bool) {
 // StartValidatorPlugin.ValidateStart (or once the server is serving).
 func (s *Server) GRPCServiceInfo() map[string]grpc.ServiceInfo {
 	return s.grpcServer.GetServiceInfo()
+}
+
+// CSRFSigningKeyFromContext returns the key the server signs CSRF tokens
+// with: the one set by WithCSRFSigningKey, else `server.csrfSigningKey`, else
+// whatever the server fell back to. It returns nil when ctx does not come
+// from a server (the context passed to a plugin's Init does, as do request
+// contexts) or when the server has no CSRF signing key.
+//
+// It exists so that a plugin can derive a key of its own from the server's
+// effective key at Init, instead of re-reading the config value and missing
+// a key that was set through the option. Never sign with the returned key
+// directly: derive a purpose-specific key from it (for example an HMAC of a
+// fixed label), so that tokens of different kinds are not interchangeable.
+func CSRFSigningKeyFromContext(ctx context.Context) []byte {
+	s, ok := ServerFromContext(ctx)
+	if !ok || len(s.csrfSigningKey) == 0 {
+		return nil
+	}
+	return append([]byte(nil), s.csrfSigningKey...)
 }

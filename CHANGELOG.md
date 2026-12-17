@@ -218,6 +218,14 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** **OAuth `SessionID` no longer contains part of the access token.** `auth.Identity.SessionID` for an OAuth-authenticated request was the first 16 characters of the access token. It is now derived from the token's digest (`oauth.SessionIDForTokenDigest`); it is stable for the life of the access token and changes on refresh (#52).
 - **OAuth tokens honour the auth blocklist.** The OAuth identity extractor never consulted the blocklist, so blocking an OAuth session ID with `auth.MaybeBlock` had no effect. A blocked OAuth session now fails with `auth.ErrRevoked` and contributes no scopes, and the refresh token issued with that access token is refused (`invalid_grant`) and the grant removed. Blocklist errors refuse the request. `Logout` is unchanged: it acts on the identity cookie only and does not end OAuth tokens; clients end a grant with `/oauth/revoke`.
 - **OAuth client secrets can be stored hashed.** `Client.Secret` may hold `sha256:<digest>` instead of the secret; the plugin recognises it when verifying a client, in constant time, and the stored value cannot itself be used to authenticate. Clients registered with `WithClient` are hashed before they are written to the `ClientStore`. Plaintext values in existing stores keep working.
+- **Breaking:** **`/oauth/authorize` requires the user's consent.** A signed-in session used to be enough for any registered client to receive an authorization code, so a third-party client could obtain one for a user who approved nothing by getting their browser to load the authorize URL. The user must now approve on a consent page, via a POST that is protected against CSRF and bound to the exact client, redirect URI, scope, state and PKCE challenge shown, before a code is issued. Clients you operate can be exempted with the new `Client.Trusted` field; it defaults to `false`. A consent form works once: an accepted approval or denial cannot be resubmitted (remembered per server process).
+- **`/oauth/authorize` does not accept credentials sent in the `Authorization` header.** A request that carries an `Authorization` header (an OAuth access token, an identity token sent as a bearer, an API key) or a delegated identity is refused with `access_denied`, on the initial request and on the consent form, for `Trusted` clients as well. A client holding an access token for a user can therefore not run the authorization flow as that user to widen its own scopes or to obtain tokens through a trusted client. The identity cookie remains a bearer credential: whatever holds a user's session cookie can authorize as that user, as their browser can.
+- **Consent decisions are single use, with per-user bookkeeping.** A submitted consent form cannot be replayed. At most 50 decisions per user are remembered within the form lifetime; a user beyond that gets `429` with `Retry-After` and no other user is affected.
+- **OAuth authorize endpoint no longer redirects to unregistered URIs.** Errors were redirected to the request's `redirect_uri` before it was validated, making `/oauth/authorize` an open redirector for any caller. The client and redirect URI are now validated first and failures before that point return `400`.
+- **Breaking:** **OAuth issuer and metadata URLs are never taken from request headers.** With no issuer configured, `/.well-known/oauth-authorization-server` built its URLs from `Host`, `X-Forwarded-Host` and `X-Forwarded-Proto`. The issuer now comes from `oauth.WithIssuer`, `oauth.issuer` or `address` only, and the server fails to start unless that is an http(s) origin (scheme, host, optional port; no path, query, fragment or credentials). Scheme and host are lower-cased.
+- **PKCE `plain` is refused for all clients when PKCE is enforced.** Only public clients were checked, so a confidential client could send a `plain` challenge. Challenges are also checked against the RFC 7636 syntax.
+- **Authorization codes cannot be redeemed twice by concurrent requests** to the same server process, and, when the `TokenStore` implements the new optional `oauth.CodeConsumer` interface, to different instances sharing a store. A replayed code now returns `invalid_grant` instead of `500`.
+- **Breaking:** **Redirect URIs with a fragment, or with the `javascript:`, `data:`, `vbscript:` or `file:` scheme, are rejected** by `Client.Validate` (so `WithClient` panics) and are not redirected to if a `ClientStore` returns one. Spaces, and a query that already contains `code`, `state`, `error`, `error_description`, `error_uri` or `iss`, are rejected too. Custom application schemes and loopback `http://` URIs are unaffected.
 
 ### Added
 
@@ -307,6 +315,11 @@ finished. More breaking changes will be added to this list before it ships.
 - `oauth.TokenDigest`, for application code that queries a `TokenStore` with a caller's token, and `oauth.SessionIDForTokenDigest`, to block a stored access token through the auth blocklist.
 - `oauth.GenerateClientSecret`, `oauth.HashClientSecret` and `oauth.IsHashedClientSecret`.
 - `oauth.legacyRawTokenLookup` config key and `oauth.Builder.WithLegacyRawTokenLookup`: a migration fallback, off by default, that also looks up by raw value a token whose digest matches no record, and logs each hit. The raw lookup is made only after the store reported the misses with `oauth.ErrInvalidGrant`; any other store error fails the request as unavailable.
+- `oauth.Client.Trusted`, `oauth.Builder.WithConsentPage`, `oauth.ConsentRequest`, `oauth.ConsentPageRenderer`, `oauth.Builder.WithConsentSigningKey`, the `oauth.consentSigningKey` config key, and the constants `oauth.ConsentDecisionField`, `oauth.ConsentApprove`, `oauth.ConsentDeny`.
+- `oauth.CodeConsumer`, an optional `TokenStore` interface (`ConsumeCode`) that makes authorization codes single use across instances. The in-memory store implements it.
+- `prefab.CSRFSigningKeyFromContext`, which gives a plugin the server's effective CSRF signing key at `Init` so it can derive a key of its own.
+- A built-in OAuth consent page.
+- `oauth.ErrPKCEInvalidChallenge`.
 
 ### Changed
 
@@ -424,6 +437,15 @@ finished. More breaking changes will be added to this list before it ships.
 - `plugins/storage/sqlite` and `plugins/storage/postgres` report a model that cannot be encoded on insert as `storage.ErrInvalidModel` (`InvalidArgument`) instead of an uncoded error.
 - **Breaking:** `ClientStore.GetClient` returns the hashed form of the secret for clients registered with `oauth.Builder.WithClient`.
 - **Breaking:** the prefix `sha256:` is reserved in `oauth.Client.Secret`. A plaintext secret that begins with it is rejected by `Client.Validate` (`WithClient` panics), or, if it is followed by exactly 43 base64url characters, is taken for a digest and no longer authenticates.
+- **Breaking:** `oauth.Builder.WithUserAuthorizationHandler` only resolves the signed-in user. It is called after the client and redirect URI are validated, on the initial request and again on the consent form POST, and returning a subject no longer authorizes the request for an untrusted client.
+- **Breaking:** an OAuth issuer with a path (for example `https://example.com/auth`) fails startup: the endpoints are served at the host root.
+- The redirect to the client keeps the registered redirect URI's query exactly as registered and appends the response parameters; it was previously re-encoded, which dropped pairs such as `a=1;b=2`.
+- The consent signing key follows the server's effective CSRF key, including one set with `prefab.WithCSRFSigningKey`. An empty `WithConsentSigningKey` or `oauth.consentSigningKey` fails startup.
+- A `TokenStore` must report a missing record with `oauth.ErrInvalidGrant`; this is now documented. Other errors are answered with `500`.
+- **Breaking:** `redirect_uri` is required on authorization requests and must exactly match a registered URI, including for clients with a single registered URI.
+- **Breaking:** authorization request errors other than an invalid client or redirect URI (missing PKCE, unsupported `response_type`, invalid scope, unauthenticated user) are reported by redirecting to the client with `error` and `state`. PKCE errors were previously a `400` JSON body, and an unauthenticated user was reported as `server_error`; it is now `access_denied`.
+- **Breaking:** an authorization request in which any parameter appears more than once is rejected with `400 invalid_request`, and methods other than GET and POST get `405` with `Allow: GET, POST`.
+- `examples/oauthserver` uses the built-in consent page.
 
 ### Deprecated
 
@@ -434,6 +456,7 @@ finished. More breaking changes will be added to this list before it ships.
 
 - **Breaking:** The dependency on `gopkg.in/gomail.v2`. Applications that import it only to build
   messages for prefab can drop it.
+- The request-derived issuer fallback in the OAuth metadata endpoint.
 
 ### Fixed
 
@@ -516,6 +539,7 @@ finished. More breaking changes will be added to this list before it ships.
 - The prefab-dev skill (`errors.md`) has a section on error immutability.
 - `docs/security.md`, `docs/configuration.md` and the prefab-dev skill (`errors.md`, `security.md`) describe what clients see and the development switch.
 - `plugins/oauth/README.md` and the `oauth-server` skill resource describe hashed token storage, what a custom `TokenStore` must do, the three migration options and what the fallback exposes, hashed client secrets and the reserved `sha256:` prefix, and how to end a token or a grant (`/oauth/revoke`, removing records, blocking the session; not `Logout`).
+- `plugins/oauth/README.md` and the `oauth-server` skill resource cover consent, trusted clients, custom consent pages, who may use the authorization endpoint, authorization request and redirect URI rules, issuer configuration, and what a `TokenStore` shared between instances must do. `docs/plugins.md` and the `plugins` skill resource mention `prefab.CSRFSigningKeyFromContext`.
 
 ## [0.6.2] - 2026-12-17
 

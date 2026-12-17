@@ -27,7 +27,7 @@ server := prefab.New(
 )
 ```
 
-The OAuth plugin requires the auth plugin to authenticate users during the authorization flow. Run the full working demo at [examples/oauthserver](../../examples/oauthserver) to see every flow end-to-end, including a consent page with CSRF-protected approval.
+The OAuth plugin requires the auth plugin to authenticate users during the authorization flow. Run the full working demo at [examples/oauthserver](../../examples/oauthserver) to see every flow end-to-end, including the built-in consent page.
 
 The snippet above is the bare minimum for local development. See the [Integration Checklist](#integration-checklist) below for what to configure before taking this to production.
 
@@ -35,11 +35,13 @@ The snippet above is the bare minimum for local development. See the [Integratio
 
 Before going to production, make sure you've done the following:
 
-- [ ] **Set `oauth.issuer`** to your public HTTPS URL (e.g., `https://api.example.com`). Without this, metadata falls back to request-derived URLs, which can be poisoned by a spoofed `Host` header and may advertise `http://` behind a TLS-terminating proxy.
-- [ ] **Register every redirect URI exactly** — no wildcards. URIs containing control characters or missing a scheme are rejected at registration (`WithClient` will panic).
+- [ ] **Set `oauth.issuer`** to your public HTTPS origin (e.g., `https://api.example.com`): scheme, host and optional port, no path. It falls back to the server's `address`, never to request headers, and startup fails if neither is such a URL (see [Issuer](#issuer)).
+- [ ] **Register every redirect URI exactly** — no wildcards, and clients must send `redirect_uri` on every authorization request. URIs that are relative, contain spaces or control characters, carry a fragment, or use the `javascript:`, `data:`, `vbscript:` or `file:` scheme are rejected at registration (`WithClient` will panic).
 - [ ] **Keep `oauth.enforcePkce` enabled** (the default). It requires public clients to use `S256` PKCE and rejects the `plain` method (which provides no protection). Only disable it if you have a specific reason and understand the authorization-code interception risk.
 - [ ] **Use a persistent `TokenStore`** (see [Storage](#storage)). The default in-memory store loses all tokens on restart and doesn't scale past a single instance.
-- [ ] **Decide how consent works.** The default treats any authenticated user's request as approval. If you register third-party clients, supply a `WithUserAuthorizationHandler` that interposes an explicit consent step (see [Consent](#consent)).
+- [ ] **Mark only your own clients `Trusted`.** Every other client gets a consent prompt on each authorization request (see [Consent](#consent)). Never set `Trusted` from user input or for a client a third party registered.
+- [ ] **Share the consent signing key across instances**: set `server.csrfSigningKey` / `prefab.WithCSRFSigningKey`, or a dedicated `oauth.consentSigningKey` / `WithConsentSigningKey`, otherwise an approval rendered by one instance is rejected by another.
+- [ ] **Several instances on one token store?** Implement `oauth.CodeConsumer` on the store so an authorization code is single use across instances, and return `oauth.ErrInvalidGrant` for missing records (see [Persistent Storage](#persistent-storage)).
 - [ ] **Store client secrets hashed.** Generate secrets with `oauth.GenerateClientSecret()` and persist only the stored form it returns (see [Client secrets](#client-secrets)). Confidential clients must have a non-empty secret — `WithClient` panics if `Public: false` and `Secret` is empty.
 - [ ] **Require `state` on all authorization requests** from your clients as a CSRF defense (OAuth 2.0 §10.12).
 
@@ -54,7 +56,7 @@ Standard OAuth2 flow for web and mobile applications. Users authorize access, re
    /oauth/authorize?client_id=my-app&response_type=code&redirect_uri=https://myapp.com/callback&scope=read&state=random
    ```
 
-2. User authenticates and authorizes the application
+2. User authenticates. Unless the client is [trusted](#consent), the server shows a consent page and the user approves or denies the request
 
 3. Server redirects to callback with authorization code:
    ```
@@ -145,12 +147,14 @@ oauth.NewBuilder().
     WithAccessTokenExpiry(time.Hour).               // Default: 1 hour
     WithRefreshTokenExpiry(7 * 24 * time.Hour).     // Default: 14 days
     WithAuthCodeExpiry(10 * time.Minute).           // Default: 10 minutes
-    WithIssuer("https://api.example.com").          // Token issuer URL
+    WithIssuer("https://api.example.com").          // Public base URL; see "Issuer"
     WithEnforcePKCE(true).                          // Require PKCE for public clients
     WithClientStore(customStore).                   // Custom client storage
     WithTokenStore(customStore).                    // Custom token storage
     WithLegacyRawTokenLookup(false).                // Migration aid, see "Tokens at rest"
-    WithUserAuthorizationHandler(consentHandler).   // Custom consent/approval logic
+    WithUserAuthorizationHandler(resolveUser).      // How the signed-in user is resolved
+    WithConsentPage(renderConsent).                 // Your own consent page
+    WithConsentSigningKey(key).                     // Key shared by all instances
     Build()
 ```
 
@@ -159,7 +163,8 @@ oauth.NewBuilder().
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `oauth.enforcePkce` | bool | `true` | Require PKCE (`S256`) for public clients |
-| `oauth.issuer` | string | `address` config | Token issuer URL |
+| `oauth.issuer` | string | `address` config | Public origin of the OAuth server: the issuer and the prefix of every metadata endpoint URL. Must be `http(s)://host[:port]` with no path |
+| `oauth.consentSigningKey` | string | derived from the server's CSRF signing key | Key that authenticates consent forms. Share it between instances. See [Consent](#consent) |
 | `oauth.legacyRawTokenLookup` | bool | `false` | Migration aid: also look up codes and tokens by raw value, for token stores written before v0.7.0. See [Tokens at rest](#tokens-at-rest) |
 
 ## Client Types
@@ -169,7 +174,9 @@ oauth.NewBuilder().
 - `ID` must be non-empty.
 - Confidential clients (`Public: false`) must have a non-empty `Secret`.
 - Public clients (`Public: true`) must not have a `Secret`.
-- Each `RedirectURIs` entry must be an absolute URL with a scheme and must not contain control characters (`\r`, `\n`, `\t`, `\0`). Newline-containing URIs are rejected specifically to prevent smuggling extra callbacks past the allow-list.
+- `Trusted` defaults to `false`, which means the user is asked for consent. See [Consent](#consent).
+- Each `RedirectURIs` entry must be an absolute URI with a scheme. It must not contain spaces or control characters, must not have a fragment (`#`), must not use the `javascript:`, `data:`, `vbscript:` or `file:` scheme, and must not already carry one of the query parameters the authorization response sets (`code`, `state`, `error`, `error_description`, `error_uri`, `iss`). Custom application schemes (`myapp://callback`, `com.example.app:/oauth`) and `http://` URIs, including loopback addresses for native apps, are accepted. `Client.Validate` enforces this; `WithClient` panics on a violation, and a URI that would fail it is not redirected to even if a `ClientStore` returns it.
+- The authorization response is appended to the registered URI as text: an existing query is kept byte for byte, in order, and `code`/`state` (or `error`/…) are added after it.
 
 ### Confidential Clients
 
@@ -232,36 +239,97 @@ Public clients:
 
 ## Consent
 
-The `/oauth/authorize` endpoint does not render a consent UI. By default, any authenticated user's request is treated as an approval — safe only when all registered clients are first-party (you trust every client equally, e.g., your own apps and internal services).
+Being signed in is not the same as agreeing. Any website can send a signed-in user's browser to `/oauth/authorize`, so the endpoint never issues a code just because a session exists. Unless the client is marked `Trusted`, the user must approve the request on a consent page first.
 
-For multi-tenant or third-party setups, supply a custom `UserAuthorizationHandler` that enforces an explicit consent step. The handler can redirect the browser to your consent page, verify a signed approval token on return, and then resolve the user's subject:
+1. `GET /oauth/authorize?...` for an untrusted client returns the consent page. No code is issued.
+2. The page shows the client's name and ID, the requested scopes, the signed-in user and the redirect URI, with **Approve** and **Deny** buttons.
+3. The form POSTs back to `/oauth/authorize`. On approve the code is issued and the browser is redirected to the client; on deny the client receives `error=access_denied`.
+
+Consent is **not remembered**. Every authorization request for an untrusted client is confirmed again.
+
+### What protects the approval
+
+- The decision is only accepted from the body of a `POST`. A `GET`, or a decision in the query string, shows the page again.
+- The form carries a token and the browser holds a matching `HttpOnly`, `SameSite=Lax` cookie (`pf-oauth-consent`, scoped to `/oauth/authorize`), built on prefab's signed CSRF tokens. Another site can neither read the token nor set the cookie.
+- The token is an HMAC over the cookie value, the signed-in user, and the request's `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge` and `code_challenge_method`. Changing any of them, or submitting the form as a different user or from a different browser, invalidates it, so an approval cannot be replayed for a different request.
+- A form is valid for 10 minutes and for one decision. Each rendered form has its own random identifier; once a decision made with it is accepted, approve or deny, the same form is refused, even when it is resubmitted with the original cookie. The server process remembers used forms until they would have expired, at most 50 per user: a user with 50 accepted decisions in the last 12 minutes gets `429 Too Many Requests` with `Retry-After` for further decisions until earlier ones age out (the refused form can be resubmitted), a warning naming the user is logged, and no other user is affected. This memory is **per process**: an instance that did not see the first submission would accept a replay of it. Only someone who already holds the user's consent cookie and the submitted form can attempt that, within the form's 10 minutes.
+- Anything that fails these checks shows the consent page again. It is never treated as approval.
+- The page is served with `Cache-Control: no-store`, `X-Frame-Options: DENY` and a Content-Security-Policy with `frame-ancestors 'none'` and `default-src 'none'`, contains no script, and escapes every value it displays.
+
+The signing key comes from the first of: `WithConsentSigningKey`; the `oauth.consentSigningKey` config key; the server's CSRF signing key, whether that was set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`. The consent key is always derived from the chosen key, so consent forms and CSRF tokens are not interchangeable. A key that is supplied but empty fails startup. If the server's CSRF key is itself a random per-process key (nothing configured; prefab logs a warning), approvals do not survive a restart or cross instances.
+
+### Who can use the authorization endpoint
+
+`/oauth/authorize` is for a person in a browser. It refuses, with `error=access_denied`, any request that:
+
+- carries an `Authorization` header, of any scheme and whether or not it is valid. That covers OAuth access tokens, prefab identity tokens sent as a bearer, and API keys. (`Grpc-Metadata-*` request headers are dropped by the server and are not a credential at all);
+- is authenticated by an OAuth access token by any other route;
+- resolves to a delegated identity (an administrator acting as the user).
+
+This applies to the initial `GET` and to the consent `POST`, to `Trusted` clients as well, and before `WithUserAuthorizationHandler` runs. Without it, a client holding any access token for a user could run the authorization flow as that user: approve wider scopes for itself, or obtain first-party tokens through a `Trusted` client. What counts as a session is the identity cookie, plus any identity extractor you registered that does not read the `Authorization` header. If you have such an extractor and it accepts a credential that software can hold (an API key in a custom header, for example), reject it in your own `WithUserAuthorizationHandler`.
+
+What this does and does not establish. The rule keeps a credential that arrives in the `Authorization` header out of the authorization flow; it does not, and cannot, tell a browser from a program. The identity cookie is itself a bearer credential: whatever holds a valid one is the user as far as the server can tell. So the same prefab identity token that is refused in the `Authorization` header is accepted when it is sent as the identity cookie, and a script that holds a user's session cookie (or an identity token obtained with `issue_token`, placed in a `Cookie` header) can load the consent page, submit it and obtain grants, exactly as that user's browser can. An OAuth access token placed in the cookie is not accepted: it is not an identity token.
+
+Those grants are independent of the session they were made in. Signing out, or blocking that session, does not end them: the access and refresh tokens keep working until they expire or the grant is revoked. To revoke, the client calls `/oauth/revoke`; server side, delete the grant's records from your `TokenStore` (for a user, every record with that `UserID`) or block the access token's session with `auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))`. See [Ending a token or a grant](#ending-a-token-or-a-grant). If a session may have been stolen, ending the session is not enough: remove that user's grants as well.
+
+### Trusted (first-party) clients
+
+```go
+oauth.Client{
+    ID:           "our-web-app",
+    Secret:       stored,
+    RedirectURIs: []string{"https://app.example.com/callback"},
+    Trusted:      true, // operated by us: signing in is enough
+}
+```
+
+A trusted client receives a code as soon as the user is signed in, with no prompt. That is appropriate only for applications operated by the same party as the server, because for such a client any site can trigger a code to be delivered to the client's registered redirect URI. `Trusted` is `false` unless you set it, including for clients loaded from a `ClientStore` that does not persist the field, so the default is always to ask. Do not expose it in any client-registration API.
+
+### Your own consent page
+
+```go
+oauth.NewBuilder().
+    WithConsentPage(func(w http.ResponseWriter, r *http.Request, c oauth.ConsentRequest) {
+        // c.Client, c.UserID, c.Scopes, c.RedirectURI describe the request.
+        // Render a form that POSTs to c.FormAction with every c.FormFields
+        // entry as a hidden field, and a submit control named
+        // oauth.ConsentDecisionField with value oauth.ConsentApprove or
+        // oauth.ConsentDeny.
+        consentTemplate.Execute(w, c) // html/template: escape everything
+    }).
+    Build()
+```
+
+The plugin still decides when consent is needed and still verifies the submission; the renderer only draws the page. The anti-framing and `no-store` headers and the cookie are set before the renderer runs. If you replace the Content-Security-Policy, keep `frame-ancestors 'none'`, and do not add a `form-action` directive that excludes your clients' redirect URIs (some browsers apply it to the redirect that follows the form submission). The decision must come from the user pressing a button: do not submit the form from script. The client's name is chosen by whoever registered the client, so show its ID and redirect URI as well.
+
+### Resolving the user
+
+`WithUserAuthorizationHandler` controls how `/oauth/authorize` finds the signed-in user. The default reads `auth.IdentityFromContext`; an unauthenticated request is answered with `error=access_denied` at the client's redirect URI. To send unauthenticated users to a login page instead:
 
 ```go
 oauth.NewBuilder().
     WithUserAuthorizationHandler(func(w http.ResponseWriter, r *http.Request) (string, error) {
         identity, err := auth.IdentityFromContext(r.Context())
         if err != nil {
-            return "", err
+            http.Redirect(w, r, "/login?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
+            return "", nil // response written; no code is issued
         }
-
-        // Check for a valid consent token (double-submit cookie pattern).
-        submitted := r.FormValue("consent")
-        cookie, cookieErr := r.Cookie("oauth-consent-csrf")
-        if submitted != "" && cookieErr == nil && submitted == cookie.Value {
-            if err := prefab.VerifyCSRFToken(submitted, signingKey); err == nil {
-                return identity.Subject, nil
-            }
-        }
-
-        // No valid approval — redirect to the consent page with the
-        // original authorize params preserved.
-        http.Redirect(w, r, "/consent?"+r.URL.RawQuery, http.StatusFound)
-        return "", nil
+        return identity.Subject, nil
     }).
     Build()
 ```
 
-The consent page mints a CSRF token via `prefab.GenerateCSRFToken`, sets it as a cookie, and embeds it as a hidden form field. On approval, the form POSTs back to a handler that replays the authorize request with the consent token attached. See [examples/oauthserver](../../examples/oauthserver) for a full working implementation.
+The handler runs on every request that reaches that step: the `GET` that starts an authorization and the `POST` of the consent form. It runs only after the client and redirect URI have been validated, the rest of the request has been checked, and requests carrying an `Authorization` header or a delegated identity have been refused. It identifies the user; it does not grant consent. Returning a subject for an untrusted client leads to the consent page, not to a code. Identify the user from a browser session only.
+
+### Authorization request rules
+
+- `client_id` must name a registered client and `redirect_uri` must be present and equal, character for character, to one of its registered URIs. There is no prefix, wildcard or normalised matching. If either check fails the response is a `400` and nothing is sent to the supplied URI.
+- Only after both checks pass are errors reported by redirecting to the client (`error`, `error_description`, and `state` if one was sent).
+- `state` is returned unchanged on success and on error.
+- Only `response_type=code` is supported.
+- A request parameter that appears more than once is rejected.
+- With `oauth.enforcePkce` on (the default): public clients must send `code_challenge`, and any client that sends one must use `code_challenge_method=S256`.
+- A code is single use and is bound to the client, the redirect URI and the PKCE challenge. The token request must repeat the same `redirect_uri` and present the matching `code_verifier`. Single use is enforced within a process always, and across instances when the token store implements `oauth.CodeConsumer` (see [Persistent Storage](#persistent-storage)).
 
 ## Authentication and Scope-Based Authorization
 
@@ -403,6 +471,20 @@ Response includes:
 - Supported authentication methods
 - Supported PKCE methods
 
+### Issuer
+
+The issuer is the public base URL of the server. It is reported as `issuer` in the metadata document and `iss` in introspection responses, and every endpoint URL in the metadata document is built from it. It is resolved once, at startup, from the first of:
+
+1. `oauth.WithIssuer(...)`
+2. the `oauth.issuer` config key
+3. the server's `address` config key
+
+The chosen value must be an origin: `http://` or `https://`, a host, and optionally a port. The scheme and host are lower-cased and a trailing slash is dropped. Spaces, credentials, a query, a fragment and a path are rejected. If the value is not acceptable, or if none is set, the server fails to start with an error naming `oauth.issuer`. A malformed higher-precedence value is an error rather than a reason to fall through.
+
+A path is rejected because the plugin serves its endpoints at fixed paths on the host root (`/oauth/authorize`, `/.well-known/oauth-authorization-server`, …) and scopes the consent cookie and form to `/oauth/authorize`. An issuer such as `https://example.com/auth` would advertise endpoint URLs under `/auth`, where nothing is served. Serve the OAuth endpoints on a host of their own. The consent cookie is marked `Secure` when the issuer's scheme is `https`.
+
+The issuer is never derived from the request. `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are controlled by the caller unless a proxy overwrites them, and a metadata document built from them would let an attacker point clients at endpoints of their choosing. Behind a TLS-terminating proxy, set `oauth.issuer` (or `address`) to the external `https://` URL.
+
 ## Endpoints
 
 | Endpoint | Method | Description |
@@ -430,10 +512,10 @@ OAuth errors are returned as JSON following RFC 6749 §5.2:
 | `invalid_client` | Unknown client, wrong secret, public client misconfigured with a secret |
 | `invalid_grant` | Bad/expired authorization code, invalid refresh token, PKCE verifier mismatch |
 | `invalid_scope` | Requested scope not permitted for the client; refresh tried to escalate scope |
-| `access_denied` | User denied consent, or redirect URI not in the client's allow list |
+| `access_denied` | User denied consent, or is not signed in |
 | `unauthorized_client` | Client not allowed to use this grant type |
 
-For the authorization endpoint, errors are delivered as a redirect to the client's `redirect_uri` with `error=` and `state=` query parameters (when the redirect URI is valid; otherwise the response is a plain 400).
+For the authorization endpoint, errors are delivered as a redirect to the client's `redirect_uri` with `error=` and `state=` query parameters, but only once the client and redirect URI have been validated. An unknown client, or a `redirect_uri` that is missing or not registered for the client, gets a plain `400` and no redirect.
 
 ## Storage
 
@@ -475,7 +557,17 @@ type TokenStore interface {
     RemoveByAccess(ctx context.Context, access string) error
     RemoveByRefresh(ctx context.Context, refresh string) error
 }
+
+// Optional. Implement it on a TokenStore that several instances share.
+type CodeConsumer interface {
+    ConsumeCode(ctx context.Context, code string) (TokenInfo, error)
+}
 ```
+
+Two rules for a `TokenStore`:
+
+- **"No record" is `oauth.ErrInvalidGrant`.** Every `GetBy…` method (and `ConsumeCode`) must return `oauth.ErrInvalidGrant`, or an error wrapping it, when nothing is stored under the key. The plugin answers that with `invalid_grant`. Any other error is treated as a storage failure and answered with `500 server_error`, so a store that returns `sql.ErrNoRows` makes a replayed or mistyped code look like an outage.
+- **Authorization codes are single use; across instances that is the store's job.** The plugin makes redemption atomic within one process. go-oauth2 reads a code and then removes it, so two instances sharing a store can both read it before either removes it, and both issue tokens. To close that window, implement the optional `oauth.CodeConsumer` interface: `ConsumeCode` deletes the record stored under a code digest and returns it, atomically, and returns `oauth.ErrInvalidGrant` when there is none (in SQL, one `DELETE … RETURNING`). The plugin detects it with a type assertion, calls it in place of `RemoveByCode`, and refuses the token request unless it returns the record. Stores that do not implement it keep working, with per-process single use only. The built-in in-memory store implements it.
 
 #### Tokens at rest
 
@@ -575,8 +667,9 @@ Then visit http://localhost:8000 to test the OAuth flows.
 - **Client secrets**: Generate them with `GenerateClientSecret`, persist only the hashed form, and never commit them to version control. Confidential clients must set a non-empty secret; public clients must not.
 - **Tokens at rest**: Token stores hold SHA-256 digests of codes and tokens, never the values themselves. Leave `oauth.legacyRawTokenLookup` off outside a migration window.
 - **PKCE**: Enable `oauth.enforcePkce` for public clients. Only the S256 method is accepted when enforcement is on.
-- **Redirect URIs**: Whitelist exact URIs, never use wildcards. Control characters and relative URLs are rejected at registration.
-- **HTTPS**: Use HTTPS in production for all OAuth endpoints. Set `oauth.issuer` explicitly to a stable https URL so metadata doesn't depend on request headers.
+- **Redirect URIs**: Whitelist exact URIs, never use wildcards. Relative URLs, spaces and control characters, fragments and the `javascript:`, `data:`, `vbscript:` and `file:` schemes are rejected at registration.
+- **HTTPS**: Use HTTPS in production for all OAuth endpoints. Set `oauth.issuer` to a stable https URL. The issuer and metadata URLs come from configuration only; `Host` and `X-Forwarded-*` headers are ignored.
 - **Scopes**: Grant minimum necessary scopes for each client. Scope allowlists are enforced on all grant types; refresh tokens cannot escalate scope beyond the original grant.
-- **Consent**: The plugin does not render a consent UI. When integrating the `/oauth/authorize` endpoint with third-party clients, interpose your own approval step so an authenticated user's session cannot be used to issue tokens to an attacker-registered client without explicit approval.
+- **Consent**: Untrusted clients always get a consent prompt, protected against CSRF, replay and clickjacking. Mark a client `Trusted` only if you operate it, and never from user input.
+- **Session cookie only**: `/oauth/authorize` refuses requests that carry an `Authorization` header or a delegated identity, so the holder of an access token or API key cannot authorize on the user's behalf. Whoever holds the user's session cookie can, like the user's browser, and grants made that way outlive the session until revoked.
 - **Token expiry**: Use short-lived access tokens and longer refresh tokens. Revoking either side of a grant invalidates both.

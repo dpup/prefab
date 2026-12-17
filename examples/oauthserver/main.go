@@ -3,7 +3,7 @@
 // This example shows:
 // - Setting up an OAuth authorization server
 // - Registering OAuth clients
-// - Interposing an explicit consent step before code issuance
+// - The built-in consent page shown before a code is issued
 // - Protecting endpoints with OAuth scopes
 // - Using the authorization code flow
 //
@@ -26,8 +26,6 @@ import (
 	"html"
 	"log"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/dpup/prefab"
@@ -36,15 +34,11 @@ import (
 	"github.com/dpup/prefab/plugins/oauth"
 )
 
-// consentSigningKey signs the CSRF/consent tokens handed to the browser. In a
-// real deployment, pull this from config or KMS; hardcoding is fine for a demo.
-var consentSigningKey = []byte("demo-consent-signing-key-change-me")
-
-// consentCookieName holds the CSRF token that guards the consent form.
-const consentCookieName = "oauth-consent-csrf"
-
 func main() {
-	// Create OAuth plugin with demo clients and a consent-enforcing handler.
+	// Create OAuth plugin with demo clients. Neither client is marked Trusted,
+	// so the plugin shows its consent page before issuing a code. Use
+	// WithConsentPage to render your own page, or set Trusted on first-party
+	// clients to skip the prompt.
 	oauthPlugin := oauth.NewBuilder().
 		// A confidential client for server-to-server communication
 		WithClient(oauth.Client{
@@ -66,9 +60,6 @@ func main() {
 		WithAccessTokenExpiry(time.Hour).
 		WithRefreshTokenExpiry(7 * 24 * time.Hour).
 		WithIssuer("http://localhost:8000").
-		// Require an explicit consent step rather than auto-approving any
-		// authenticated user's request.
-		WithUserAuthorizationHandler(consentGatedAuthorization).
 		Build()
 
 	server := prefab.New(
@@ -76,7 +67,6 @@ func main() {
 		prefab.WithPlugin(fakeauth.Plugin()),
 		prefab.WithPlugin(oauthPlugin),
 		prefab.WithHTTPHandler("/", homeHandler()),
-		prefab.WithHTTPHandler("/consent", consentHandler()),
 		prefab.WithHTTPHandler("/callback", callbackHandler()),
 		prefab.WithHTTPHandler("/api/public", publicHandler()),
 		prefab.WithHTTPHandler("/api/protected", protectedHandler()),
@@ -91,203 +81,6 @@ func main() {
 	if err := server.Start(); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
-}
-
-// consentGatedAuthorization is the custom UserAuthorizationHandler that
-// interposes a consent step between "user is authenticated" and "code is
-// issued." It expects the request to carry a `consent` form value holding a
-// signed CSRF token which must match the cookie set by the consent page.
-// If no valid token is present, it redirects the browser to /consent with the
-// original authorize parameters preserved.
-func consentGatedAuthorization(w http.ResponseWriter, r *http.Request) (string, error) {
-	identity, err := auth.IdentityFromContext(r.Context())
-	if err != nil {
-		// Not authenticated — let go-oauth2's default error redirect fire so
-		// the client sees a proper error rather than a consent page.
-		return "", err
-	}
-
-	submitted := r.FormValue("consent")
-	cookie, cookieErr := r.Cookie(consentCookieName)
-
-	// If the request carries a submitted token that matches the cookie and
-	// has a valid HMAC, treat it as explicit approval.
-	if submitted != "" && cookieErr == nil && submitted == cookie.Value {
-		if verifyErr := prefab.VerifyCSRFToken(submitted, consentSigningKey); verifyErr == nil {
-			// Consume the cookie so the approval can't be replayed.
-			http.SetCookie(w, &http.Cookie{
-				Name:     consentCookieName,
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				SameSite: http.SameSiteLaxMode,
-			})
-			return identity.Subject, nil
-		}
-	}
-
-	// No (or invalid) approval — bounce the browser through our consent page,
-	// preserving the authorize params so we can replay them on approval.
-	redirect := "/consent?" + r.URL.RawQuery
-	http.Redirect(w, r, redirect, http.StatusFound)
-	return "", nil
-}
-
-// consentHandler shows a consent page for GET requests and replays the
-// authorize request with a signed consent token on POST (approval).
-func consentHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			renderConsentPage(w, r)
-		case http.MethodPost:
-			handleConsentApproval(w, r)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	})
-}
-
-// renderConsentPage shows the approval form. It mints a fresh CSRF token,
-// sets it as a cookie, and embeds it in the form as a hidden field.
-func renderConsentPage(w http.ResponseWriter, r *http.Request) {
-	params := r.URL.Query()
-	clientID := params.Get("client_id")
-	scope := params.Get("scope")
-
-	if clientID == "" {
-		http.Error(w, "missing client_id", http.StatusBadRequest)
-		return
-	}
-
-	token := prefab.GenerateCSRFToken(consentSigningKey)
-	http.SetCookie(w, &http.Cookie{
-		Name:     consentCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   600, // 10 minutes
-	})
-
-	// Build hidden fields that replay the original authorize params on approval.
-	var hiddenFields strings.Builder
-	for key, values := range params {
-		for _, v := range values {
-			fmt.Fprintf(&hiddenFields, `<input type="hidden" name="%s" value="%s">`,
-				html.EscapeString(key), html.EscapeString(v))
-		}
-	}
-
-	scopeList := "<em>(no specific scopes requested)</em>"
-	if scope != "" {
-		var items []string
-		for _, s := range strings.Fields(scope) {
-			items = append(items, "<li><code>"+html.EscapeString(s)+"</code></li>")
-		}
-		scopeList = "<ul>" + strings.Join(items, "") + "</ul>"
-	}
-
-	page := fmt.Sprintf(`<!DOCTYPE html>
-<html>
-<head>
-    <title>Authorize %s</title>
-    <style>
-        body { font-family: system-ui, sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; }
-        .card { padding: 30px; border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
-        .btn { padding: 10px 20px; border: 0; border-radius: 4px; cursor: pointer; margin-right: 10px; font-size: 16px; }
-        .btn-approve { background: #28a745; color: white; }
-        .btn-deny { background: #dc3545; color: white; }
-        .scope { background: #e9ecef; padding: 2px 6px; border-radius: 3px; font-family: monospace; }
-    </style>
-</head>
-<body>
-    <div class="card">
-        <h1>Authorize <strong>%s</strong>?</h1>
-        <p>This application is requesting the following permissions:</p>
-        %s
-        <form method="POST" action="/consent">
-            %s
-            <input type="hidden" name="consent" value="%s">
-            <button class="btn btn-approve" name="decision" value="approve">Approve</button>
-            <button class="btn btn-deny" name="decision" value="deny">Deny</button>
-        </form>
-        <p style="margin-top: 20px; color: #666; font-size: 14px;">
-            You'll be redirected back to the application after you decide.
-        </p>
-    </div>
-</body>
-</html>`,
-		html.EscapeString(clientID),
-		html.EscapeString(clientID),
-		scopeList,
-		hiddenFields.String(),
-		html.EscapeString(token))
-
-	w.Header().Set("Content-Type", "text/html")
-	_, _ = w.Write([]byte(page))
-}
-
-// handleConsentApproval handles the form POST. On approve, it replays the
-// authorize request with the consent token attached so the oauth plugin's
-// consentGatedAuthorization handler can verify and proceed.
-func handleConsentApproval(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
-		return
-	}
-
-	decision := r.FormValue("decision")
-	clientID := r.FormValue("client_id")
-	redirectURI := r.FormValue("redirect_uri")
-	state := r.FormValue("state")
-	consent := r.FormValue("consent")
-
-	cookie, err := r.Cookie(consentCookieName)
-	if err != nil || cookie.Value == "" || cookie.Value != consent {
-		http.Error(w, "missing or mismatched consent token", http.StatusForbidden)
-		return
-	}
-	if err := prefab.VerifyCSRFToken(consent, consentSigningKey); err != nil {
-		http.Error(w, "invalid consent token", http.StatusForbidden)
-		return
-	}
-
-	if decision != "approve" {
-		// User denied — redirect to the client's redirect_uri with an OAuth
-		// access_denied error per RFC 6749.
-		if redirectURI == "" {
-			http.Error(w, "access denied", http.StatusForbidden)
-			return
-		}
-		q := url.Values{}
-		q.Set("error", "access_denied")
-		q.Set("error_description", "The user denied the request")
-		if state != "" {
-			q.Set("state", state)
-		}
-		http.Redirect(w, r, redirectURI+"?"+q.Encode(), http.StatusFound)
-		return
-	}
-
-	// Replay the original authorize request, preserving all params and
-	// attaching the consent token so the plugin's handler lets it through.
-	authorizeParams := url.Values{}
-	for key, values := range r.PostForm {
-		if key == "decision" {
-			continue
-		}
-		for _, v := range values {
-			authorizeParams.Add(key, v)
-		}
-	}
-	if clientID == "" || redirectURI == "" {
-		http.Error(w, "missing required authorize parameters", http.StatusBadRequest)
-		return
-	}
-
-	http.Redirect(w, r, "/oauth/authorize?"+authorizeParams.Encode(), http.StatusFound)
 }
 
 // homeHandler serves a simple HTML page for testing OAuth flows.

@@ -122,23 +122,18 @@ func postForm(t *testing.T, h http.Handler, path string, form url.Values, client
 	return w, body
 }
 
-// obtainCode drives /oauth/authorize as the signed-in user and returns the
-// authorization code delivered to the client's redirect URI.
+// obtainCode drives /oauth/authorize as the signed-in user, approves the
+// consent prompt, and returns the authorization code delivered to the
+// client's redirect URI.
 func obtainCode(t *testing.T, p *OAuthPlugin, subject, scope string) string {
 	t.Helper()
-	q := url.Values{
-		"client_id":             {"web"},
-		"response_type":         {"code"},
-		"redirect_uri":          {testRedirectURI},
-		"scope":                 {scope},
-		"state":                 {"st4te"},
-		"code_challenge":        {testChallenge},
-		"code_challenge_method": {"S256"},
-	}
-	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil).WithContext(testCtx(subject))
-	w := httptest.NewRecorder()
-	p.authorizeHandler().ServeHTTP(w, req)
-	require.Equal(t, http.StatusFound, w.Code, w.Body.String())
+	q := authorizeQuery("web")
+	q.Set("scope", scope)
+	page := authorizeGET(p, subject, q)
+	require.Equal(t, http.StatusOK, page.Code, "expected the consent page: %s", page.Body.String())
+
+	w := submitConsent(p, subject, consentForm(t, page), ConsentApprove, page.Result().Cookies())
+	require.Equal(t, http.StatusSeeOther, w.Code, w.Body.String())
 	loc, err := url.Parse(w.Header().Get("Location"))
 	require.NoError(t, err)
 	require.Equal(t, "st4te", loc.Query().Get("state"))
@@ -192,12 +187,17 @@ func hashedTestPlugin(store TokenStore, mod func(*Builder)) *OAuthPlugin {
 		}).
 		WithClient(Client{ID: "other", Secret: "other-secret", RedirectURIs: []string{testRedirectURI}}).
 		WithIssuer("https://auth.example.com").
+		WithConsentSigningKey(testConsentKey).
 		WithTokenStore(store)
 	if mod != nil {
 		mod(b)
 	}
 	return b.Build()
 }
+
+// testConsentKey lets tests drive the consent step without running Init,
+// which is what normally resolves the consent signing key.
+var testConsentKey = []byte("test-only-consent-signing-key-0123456789")
 
 // TestTokenStore_NeverReceivesRawTokens runs every flow that touches the
 // token store and asserts the store only ever saw digests.
@@ -1024,7 +1024,8 @@ func TestLegacyRawTokenLookup_StoreErrorIsNotAMiss(t *testing.T) {
 				"grant_type": {"authorization_code"}, "code": {code},
 				"redirect_uri": {testRedirectURI}, "code_verifier": {testVerifier},
 			}, "web", "web-secret")
-			assert.NotEqual(t, http.StatusOK, w.Code)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+			assert.Equal(t, "temporarily_unavailable", body["error"])
 			assert.Nil(t, body["access_token"])
 			assertNoneRaw(t, store, secrets)
 

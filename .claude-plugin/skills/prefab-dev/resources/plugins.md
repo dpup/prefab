@@ -93,6 +93,8 @@ type PluginWithShutdown interface {
 6. **Running** - Server runs with all plugins active
 7. **Shutdown** - `Shutdown()` is called in reverse order
 
+A plugin that signs something of its own can base its key on the server's CSRF signing key: `prefab.CSRFSigningKeyFromContext(ctx)`, called with the context `Init` receives, returns the key the server actually uses (set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`), or nil if there is none. Do not sign with it directly; derive a purpose-specific key from it, for example an HMAC of a fixed label.
+
 ## Example: Metrics Plugin
 
 ```go
