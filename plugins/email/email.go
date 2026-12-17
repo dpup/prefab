@@ -103,6 +103,7 @@ func init() {
 			Key:         "email.smtp.password",
 			Description: "SMTP authentication password",
 			Type:        "string",
+			Secret:      true,
 		},
 		// No Default is registered for requireTLS: a default written to the
 		// configuration under one spelling would be indistinguishable from an

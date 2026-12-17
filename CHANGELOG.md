@@ -143,6 +143,13 @@ finished. More breaking changes will be added to this list before it ships.
   lower-cased, and the normalised address is used for both the mail and the identity.
 - The SMTP client no longer discloses the machine's host name: `EHLO` uses the host of the
   server's `address` setting (or `localhost`) and `Message-ID` the domain of the from address.
+- **Breaking:** Templates no longer receive the whole configuration. `.Config` contains only
+  `name`, `address` and the keys listed in the new `templates.exposeConfig` setting (or
+  `templates.WithExposedConfig`). Keys registered as secret (`auth.signingKey`,
+  `email.smtp.password`, `auth.google.secret`, ...) are never exposed and listing one is a startup
+  error; keys reached through a prefix entry are skipped when their name or value looks like a
+  credential; only plain values (strings, numbers, booleans, lists and string-keyed maps) are
+  exposed. Previously any template could read signing keys, SMTP passwords and OAuth secrets.
 
 ### Added
 
@@ -188,6 +195,10 @@ finished. More breaking changes will be added to this list before it ships.
 - `email.Message` and `email.Attachment`, a prefab-owned message type, and `Message.Validate`.
 - `email.NormalizeAddress` for validating addresses supplied by users, `email.FormatAddress` for
   building `"Display Name" <addr>` safely, and `email.ParseAddress`.
+- `templates.exposeConfig` config key and `templates.WithExposedConfig` option to choose which
+  configuration keys templates can read. `templates.Plugin` now accepts options.
+- `Secret` field on `prefab.ConfigKeyInfo` to register a config key as a credential. prefab sets
+  it for the signing keys, the Google client secret and the SMTP password.
 
 ### Changed
 
@@ -228,6 +239,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** The SMTP sender rejects addresses with non-ASCII characters in the local part or
   domain (no SMTPUTF8 or IDN support); use the `xn--` form of the domain.
 - The magic-link email subject has leading, trailing and repeated whitespace removed.
+- **Breaking:** A template file that reads a literal config key that is not exposed (for example
+  `{{index .Config "app.version"}}`) fails to load, with an error naming the template and the key.
+  Inside `{{define}}` blocks the same finding is logged as a warning.
 
 ### Deprecated
 
@@ -270,6 +284,8 @@ finished. More breaking changes will be added to this list before it ships.
   application config files with `LoadConfigEnv`.
 - Corrected the environment variable names for SMTP credentials
   (`PF__EMAIL__SMTP__USERNAME`, `PF__EMAIL__SMTP__PASSWORD`).
+- Corrected the template docs: `.Config` is a flat map keyed by the full dotted name
+  (`{{index .Config "app.version"}}`), not a nested structure.
 
 ## [0.6.2] - 2026-12-17
 

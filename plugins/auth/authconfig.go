@@ -35,6 +35,7 @@ func init() {
 			Key:         "auth.signingKey",
 			Description: "JWT signing key for identity tokens",
 			Type:        "string",
+			Secret:      true,
 		},
 		prefab.ConfigKeyInfo{
 			Key:         "auth.expiration",

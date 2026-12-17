@@ -140,6 +140,7 @@ func init() {
 			Key:         "auth.google.secret",
 			Description: "Google OAuth2 client secret",
 			Type:        "string",
+			Secret:      true,
 		},
 	)
 }

@@ -69,6 +69,7 @@ func init() {
 			Key:         "auth.magiclink.signingKey",
 			Description: "JWT signing key for magic link tokens",
 			Type:        "string",
+			Secret:      true,
 		},
 		prefab.ConfigKeyInfo{
 			Key:         "auth.magiclink.expiration",

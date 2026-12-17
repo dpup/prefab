@@ -68,6 +68,13 @@ templates:
   dirs:
   - ./templates/default
 
+  # Config keys (or key prefixes) that templates may read through .Config, in
+  # addition to `name` and `address`. A key listed exactly is exposed as it is;
+  # keys beneath a prefix are skipped when their name or value looks like a
+  # credential. Keys registered as secret are never exposed.
+  # exposeConfig:
+  # - app
+
 # Email sending configuration.
 email:
   from: me@example.com
