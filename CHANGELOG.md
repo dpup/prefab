@@ -58,6 +58,12 @@ may change between minor versions).
 
   **Action required** if your frontend is on a different origin from the API:
   add that origin to `auth.redirectAllowlist`.
+- **JWT parsing now pins HS256.** `auth.ParseIdentityToken` and the magic-link
+  token parser pass `jwt.WithValidMethods([]string{"HS256"})`, so tokens signed
+  with any other algorithm are rejected even when the signature would verify.
+  This was not exploitable (an HMAC key only satisfies the HMAC family), but the
+  allowlist is the standard guard against algorithm confusion. Compatible unless
+  something mints HS384/HS512 tokens with the same key (#51, #52).
 
 ### Added
 

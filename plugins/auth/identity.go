@@ -131,6 +131,10 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 		func(token *jwt.Token) (interface{}, error) {
 			return signingKeyFromContext(ctx), nil
 		},
+		// Identity tokens are only ever minted with HS256. Pinning the accepted
+		// algorithm guards against algorithm confusion should the key func ever
+		// return a non-HMAC key.
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(address), // TODO: Possibly relax to allow tokens created by other issuers.
 		jwt.WithAudience(address),
 		jwt.WithLeeway(jwtLeeway),

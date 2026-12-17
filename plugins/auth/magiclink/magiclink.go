@@ -273,6 +273,8 @@ func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) 
 		func(token *jwt.Token) (interface{}, error) {
 			return p.signingKey, nil
 		},
+		// Magic-link tokens are only ever minted with HS256; reject anything else.
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(jwtIssuer),
 		jwt.WithAudience(jwtAudience),
 		jwt.WithLeeway(jwtLeeway),

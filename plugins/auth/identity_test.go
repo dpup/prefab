@@ -388,3 +388,49 @@ func TestCustomIdentityExtractor_usingAuthHeader(t *testing.T) {
 	require.NoError(t, err, "failed to extract identity from auth header with custom extractor present")
 	assert.Equal(t, expected, actual, "identity from auth header with custom extractor present does not match")
 }
+
+// resignToken re-signs the claims of an existing identity token with a
+// different signing method, keeping the claims byte-for-byte equivalent.
+func resignToken(t *testing.T, tokenString string, method jwt.SigningMethod, key any) string {
+	t.Helper()
+	claims := &Claims{}
+	_, _, err := jwt.NewParser().ParseUnverified(tokenString, claims)
+	require.NoError(t, err)
+	out, err := jwt.NewWithClaims(method, claims).SignedString(key)
+	require.NoError(t, err)
+	return out
+}
+
+func TestParseIdentityToken_pinsHS256(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	ctx := injectSigningKey(key)(t.Context())
+
+	original, err := IdentityToken(ctx, Identity{
+		Subject:  "1",
+		Provider: "test",
+		AuthTime: time.Now(),
+	})
+	require.NoError(t, err)
+
+	// Control: the same claims re-signed with HS256 are accepted, so the
+	// rejections below are attributable to the algorithm alone.
+	_, err = ParseIdentityToken(ctx, resignToken(t, original, jwt.SigningMethodHS256, []byte(key)))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		method jwt.SigningMethod
+		key    any
+	}{
+		{"HS384 with the correct key", jwt.SigningMethodHS384, []byte(key)},
+		{"HS512 with the correct key", jwt.SigningMethodHS512, []byte(key)},
+		{"none", jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseIdentityToken(ctx, resignToken(t, original, tt.method, tt.key))
+			require.Error(t, err)
+			require.ErrorIs(t, err, jwt.ErrTokenSignatureInvalid)
+		})
+	}
+}
