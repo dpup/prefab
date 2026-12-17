@@ -1265,6 +1265,8 @@ func TestOAuthPlugin_RefreshToken_RequiresClientAuth(t *testing.T) {
 		form.Set("client_secret", "correct-secret")
 		req := httptest.NewRequest("POST", "/oauth/token", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		// A refresh is refused unless revocation can be checked.
+		req = req.WithContext(testCtx(""))
 		w := httptest.NewRecorder()
 
 		handler.ServeHTTP(w, req)
@@ -1617,7 +1619,7 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 		if auth != "" {
 			md.Set("authorization", auth)
 		}
-		return metadata.NewIncomingContext(context.Background(), md)
+		return metadata.NewIncomingContext(testCtx(""), md)
 	}
 
 	t.Run("no bearer returns ErrNotFound", func(t *testing.T) {

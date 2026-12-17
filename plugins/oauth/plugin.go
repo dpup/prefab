@@ -934,7 +934,12 @@ func oauthSessionID(accessToken string) string {
 // TokenInfo. Use it to block a specific token through the auth plugin's
 // blocklist without ever handling the token itself:
 //
-//	auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))
+//	auth.Block(ctx, oauth.SessionIDForTokenDigest(info.Access), expiresAt)
+//
+// where expiresAt is when the grant's refresh token expires
+// (info.RefreshCreateAt.Add(info.RefreshExpiresIn)), or the zero time to keep
+// the block indefinitely. An entry that expires before the refresh token does
+// lets the refresh token be used again.
 //
 // A blocked session fails authentication with auth.ErrRevoked, and the
 // refresh token issued with that access token is refused and removed when it

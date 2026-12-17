@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/dpup/prefab/plugins/eventbus"
 	"github.com/dpup/prefab/serverutil"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 )
 
 // LoginHandler is a function which allows delegation of login requests.
@@ -93,22 +95,58 @@ func (s *impl) Login(ctx context.Context, in *LoginRequest) (*LoginResponse, err
 	return nil, errors.NewC("auth: unknown or unregistered provider", codes.InvalidArgument)
 }
 
+// Logout ends the session of the caller.
+//
+// It revokes every identity token the request presents: the one in the
+// identity cookie and the one in the Authorization header, which may belong
+// to different sessions. A client that only holds a bearer token can log out
+// too. The cookie is then cleared and the caller redirected.
+//
+// Success is reported only when every presented token that was still valid
+// has been revoked. If one cannot be revoked (the blocklist is unavailable,
+// after a few attempts) the response is Unavailable, the cookie is left in
+// place and no redirect is sent, so that the client still holds the
+// credential and can try again. Clearing the cookie at that point would end
+// the browser's session while leaving a token that works, and that nobody
+// could revoke any more.
+//
+// A request that presents nothing, or only tokens that are no longer good
+// (expired, already revoked, not signed by this server), has nothing to
+// revoke: the cookie is cleared and the call succeeds, so logging out twice
+// is not an error.
 func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, error) {
 	noStore(ctx)
-	id, err := identityFromCookie(ctx)
-	if err != nil {
-		// TODO: Should double logout be idempotent?
-		return nil, err
-	}
 
-	// If enabled, block this token from future use.
-	if err := MaybeBlock(ctx, id.SessionID); err != nil {
-		logging.Errorw(ctx, "auth: failed to block tokenfor logout", "error", err)
+	var revoked []Identity
+	for _, token := range presentedIdentityTokens(ctx) {
+		// The blocklist is not consulted here: a token that is already revoked
+		// is revoked again at no cost, and a blocklist that cannot be read must
+		// not stop one that can still be written.
+		id, claims, err := verifyIdentityToken(ctx, token, false)
+		if errors.Is(err, ErrNoSigningKey) {
+			return nil, err
+		}
+		if err != nil {
+			// Not a token this server would accept, so there is no session to end.
+			continue
+		}
+		// Revoke the session, so that every copy of the token stops working.
+		if err := revoke(ctx, id.SessionID, RevocationExpiry(ctx, claims.ExpiresAt.Time)); err != nil {
+			logging.Errorw(ctx, "auth: failed to revoke token on logout", "error", err)
+			if errors.Is(err, ErrNoBlocklist) {
+				// A server fault, not an outage that a retry gets past.
+				return nil, err
+			}
+			return nil, errors.Wrap(err, 0).
+				Append("auth: the token could not be revoked and is still valid; you are not signed out, try again").
+				WithCode(codes.Unavailable)
+		}
+		revoked = append(revoked, id)
 	}
 
 	address := serverutil.AddressFromContext(ctx)
 
-	// Try to clear the cookie.
+	// Clear the cookie, whether or not it held a token worth revoking.
 	if err := clearIdentityCookie(ctx); err != nil {
 		return nil, err
 	}
@@ -126,7 +164,9 @@ func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, 
 	}
 
 	if bus := eventbus.FromContext(ctx); bus != nil {
-		bus.Publish(LogoutEvent, NewAuthEvent(id))
+		for _, id := range revoked {
+			bus.Publish(LogoutEvent, NewAuthEvent(id))
+		}
 	}
 
 	// For gateway requests, send the HTTP headers.
@@ -137,6 +177,24 @@ func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, 
 	return &LogoutResponse{
 		RedirectUri: r,
 	}, nil
+}
+
+// presentedIdentityTokens returns the identity tokens the request carries as
+// credentials: the value of the identity cookie and a JWT-shaped token in the
+// Authorization header, in that order and without duplicates. They are not
+// validated here. Other kinds of credential (an OAuth access token, an API
+// key) are not identity tokens and are not returned.
+func presentedIdentityTokens(ctx context.Context) []string {
+	var tokens []string
+	if c, ok := serverutil.CookiesFromIncomingContext(ctx)[IdentityCookieName(ctx)]; ok && c.Value != "" {
+		tokens = append(tokens, c.Value)
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	// A malformed header carries no token; logout has nothing to say about it.
+	if t, err := findToken(md); err == nil && strings.Count(t, ".") == 2 && !slices.Contains(tokens, t) {
+		tokens = append(tokens, t)
+	}
+	return tokens
 }
 
 func (s *impl) Identity(ctx context.Context, in *IdentityRequest) (*IdentityResponse, error) {

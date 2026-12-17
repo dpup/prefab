@@ -335,7 +335,7 @@ This applies to the initial `GET` and to the consent `POST`, to `Trusted` client
 
 What this does and does not establish. The rule keeps a credential that arrives in the `Authorization` header out of the authorization flow; it does not, and cannot, tell a browser from a program. The identity cookie is itself a bearer credential: whatever holds a valid one is the user as far as the server can tell. So the same prefab identity token that is refused in the `Authorization` header is accepted when it is sent as the identity cookie, and a script that holds a user's session cookie (or an identity token obtained with `issue_token`, placed in a `Cookie` header) can load the consent page, submit it and obtain grants, exactly as that user's browser can. An OAuth access token placed in the cookie is not accepted: it is not an identity token.
 
-Those grants are independent of the session they were made in. Signing out, or blocking that session, does not end them: the access and refresh tokens keep working until they expire or the grant is revoked. To revoke, the client calls `/oauth/revoke`; server side, delete the grant's records from your `TokenStore` (for a user, every record with that `UserID`) or block the access token's session with `auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))`. See [Ending a token or a grant](#ending-a-token-or-a-grant). If a session may have been stolen, ending the session is not enough: remove that user's grants as well.
+Those grants are independent of the session they were made in. Signing out, or blocking that session, does not end them: the access and refresh tokens keep working until they expire or the grant is revoked. To revoke, the client calls `/oauth/revoke`; server side, delete the grant's records from your `TokenStore` (for a user, every record with that `UserID`) or block the access token's session with `auth.Block(ctx, oauth.SessionIDForTokenDigest(info.Access), expiresAt)`. See [Ending a token or a grant](#ending-a-token-or-a-grant). If a session may have been stolen, ending the session is not enough: remove that user's grants as well.
 
 ### Trusted (first-party) clients
 
@@ -660,10 +660,12 @@ The identity `SessionID` of an OAuth-authenticated request is derived from the a
   ```go
   info, err := oauthPlugin.GetTokenStore().GetByAccess(ctx, oauth.TokenDigest(token))
   // ...
-  err = auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))
+  // Keep the block until the refresh token expires, so that it cannot outlive it.
+  expiresAt := info.RefreshCreateAt.Add(info.RefreshExpiresIn)
+  _, err = auth.Block(ctx, oauth.SessionIDForTokenDigest(info.Access), expiresAt)
   ```
 
-  A blocked access token fails with `auth.ErrRevoked` and contributes no scopes. The refresh token issued with it is refused with `invalid_grant` and the grant's records are removed the next time it is presented. If the blocklist cannot be read, both the access token and the refresh are refused (the refresh with `503 temporarily_unavailable`) and nothing is removed. A block applies to one access token: it must be placed on the grant's current access token, not on one that has already been rotated away by a refresh. This needs a blocklist to be configured (`auth.WithBlocklist`, or a registered storage plugin); without one `auth.MaybeBlock` does nothing.
+  A blocked access token fails with `auth.ErrRevoked` and contributes no scopes. The refresh token issued with it is refused with `invalid_grant` and the grant's records are removed the next time it is presented. If the blocklist cannot be read, both the access token and the refresh are refused (the refresh with `503 temporarily_unavailable`) and nothing is removed. A block applies to one access token: it must be placed on the grant's current access token, not on one that has already been rotated away by a refresh. Blocklist entries expire: give `auth.Block` the time the refresh token expires (or the zero time, to keep the entry indefinitely), because a block that lapses first lets the refresh token be used again. The auth plugin's default blocklist is in memory and so per instance; with more than one instance register a storage plugin or pass `auth.WithBlocklist`. On a context that did not come from a server with the auth plugin, `auth.Block` returns `auth.ErrNoBlocklist`.
 - **`Logout` does not end OAuth tokens.** The auth plugin's logout endpoint acts on the identity cookie only. Called with an OAuth bearer token it blocks nothing, and signing a user out of the browser leaves the tokens their clients hold valid until they expire or are revoked.
 
 #### Upgrading a store that holds raw tokens

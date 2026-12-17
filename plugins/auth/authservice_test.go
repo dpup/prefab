@@ -10,6 +10,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -118,19 +119,20 @@ func TestLogin_IncompatibleOptions(t *testing.T) {
 	assert.Contains(t, err.Error(), "`issue_token` not compatible with `redirect_uri`")
 }
 
+// Logout without credentials has nothing to revoke. It clears the cookie and
+// redirects; see TestLogout_nothingToRevoke for the variations.
 func TestLogout_NoCookie(t *testing.T) {
 	svc := &impl{}
 
-	ctx := t.Context()
-	ctx = serverutil.WithAddress(ctx, "http://localhost:8000")
+	rec := &headerRecorder{}
+	ctx := serverutil.WithAddress(t.Context(), "http://localhost:8000")
+	ctx = logging.With(ctx, logging.NewDevLogger())
+	ctx = grpc.NewContextWithServerTransportStream(ctx, rec)
 
-	req := &LogoutRequest{}
-
-	// Logout without a cookie should fail
-	resp, err := svc.Logout(ctx, req)
-	assert.Nil(t, resp)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrNotFound)
+	resp, err := svc.Logout(ctx, &LogoutRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, "http://localhost:8000", resp.RedirectUri)
+	assert.True(t, rec.clearedCookie())
 }
 
 func TestIdentity_Success(t *testing.T) {

@@ -71,9 +71,14 @@ func WithAudience(audience string) AuthOption {
 	}
 }
 
-// WithBlockist configures a custom blocklist to use for token revocation.
+// WithBlocklist configures a custom blocklist to use for token revocation.
 // Tokens can be revoked by application code and will be revoked during Logout.
 // The blocklist is checked during token validation.
+//
+// Without this option the plugin uses a blocklist backed by the storage
+// plugin if one is registered, and otherwise an in-memory blocklist whose
+// revocations are per-process and lost on restart. See Blocklist for what an
+// implementation must guarantee.
 func WithBlocklist(bl Blocklist) AuthOption {
 	return func(p *AuthPlugin) {
 		p.blocklist = bl
@@ -208,7 +213,12 @@ type AuthPlugin struct {
 	resolvedSigningKey []byte
 	resolvedAudience   string
 
-	blocklist          Blocklist
+	blocklist Blocklist
+	// The blocklist that requests use, set by Init. Guarded by signingKeyMu,
+	// as is janitor, the background purge of that blocklist (nil if it needs
+	// none).
+	activeBlocklist    Blocklist
+	janitor            *blocklistJanitor
 	identityExtractors []IdentityExtractor
 
 	// Delegation configuration
@@ -273,11 +283,12 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	ap.resolvedAudience = audience
 	ap.signingKeyMu.Unlock()
 
-	ap.initBlocklist(ctx, r)
+	if err := ap.initBlocklist(ctx, r); err != nil {
+		return err
+	}
 	if err := ap.initDelegation(ctx, r); err != nil {
 		return err
 	}
-	ap.warnOnWeakConfig()
 
 	// Inject delegation config into authService
 	ap.authService.delegationEnabled = ap.delegationEnabled
@@ -311,35 +322,62 @@ func (ap *AuthPlugin) resolveSigningKey(ctx context.Context) ([]byte, error) {
 	return prefab.ResolveSigningKey(ctx, signingKeySpec, key, isSet)
 }
 
-// longLivedTokenThreshold is the identity token lifetime above which running
-// without a blocklist is worth a startup warning.
-const longLivedTokenThreshold = time.Hour
-
-// warnOnWeakConfig logs startup warnings for configurations that work but
-// weaken the security of identity tokens.
-func (ap *AuthPlugin) warnOnWeakConfig() {
-	if ap.blocklist == nil && ap.jwtExpiration > longLivedTokenThreshold {
-		log.Printf("⚠️  WARNING: auth is running without a token blocklist and auth.expiration is %s. "+
-			"Identity tokens cannot be revoked, so a stolen token stays valid until it expires. "+
-			"Register a storage plugin or use auth.WithBlocklist to enable revocation, or shorten auth.expiration.",
-			ap.jwtExpiration)
-	}
-}
-
-func (ap *AuthPlugin) initBlocklist(ctx context.Context, r *prefab.Registry) {
-	// If a blocklist hasn't been configured, and a storage plugin is registered,
-	// then create a default blocklist for revoked tokens.
+// initBlocklist decides which blocklist revokes tokens. There always is one:
+// the one from WithBlocklist, one backed by the storage plugin, or the
+// built-in in-memory one.
+func (ap *AuthPlugin) initBlocklist(ctx context.Context, r *prefab.Registry) error {
 	if ap.blocklist == nil {
 		store, ok := r.Get(storage.PluginName).(*storage.StoragePlugin)
 		if store != nil && ok {
 			logging.Info(ctx, "auth: initializing blocklist")
+			// Without the model the blocklist cannot record revocations, and
+			// carrying on would leave logout unable to revoke anything.
 			if err := store.InitModel(&BlockedToken{}); err != nil {
-				logging.Errorw(ctx, "auth: failed to initialize blocklist model", "error", err)
-				return
+				return errors.Wrap(err, 0).Append("auth: failed to initialize the blocklist model")
 			}
 			ap.blocklist = NewBlocklist(store)
+		} else {
+			log.Println("⚠️  WARNING: auth is using the built-in in-memory token blocklist. " +
+				"Revoked tokens (logout) are rejected by this process only and the revocations are lost when it restarts. " +
+				"Deployments with more than one instance need a shared blocklist: " +
+				"register a storage plugin or use auth.WithBlocklist.")
+			ap.blocklist = NewMemoryBlocklist()
 		}
 	}
+
+	// A blocklist that has to be told to drop expired entries is purged by a
+	// background goroutine, from shortly after startup until Shutdown: never on
+	// a request. The in-memory blocklist drops its own as it goes.
+	var janitor *blocklistJanitor
+	if _, inMemory := ap.blocklist.(*memoryBlocklist); !inMemory {
+		if purger, ok := ap.blocklist.(BlocklistPurger); ok {
+			janitor = startBlocklistJanitor(ctx, purger)
+		}
+	}
+
+	ap.signingKeyMu.Lock()
+	previous := ap.janitor
+	ap.activeBlocklist = ap.blocklist
+	ap.janitor = janitor
+	ap.signingKeyMu.Unlock()
+	if previous != nil {
+		// Init called again (tests do): one purge loop per plugin.
+		_ = previous.stop(ctx)
+	}
+	return nil
+}
+
+// Shutdown stops the background purge of the blocklist. From
+// prefab.ShutdownPlugin.
+func (ap *AuthPlugin) Shutdown(ctx context.Context) error {
+	ap.signingKeyMu.Lock()
+	janitor := ap.janitor
+	ap.janitor = nil
+	ap.signingKeyMu.Unlock()
+	if janitor == nil {
+		return nil
+	}
+	return janitor.stop(ctx)
 }
 
 func (ap *AuthPlugin) initDelegation(ctx context.Context, r *prefab.Registry) error {
@@ -548,10 +586,13 @@ func (ap *AuthPlugin) injectAudience(ctx context.Context) context.Context {
 }
 
 func (ap *AuthPlugin) injectBlocklist(ctx context.Context) context.Context {
-	if ap.blocklist == nil {
+	ap.signingKeyMu.RLock()
+	bl := ap.activeBlocklist
+	ap.signingKeyMu.RUnlock()
+	if bl == nil {
 		return ctx
 	}
-	return WithBlockist(ctx, ap.blocklist)
+	return WithBlockist(ctx, bl)
 }
 
 func (ap *AuthPlugin) injectIdentityExtractors(ctx context.Context) context.Context {

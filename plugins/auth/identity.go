@@ -144,6 +144,21 @@ func IdentityToken(ctx context.Context, identity Identity) (string, error) {
 // ParseIdentityToken takes a signed JWT, validates it, and returns the identity
 // information encoded within. Invalid and expired tokens will error.
 func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, error) {
+	identity, _, err := parseIdentityToken(ctx, tokenString)
+	return identity, err
+}
+
+// parseIdentityToken is ParseIdentityToken, also returning the validated
+// claims for callers that need more than the identity (the token's expiry).
+func parseIdentityToken(ctx context.Context, tokenString string) (Identity, *Claims, error) {
+	return verifyIdentityToken(ctx, tokenString, true)
+}
+
+// verifyIdentityToken validates a token's signature and claims and, when
+// checkRevoked is set, that it has not been revoked. Logout passes false: it
+// has to be able to revoke a token while the blocklist cannot be read, and a
+// token that is already revoked is not an error there.
+func verifyIdentityToken(ctx context.Context, tokenString string, checkRevoked bool) (Identity, *Claims, error) {
 	issuer := serverutil.AddressFromContext(ctx)
 	audience := audienceFromContext(ctx)
 
@@ -151,7 +166,7 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 	// such instead of letting it surface as an unverifiable token.
 	key, err := signingKeyFromContext(ctx)
 	if err != nil {
-		return Identity{}, err
+		return Identity{}, nil, err
 	}
 
 	token, err := jwt.ParseWithClaims(
@@ -174,31 +189,35 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 	)
 	if errors.Is(err, jwt.ErrTokenExpired) {
 		// Tell clients apart from an invalid token, so they can re-authenticate.
-		return Identity{}, errors.Mark(ErrExpired, 0).Append(err.Error())
+		return Identity{}, nil, errors.Mark(ErrExpired, 0).Append(err.Error())
 	}
 	if err != nil {
-		return Identity{}, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
+		return Identity{}, nil, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
 	}
 
 	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
 		if err := claims.Validate(); err != nil {
-			return Identity{}, err
+			return Identity{}, nil, err
 		}
 		if err := validateRegisteredClaims(claims, issuer, audience); err != nil {
-			return Identity{}, err
+			return Identity{}, nil, err
 		}
 		// auth_time is dereferenced below; a signed token that omits it is
 		// malformed rather than a reason to panic.
 		if claims.AuthTime == nil {
-			return Identity{}, errors.Mark(ErrInvalidToken, 0).Append("missing auth_time")
+			return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("missing auth_time")
 		}
 
-		// Check to see if the token has been revoked or blocked.
-		if blocked, err := IsBlocked(ctx, claims.ID); blocked || err != nil {
-			if err != nil {
-				return Identity{}, err
+		// Check to see if the token has been revoked or blocked. If that cannot
+		// be established (the blocklist is missing or failing) the token is not
+		// accepted.
+		if checkRevoked {
+			if blocked, err := IsBlocked(ctx, claims.ID); blocked || err != nil {
+				if err != nil {
+					return Identity{}, nil, err
+				}
+				return Identity{}, nil, ErrRevoked
 			}
-			return Identity{}, ErrRevoked
 		}
 
 		identity := Identity{
@@ -222,10 +241,10 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 			}
 		}
 
-		return identity, nil
+		return identity, claims, nil
 	}
 
-	return Identity{}, errors.Mark(ErrInvalidToken, 0).Append("invalid claims")
+	return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("invalid claims")
 }
 
 // reservedTokenIDPrefixes are prefixes an identity token's `jti` may not

@@ -52,11 +52,12 @@ func (b *e2eBlocklist) IsBlocked(_ context.Context, key string) (bool, error) {
 	return b.blocked[key], nil
 }
 
-func (b *e2eBlocklist) Block(_ context.Context, key string) error {
+func (b *e2eBlocklist) Block(_ context.Context, key string, _ time.Time) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	added := !b.blocked[key]
 	b.blocked[key] = true
-	return nil
+	return added, nil
 }
 
 func (b *e2eBlocklist) setFailing(failing bool) {
@@ -118,7 +119,9 @@ func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
-		if err := auth.MaybeBlock(r.Context(), oauth.SessionIDForTokenDigest(info.Access)); err != nil {
+		// Until the refresh token expires, so that it cannot outlive the block.
+		expiresAt := info.RefreshCreateAt.Add(info.RefreshExpiresIn)
+		if _, err := auth.Block(r.Context(), oauth.SessionIDForTokenDigest(info.Access), expiresAt); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
@@ -297,7 +300,8 @@ func TestE2E_LogoutDoesNotEndOAuthTokens(t *testing.T) {
 	require.Equal(t, http.StatusOK, s.whoami(t, access))
 
 	resp, _ := s.do(t, e2eClient(t), http.MethodGet, "/api/auth/logout", nil, map[string]string{"Authorization": "Bearer " + access})
-	assert.NotEqual(t, http.StatusFound, resp.StatusCode, "Logout has no identity cookie to act on")
+	// Logout is idempotent: with nothing of its own to revoke it still succeeds.
+	assert.Equal(t, http.StatusFound, resp.StatusCode)
 	assert.Empty(t, s.blocklist.keys(), "Logout with a bearer token blocks nothing")
 	assert.Equal(t, http.StatusOK, s.whoami(t, access))
 

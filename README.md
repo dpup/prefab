@@ -179,37 +179,60 @@ See [Signing keys](./docs/security.md#signing-keys).
 
 #### Invalidation
 
-By default, Prefab's identity tokens are valid until they expire. Logging out
-will clear the cookie, but if the token was copied or compromised it can still
-be used to identify the user. If the token is used for accessing sensitive
-resources, then it is recommended that a short lifetime be configured via the
-`auth.expiration` config or `auth.WithExpiration` option.
+Logging out revokes the identity token as well as clearing the cookie: the
+token's ID is added to a blocklist that is checked every time a token is
+validated, so a copy of the token stops working. Logout revokes every identity
+token the request presents: the session cookie and an `Authorization: Bearer`
+token, so API clients that have no cookie can log out too. Entries are kept
+until every token for the session has expired and are then dropped.
 
-If you wish to utilize long-lived identity tokens, but need a way to ensure they
-are revoked, then you can initialize your server with a Storage Plugin and the
-Auth Plugin with persist blocked tokens. Everytime a token is validated, the
-blocklist will be checked, which will introduce some latency.
+Which blocklist is used:
+
+1. the one passed to `auth.WithBlocklist`, if any;
+2. otherwise one backed by the Storage Plugin, if it is registered;
+3. otherwise a built-in in-memory blocklist. Its revocations apply to the
+   current process only and are lost on restart, and the server says so at
+   startup. **Deployments with more than one instance need a shared
+   blocklist**, or a token revoked on one instance keeps working on the others.
 
 ```go
 s := prefab.New(
   ...
-  prefab.WithPlugin(storage.Plugin(store)),
+  prefab.WithPlugin(storage.Plugin(store)), // shared store: revocation works across instances
   prefab.WithPlugin(auth.Plugin()),
   ...
 )
 ```
 
-If you wish you implement your own Blocklist, then you can do so like so:
+If a token cannot be revoked (the blocklist's store is down, say), `Logout`
+retries briefly and then returns `Unavailable` (HTTP 503). It does not clear
+the cookie and does not redirect, so the client still holds the token and can
+try again; it never reports success while a presented token is still valid.
+Logging out with nothing to revoke (no token, or one that is expired or
+invalid) clears the cookie and succeeds.
+
+Application code can revoke a token with
+`auth.Block(ctx, identity.SessionID, expiresAt)`.
+
+To implement your own, satisfy `auth.Blocklist`:
 
 ```go
-s := prefab.New(
-  ...
-  prefab.WithPlugin(auth.Plugin(
-    auth.WithBlocklist(auth.NewBlocklist(store)),
-  )),
-  ...
-)
+type Blocklist interface {
+  IsBlocked(ctx context.Context, key string) (bool, error)
+  // added is false if the key was already blocked. Must be atomic per key.
+  Block(ctx context.Context, key string, expiresAt time.Time) (added bool, err error)
+}
+
+auth.Plugin(auth.WithBlocklist(myRedisBlocklist))
 ```
+
+`expiresAt` is when the blocked token expires, so the entry can carry a TTL.
+`Block` must be atomic: of several concurrent calls for one key exactly one
+returns `added == true` (use a unique-key insert or `SET NX`). Single-use
+tokens rely on it.
+
+Short token lifetimes (`auth.expiration`, `auth.WithExpiration`) remain the
+first line of defence for sensitive resources.
 
 ### Authorization
 

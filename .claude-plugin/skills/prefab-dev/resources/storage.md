@@ -36,6 +36,11 @@ s := prefab.New(
 error instead and is preferred outside of examples. The database file is not
 encrypted: protect it with file permissions and disk encryption.
 
+Connections wait up to five seconds for a lock held by another writer
+(`busy_timeout`) instead of failing with `SQLITE_BUSY`. To choose another
+value, put it in the connection string:
+`sqlite.New("file:database.db?_pragma=busy_timeout(1000)")`.
+
 ## PostgreSQL Storage
 
 ```go
@@ -162,7 +167,8 @@ type Store interface {
 
 ## Token Storage
 
-The auth plugin uses storage for token revocation:
+The auth plugin uses storage for token revocation when a storage plugin is
+registered:
 
 ```go
 s := prefab.New(
@@ -170,3 +176,10 @@ s := prefab.New(
     prefab.WithPlugin(auth.Plugin()),  // Uses storage for token revocation
 )
 ```
+
+Revoked tokens are stored as `auth.BlockedToken{Key, ExpiresAt}` and deleted
+after they expire, by a background loop the auth plugin runs (about hourly,
+at most 1000 entries per run, stopped at shutdown). Without a storage plugin (or `auth.WithBlocklist`) the auth
+plugin falls back to an in-memory blocklist: revocation then works within one
+process only and is lost on restart, so use a shared store when running more
+than one instance.

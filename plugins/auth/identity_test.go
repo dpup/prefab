@@ -169,7 +169,7 @@ func TestIdentityFromBearerToken_missingProvider(t *testing.T) {
 
 func TestIdentityFromBearerToken_blocked(t *testing.T) {
 	blocklist := NewBlocklist(memstore.New())
-	_ = blocklist.Block(context.Background(), "12345")
+	_, _ = blocklist.Block(context.Background(), "12345", time.Now().Add(time.Hour))
 
 	ctx := WithBlockist(WithIdentityExtractorsForTest(t.Context()), blocklist)
 
@@ -426,7 +426,7 @@ func resignToken(t *testing.T, tokenString string, method jwt.SigningMethod, key
 
 func TestParseIdentityToken_pinsHS256(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
-	ctx := injectSigningKey([]byte(key))(t.Context())
+	ctx := WithBlockist(injectSigningKey([]byte(key))(t.Context()), NewMemoryBlocklist())
 
 	original, err := IdentityToken(ctx, Identity{
 		Subject:   "1",
@@ -474,7 +474,7 @@ func mutateToken(t *testing.T, tokenString, key string, fn func(*Claims)) string
 
 func TestParseIdentityToken_requiredClaims(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
-	ctx := injectSigningKey([]byte(key))(t.Context())
+	ctx := WithBlockist(injectSigningKey([]byte(key))(t.Context()), NewMemoryBlocklist())
 
 	original, err := IdentityToken(ctx, Identity{Subject: "1", Provider: "test", AuthTime: time.Now()})
 	require.NoError(t, err)
