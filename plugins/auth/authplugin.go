@@ -20,9 +20,20 @@ const PluginName = "auth"
 // AuthOptions allow configuration of the AuthPlugin.
 type AuthOption func(*AuthPlugin)
 
-// WithSigningKey sets the signing key to use when signing JWT tokens.
+// WithSigningKey sets the signing key to use when signing JWT tokens. The key
+// should be at least prefab.MinSigningKeyBytes long.
+//
+// An empty or whitespace-only key is ignored (with a warning) rather than
+// applied: signing with an empty HMAC key would make every identity token
+// forgeable. The plugin keeps the
+// key from `auth.signingKey`, or a randomly generated one if that is unset.
 func WithSigningKey(signingKey string) AuthOption {
 	return func(p *AuthPlugin) {
+		if prefab.IsBlankSigningKey(signingKey) {
+			log.Println("⚠️  WARNING: auth.WithSigningKey called with an empty key; ignoring it. " +
+				"Set PF__AUTH__SIGNING_KEY or auth.signingKey in prefab.yaml for production.")
+			return
+		}
 		p.jwtSigningKey = signingKey
 	}
 }
@@ -102,7 +113,7 @@ func WithAdminChecker(checker AdminChecker) AuthOption {
 func Plugin(opts ...AuthOption) *AuthPlugin {
 	// Get signing key from config, or generate a random one with a warning
 	signingKey := prefab.ConfigString("auth.signingKey")
-	if signingKey == "" {
+	if prefab.IsBlankSigningKey(signingKey) {
 		signingKey = randomSigningKey()
 		log.Println("⚠️  WARNING: Using randomly generated JWT signing key. " +
 			"Tokens will be invalidated on server restart. " +
@@ -192,6 +203,7 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 
 	ap.initBlocklist(ctx, r)
 	ap.initDelegation(ctx, r)
+	ap.warnOnWeakConfig()
 
 	// Inject delegation config into authService
 	ap.authService.delegationEnabled = ap.delegationEnabled
@@ -202,6 +214,22 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	ap.authService.redirectAllowlist = ap.redirectAllowlist
 
 	return nil
+}
+
+// longLivedTokenThreshold is the identity token lifetime above which running
+// without a blocklist is worth a startup warning.
+const longLivedTokenThreshold = time.Hour
+
+// warnOnWeakConfig logs startup warnings for configurations that work but
+// weaken the security of identity tokens.
+func (ap *AuthPlugin) warnOnWeakConfig() {
+	prefab.WarnIfWeakSigningKey("JWT", "auth.signingKey", []byte(ap.jwtSigningKey))
+	if ap.blocklist == nil && ap.jwtExpiration > longLivedTokenThreshold {
+		log.Printf("⚠️  WARNING: auth is running without a token blocklist and auth.expiration is %s. "+
+			"Identity tokens cannot be revoked, so a stolen token stays valid until it expires. "+
+			"Register a storage plugin or use auth.WithBlocklist to enable revocation, or shorten auth.expiration.",
+			ap.jwtExpiration)
+	}
 }
 
 func (ap *AuthPlugin) initBlocklist(ctx context.Context, r *prefab.Registry) {

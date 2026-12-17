@@ -1,6 +1,9 @@
 package magiclink
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -523,4 +526,39 @@ func TestMagicLinkPlugin_parseToken_requiresExpiration(t *testing.T) {
 	_, err = p.parseToken(noExp)
 	require.Error(t, err)
 	require.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+}
+
+func TestMagicLinkPlugin_Init_warnsOnShortSigningKey(t *testing.T) {
+	tests := []struct {
+		name     string
+		key      []byte
+		wantWarn bool
+	}{
+		{"31 bytes", []byte(strings.Repeat("k", prefab.MinSigningKeyBytes-1)), true},
+		{"32 bytes", []byte(strings.Repeat("k", prefab.MinSigningKeyBytes)), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := &prefab.Registry{}
+			registry.Register(auth.Plugin())
+			registry.Register(email.Plugin())
+			registry.Register(templates.Plugin())
+
+			p := Plugin(WithSigningKey(tt.key), WithExpiration(15*time.Minute))
+
+			var buf bytes.Buffer
+			orig := log.Writer()
+			log.SetOutput(&buf)
+			defer log.SetOutput(orig)
+
+			require.NoError(t, p.Init(t.Context(), registry))
+
+			if tt.wantWarn {
+				assert.Contains(t, buf.String(), "magic-link signing key is 31 bytes")
+				assert.NotContains(t, buf.String(), string(tt.key))
+			} else {
+				assert.NotContains(t, buf.String(), "magic-link signing key")
+			}
+		})
+	}
 }

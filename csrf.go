@@ -101,7 +101,8 @@ func csrfTokenFromCookie(ctx context.Context) string {
 }
 
 // GenerateCSRFToken returns a freshly-generated CSRF token signed with the
-// provided key. The token is suitable for embedding in a form field, a
+// provided key. The key must not be empty: VerifyCSRFToken rejects every token
+// when given an empty key. The token is suitable for embedding in a form field, a
 // cookie, or a response body; use VerifyCSRFToken to check it on a later
 // request. Unlike SendCSRFToken, this function does not touch any request
 // or response state, so it can be used from plain http.Handler code (e.g.,
@@ -134,6 +135,10 @@ func generateCSRFToken(signingKey []byte) string {
 }
 
 func verifyCSRFToken(token string, signingKey []byte) error {
+	// With an empty key anyone can compute a valid MAC, so nothing verifies.
+	if len(signingKey) == 0 {
+		return errors.Codef(codes.FailedPrecondition, "csrf: signing key is empty")
+	}
 	parts := strings.SplitN(token, "_", 2)
 	expectedParts := 2
 	if len(parts) != expectedParts {

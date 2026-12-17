@@ -87,7 +87,9 @@ func injectExpiration(d time.Duration) prefab.ConfigInjector {
 }
 
 func signingKeyFromContext(ctx context.Context) []byte {
-	if v, ok := ctx.Value(signingKey{}).(string); ok {
+	// An empty key in the context is treated like a missing one: HS256 accepts
+	// an empty key, and tokens signed with it are forgeable.
+	if v, ok := ctx.Value(signingKey{}).(string); ok && v != "" {
 		return []byte(v)
 	}
 	fallbackSigningKeyOnce.Do(func() {
