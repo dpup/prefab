@@ -19,7 +19,7 @@ func TestJSONHandler(t *testing.T) {
 		}, nil
 	}
 
-	httpHandler := wrapJSONHandler(customHandler)
+	httpHandler := wrapJSONHandler(customHandler, errorPresenter{})
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 
@@ -35,7 +35,7 @@ func TestJSONHandlerError(t *testing.T) {
 		return nil, errors.NewC("test error", codes.Internal)
 	}
 
-	httpHandler := wrapJSONHandler(customHandler)
+	httpHandler := wrapJSONHandler(customHandler, errorPresenter{})
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req = req.WithContext(logging.EnsureLogger(t.Context()))
@@ -43,5 +43,7 @@ func TestJSONHandlerError(t *testing.T) {
 	httpHandler.ServeHTTP(rr, req)
 
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
-	assert.JSONEq(t, `{"code":13,"codeName":"INTERNAL","message":"test error", "details": []}`, rr.Body.String())
+	// Internal is a server fault, so the authored message is logged, not sent.
+	assert.JSONEq(t, `{"code":13,"codeName":"INTERNAL","message":"internal error", "details": []}`, rr.Body.String())
+	assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
 }

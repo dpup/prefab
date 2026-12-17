@@ -17,28 +17,30 @@ import (
 // JSON marshaler as the gRPC Gateway.
 type JSONHandler func(req *http.Request) (any, error)
 
-func wrapJSONHandler(fn JSONHandler) http.Handler {
+func wrapJSONHandler(fn JSONHandler, presenter errorPresenter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		err := execJSONHandler(fn, w, r)
 		if err != nil {
+			// The full error is only ever logged. The client receives the status
+			// chosen by the presenter, as it would from a gRPC handler.
 			// TODO: Log warning and error based on status code.
-			logging.Errorw(r.Context(), "JSON handler error", "error", err,
-				"req.method", r.Method, "req.url", r.URL.String())
+			logging.Errorw(r.Context(), "JSON handler error", presenter.errorLogFields(err,
+				"req.method", r.Method, "req.url", r.URL.String())...)
 
-			// Convert the error code to int32
-			//nolint:gosec // No overflow risk as errors.Code() returns codes.Code which is already int32
-			c := int32(errors.Code(err))
+			st := presenter.status(err).Proto()
 			b, ferr := JSONMarshalOptions.Marshal(&CustomErrorResponse{
-				Code:     c,
-				CodeName: code.Code_name[c],
-				Message:  err.Error(),
+				Code:     st.GetCode(),
+				CodeName: code.Code_name[st.GetCode()],
+				Message:  st.GetMessage(),
+				Details:  st.GetDetails(),
 			})
 			if ferr != nil {
 				http.Error(w, "error encoding response", http.StatusInternalServerError)
 				return
 			}
-			w.WriteHeader(errors.HTTPStatusCode(err))
 			w.Header().Set("Content-Type", "application/json")
+			// Always an error status, see errors.HTTPStatusCode.
+			w.WriteHeader(errors.HTTPStatusCode(err))
 			w.Write(b)
 		}
 	})

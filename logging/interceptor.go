@@ -44,7 +44,7 @@ func errorStreamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamServerI
 		// the call log; the client only ever sees a generic Internal error.
 		if r := recover(); r != nil {
 			Track(ctx, "error.panic", true)
-			trackError(ctx, errors.Wrap(r, 3))
+			trackError(ctx, errors.Wrap(r, 3).WithUserPresentableMessage(PanicMessage))
 			err = errPanic()
 			return
 		}
@@ -67,7 +67,9 @@ const PanicMessage = "internal server error"
 
 // errPanic returns the error sent to the client in place of a recovered panic.
 func errPanic() error {
-	return errors.NewC(PanicMessage, codes.Internal)
+	// Marked as presentable: clients are otherwise sent a generic message for
+	// errors with the Internal code, see errors.ClientStatus.
+	return errors.NewC(PanicMessage, codes.Internal).WithUserPresentableMessage(PanicMessage)
 }
 
 // Creates a new logging scope for each request, adding the RPC method name as
@@ -83,7 +85,7 @@ func errorInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, 
 		// the call log; the client only ever sees a generic Internal error.
 		if r := recover(); r != nil {
 			Track(ctx, "error.panic", true)
-			trackError(ctx, errors.Wrap(r, 3))
+			trackError(ctx, errors.Wrap(r, 3).WithUserPresentableMessage(PanicMessage))
 			err = errPanic()
 			resp = nil
 			return
@@ -103,10 +105,14 @@ func trackError(ctx context.Context, err error) {
 	Track(ctx, "error.type", reflect.TypeOf(err))
 	Track(ctx, "error.http_status", errors.HTTPStatusCode(err))
 	Track(ctx, "error.message", err.Error())
+	if msg := errors.ClientStatus(err).Message(); msg != err.Error() {
+		// The client is not sent the error's own text; record what it does get.
+		Track(ctx, "error.client_message", msg)
+	}
 
 	// Add a minimalist stack trace to the log.
 	var prefabErr *errors.Error
-	if errors.As(err, &prefabErr) {
+	if errors.As(err, &prefabErr) && prefabErr != nil {
 		Track(ctx, "error.stack_trace", prefabErr.MinimalStack(0, stackSize))
 		Track(ctx, "error.original_type", prefabErr.TypeName())
 

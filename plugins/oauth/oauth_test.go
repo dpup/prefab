@@ -11,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/go-oauth2/oauth2/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -1855,4 +1857,19 @@ func TestClientValidateDoesNotMutateSentinel(t *testing.T) {
 	}
 	assert.Equal(t, before, ErrInvalidClient.Error())
 	assert.NotSame(t, results[0], results[1])
+}
+
+// Client validation errors are read by the developer registering the client,
+// so the reason is part of the client-facing message.
+func TestClientValidateReasonIsPresentable(t *testing.T) {
+	err := (&Client{ID: "c", Secret: "s", RedirectURIs: []string{"no-scheme"}}).Validate()
+	require.ErrorIs(t, err, ErrInvalidClient)
+	assert.Equal(t, "invalid_client: redirect_uri must be an absolute URL with a scheme", err.Error())
+
+	st := errors.ClientStatus(err)
+	assert.Equal(t, codes.Unauthenticated, st.Code())
+	assert.Equal(t, "invalid_client: redirect_uri must be an absolute URL with a scheme", st.Message())
+
+	// The sentinel itself still has only its own message.
+	assert.Equal(t, "invalid_client", errors.ClientStatus(ErrInvalidClient).Message())
 }

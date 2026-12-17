@@ -75,6 +75,7 @@ func New(opts ...ServerOption) *Server {
 		idleTimeout:       configDurationOr("server.idleTimeout", defaultIdleTimeout),
 		maxHeaderBytes:    configIntOr("server.maxHeaderBytes", defaultMaxHeaderBytes),
 		csrfSigningKey:    resolveCSRFSigningKey(),
+		errorPresenter:    errorPresenter{exposeDetails: Config.Bool("server.exposeErrorDetails")},
 		securityHeaders:   securityHeadersFromConfig(),
 
 		shutdownGracePeriod: configDurationOr("server.shutdownGracePeriod", defaultShutdownGracePeriod),
@@ -133,6 +134,7 @@ type builder struct {
 	tlsMinVersionErr error
 	maxMsgSizeBytes  int
 	csrfSigningKey   []byte
+	errorPresenter   errorPresenter
 
 	// Limits for the HTTP server, see WithReadHeaderTimeout and friends.
 	readHeaderTimeout time.Duration
@@ -201,7 +203,8 @@ func (b *builder) build() *Server {
 		runtime.WithForwardResponseOption(statusCodeForwarder),
 
 		// Patch error responses to include a codeName for easier client handling.
-		runtime.WithErrorHandler(gatewayErrorHandler),
+		runtime.WithErrorHandler(b.errorPresenter.gatewayErrorHandler),
+		runtime.WithStreamErrorHandler(b.errorPresenter.gatewayStreamErrorHandler),
 
 		// Support form encoded payloads.
 		runtime.WithMarshalerOption("application/x-www-form-urlencoded", &formDecoder{}),
@@ -232,6 +235,8 @@ func (b *builder) build() *Server {
 	// Decide once whether cookies are Secure, and tell every request. First in
 	// the list so that plugin injectors can rely on it.
 	b.configInjectors = append([]ConfigInjector{cookieModeInjector(b.resolveCookieMode(ctx))}, b.configInjectors...)
+
+	b.errorPresenter.warnIfExposing(ctx)
 
 	s := &Server{
 		baseContext: ctx,
@@ -267,7 +272,7 @@ func (b *builder) build() *Server {
 	for _, h := range b.handlers {
 		var handler http.Handler
 		if h.jsonHandler != nil {
-			handler = wrapJSONHandler(h.jsonHandler)
+			handler = wrapJSONHandler(h.jsonHandler, b.errorPresenter)
 		} else {
 			handler = h.httpHandler
 		}
@@ -286,6 +291,9 @@ func (b *builder) build() *Server {
 func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 	interceptors := append(
 		[]grpc.UnaryServerInterceptor{
+			// Outermost, so that it presents errors from every other interceptor
+			// and the logging interceptor sees the original error.
+			b.errorPresenter.unaryInterceptor,
 			configInterceptor(b.configInjectors),
 			logging.Interceptor(),
 			csrfInterceptor(b.csrfSigningKey),
@@ -294,7 +302,9 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 	opts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(interceptors...)),
 		// Streams get the same chain, in the same order, as unary calls.
-		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(b.buildStreamInterceptors()...)),
+		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(append(
+			[]grpc.StreamServerInterceptor{b.errorPresenter.streamInterceptor},
+			b.buildStreamInterceptors()...)...)),
 	}
 	if b.isSecure() {
 		opts = append(opts, grpc.Creds(serverTLSFromFile(b.certFile, b.keyFile, b.tlsMinVersion)))
@@ -306,7 +316,7 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 }
 
 func (b *builder) buildGatewayOpts() []grpc.DialOption {
-	opts := []grpc.DialOption{}
+	opts := []grpc.DialOption{grpc.WithChainStreamInterceptor(gatewayStreamInterceptor)}
 	if b.isSecure() {
 		opts = append(opts, grpc.WithTransportCredentials(clientTLSFromFile(b.certFile, b.tlsMinVersion)))
 	} else {
@@ -634,6 +644,21 @@ func resolveCSRFSigningKey() []byte {
 func WithSecurityHeaders(headers *SecurityHeaders) ServerOption {
 	return func(b *builder) {
 		b.securityHeaders = headers
+	}
+}
+
+// WithExposeErrorDetails controls whether the full text of errors, including
+// the text of wrapped errors, is returned to clients in place of the message
+// chosen by errors.ClientStatus. It applies to native gRPC, gRPC Gateway and
+// JSON handler responses (not to the upload plugin's plain-text responses or
+// the fixed responses of prefab's HTTP middleware). It is intended for local
+// development only: the text can contain database errors, file paths and
+// upstream responses. A warning is logged at startup when it is enabled.
+//
+// Config key: `server.exposeErrorDetails` (default false).
+func WithExposeErrorDetails(expose bool) ServerOption {
+	return func(b *builder) {
+		b.errorPresenter.exposeDetails = expose
 	}
 }
 
@@ -999,7 +1024,7 @@ func httpContextMiddleware(h http.Handler, cf []ConfigInjector, gateway *runtime
 		// downstream gRPC services directly and have HTTP headers forwarded.
 		ctx, err := runtime.AnnotateContext(ctx, gateway, r, name)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			logging.Errorw(r.Context(), "Failed to annotate context", "error", err)
 			return
 		}
@@ -1008,7 +1033,7 @@ func httpContextMiddleware(h http.Handler, cf []ConfigInjector, gateway *runtime
 		// can be use from within the HTTP handlers as well as gRPC handlers.
 		ctx, err = runtime.AnnotateIncomingContext(ctx, gateway, r, name)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			logging.Errorw(r.Context(), "Failed to annotate context", "error", err)
 			return
 		}

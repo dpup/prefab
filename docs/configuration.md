@@ -627,6 +627,11 @@ server:
     keyFile: ./certs/key.pem
     minVersion: "1.2"  # or "1.3"
 
+  # Development only: return full error text (including wrapped errors) in
+  # gRPC, gRPC Gateway and JSON handler responses instead of the client-safe
+  # message. Defaults to false.
+  exposeErrorDetails: false
+
   security:
     xFrameOptions: DENY  # X-Frame-Options: DENY, SAMEORIGIN (default) or NONE
 

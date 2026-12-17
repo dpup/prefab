@@ -316,9 +316,10 @@ func (s *impl) createDelegatedIdentity(ctx context.Context, adminIdentity Identi
 	// Call optional validator hook if configured
 	if s.identityValidator != nil {
 		if err := s.identityValidator(ctx, in.Provider, in.Subject); err != nil {
-			return Identity{}, errors.Wrap(err, 0).
-				Append("target identity validation failed").
-				WithCode(codes.InvalidArgument)
+			// The validator's own text is only shown to the client if it was
+			// written for one (an error with a client-facing code).
+			return Identity{}, errors.WrapPrefix(
+				errors.WithCode(err, codes.InvalidArgument), "target identity validation failed", 0)
 		}
 	}
 

@@ -60,7 +60,9 @@ func TestUpload_backendFailureLeavesEarlierFilesStored(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, resp, "no file list is returned for a failed request")
 	assert.Equal(t, codes.Internal, errors.Code(err))
-	assert.Equal(t, "upload: error saving file", err.Error(), "the backend's message must not reach the client")
+	// The backend's message is kept for the log and must not reach the client.
+	assert.Equal(t, "upload: error saving file", errors.ClientStatus(err).Message())
+	assert.NotContains(t, errors.ClientStatus(err).String(), "/var/secret")
 
 	assert.Equal(t, 3, be.calls, "saving stops at the first failure")
 	require.Len(t, be.saved, 2, "the two files saved before the failure are not rolled back")

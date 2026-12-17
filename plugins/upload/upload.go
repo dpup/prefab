@@ -138,7 +138,6 @@ import (
 	"github.com/dpup/prefab/plugins/authz"
 	"github.com/dpup/prefab/serverutil"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -542,7 +541,7 @@ func (p *UploadPlugin) handleUpload(r *http.Request) (any, error) {
 		path := fmt.Sprintf("%s/%s/%s%s", domain, folder, hex.EncodeToString(hash.Sum(nil)), file.ext)
 
 		if err := p.be.Save(path, file.data); err != nil {
-			return nil, clientSafeError(ctx, err, "upload: error saving file")
+			return nil, clientSafeError(err, "upload: error saving file")
 		}
 
 		resp.Files = append(resp.Files, &UploadedFile{
@@ -828,7 +827,7 @@ func (p *UploadPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	data, err := p.be.Get(filePath)
 	if err != nil {
-		writeTextError(w, r, clientSafeError(r.Context(), err, "upload: error reading file"))
+		writeTextError(w, r, clientSafeError(err, "upload: error reading file"))
 		return
 	}
 	if etag == "" {
@@ -915,15 +914,33 @@ func (p *UploadPlugin) getDownloadPrefix() string {
 	return p.downloadPrefix + "/"
 }
 
+// writeTextError logs err and writes the message a client may see as plain
+// text: the one errors.ClientStatus chooses, except for a failed authorization
+// check, which is answered with a fixed sentence. The explanation the authz
+// plugin attaches for API clients names policies, actions and roles; download
+// URLs are requested by browsers on behalf of anyone, signed in or not, so it
+// is logged but not written to the response.
 func writeTextError(w http.ResponseWriter, r *http.Request, err error) {
-	logging.Errorw(r.Context(), "upload: error", "error", err)
+	msg := errors.ClientStatus(err).Message()
+	switch {
+	case errors.Is(err, authz.ErrUnauthenticated):
+		msg = authz.ErrUnauthenticated.Error()
+	case errors.Is(err, authz.ErrPermissionDenied):
+		msg = authz.ErrPermissionDenied.Error()
+	}
+	fields := []any{"error", err}
+	if msg != err.Error() {
+		// The client is not sent the error's own text; record what it does get.
+		fields = append(fields, "error.client_message", msg)
+	}
+	logging.Errorw(r.Context(), "upload: error", fields...)
 
 	// Errors are specific to the caller (not found for one user may be a file
 	// for another), so they are never cached.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(errors.HTTPStatusCode(err))
-	w.Write([]byte(err.Error()))
+	w.Write([]byte(msg))
 }
 
 // maxPathSegmentBytes is the longest path segment accepted. It matches the
@@ -964,16 +981,16 @@ func validPathSegment(s string) bool {
 }
 
 // clientSafeError passes through errors that were written for the client
-// (invalid argument, not found) and replaces anything else with a generic
-// message. Raw OS errors include the absolute storage path, which belongs in
-// the server log and not in a response body.
-func clientSafeError(ctx context.Context, err error, msg string) error {
-	switch status.Code(err) {
+// (invalid argument, not found) and gives anything else a fixed message for
+// the client. Raw OS errors include the absolute storage path, which belongs
+// in the server log and not in a response body: the original error stays
+// wrapped, and is logged once by whatever writes the response.
+func clientSafeError(err error, msg string) error {
+	switch errors.Code(err) {
 	case codes.InvalidArgument, codes.NotFound:
 		return err
 	}
-	logging.Errorw(ctx, msg, "error", err)
-	return errors.NewC(msg, codes.Internal)
+	return errors.WrapPrefix(err, msg, 0).WithCode(codes.Internal).WithUserPresentableMessage("%s", msg)
 }
 
 func queryParam(r *http.Request, key string) string {

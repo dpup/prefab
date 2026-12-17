@@ -6,9 +6,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 type Color int
@@ -112,6 +114,7 @@ func Run(t *testing.T, newStore func() storage.Store) {
 		store := newStore()
 		err := store.Create(context.Background(), bm)
 		require.ErrorIs(t, err, storage.ErrInvalidModel, "expected invalid model error")
+		assertInvalidModel(t, err)
 	})
 
 	t.Run("TestReadNotFound", func(t *testing.T) {
@@ -188,6 +191,7 @@ func Run(t *testing.T, newStore func() storage.Store) {
 		store := newStore()
 		err := store.Update(context.Background(), bm)
 		require.ErrorIs(t, err, storage.ErrInvalidModel, "expected invalid model error")
+		assertInvalidModel(t, err)
 	})
 
 	t.Run("TestUpsert", func(t *testing.T) {
@@ -225,6 +229,7 @@ func Run(t *testing.T, newStore func() storage.Store) {
 		store := newStore()
 		err := store.Upsert(context.Background(), bm)
 		require.ErrorIs(t, err, storage.ErrInvalidModel, "expected invalid model error")
+		assertInvalidModel(t, err)
 	})
 
 	t.Run("TestDelete", func(t *testing.T) {
@@ -355,4 +360,15 @@ func Run(t *testing.T, newStore func() storage.Store) {
 		assert.True(t, exists)
 		require.NoError(t, err)
 	})
+}
+
+// assertInvalidModel checks that a model that cannot be stored is reported to
+// clients as the sentinel says (InvalidArgument, "invalid model"), not as an
+// internal error, and without the encoder's text.
+func assertInvalidModel(t *testing.T, err error) {
+	t.Helper()
+	assert.Equal(t, codes.InvalidArgument, errors.Code(err))
+	st := errors.ClientStatus(err)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+	assert.Equal(t, "invalid model", st.Message())
 }

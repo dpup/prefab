@@ -65,8 +65,10 @@ func TestGRPCStatus(t *testing.T) {
 }
 
 func TestPublicMessage(t *testing.T) {
+	// New has the code Unknown, which is a server fault: the message is generic
+	// until one is explicitly marked as presentable.
 	err := New("test error")
-	assert.Equal(t, "test error", err.GRPCStatus().Message())
+	assert.Equal(t, "internal error", err.GRPCStatus().Message())
 
 	err = err.WithUserPresentableMessage("public message")
 	assert.Equal(t, "public message", err.GRPCStatus().Message())

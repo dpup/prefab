@@ -12,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -53,7 +54,20 @@ func TestTokenExpiration(t *testing.T) {
 	}()
 
 	_, err = ParseIdentityToken(ctx, tokenString)
-	assert.EqualError(t, err, "token has invalid claims: token is expired")
+	require.ErrorIs(t, err, ErrExpired)
+	require.EqualError(t, err, "token has expired: token has invalid claims: token is expired")
+
+	// Clients can tell an expired token from an invalid one.
+	st := errors.ClientStatus(err)
+	assert.Equal(t, codes.Unauthenticated, st.Code())
+	assert.Equal(t, "token has expired", st.Message())
+
+	_, err = ParseIdentityToken(ctx, tokenString+"x")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrExpired)
+	st = errors.ClientStatus(err)
+	assert.Equal(t, codes.Unauthenticated, st.Code())
+	assert.Equal(t, "unauthenticated", st.Message(), "the JWT library's text is not sent to clients")
 }
 
 func TestTokenSigning(t *testing.T) {

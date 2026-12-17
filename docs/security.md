@@ -572,6 +572,75 @@ When using authentication plugins, follow these security practices:
    logout a disallowed target is ignored and the user is sent to the server
    address.
 
+## Error Messages
+
+Error text often describes the server's internals: database driver errors,
+table and constraint names, file paths, responses from upstream services.
+Prefab does not send it to clients. For every response path (native gRPC, the
+gRPC Gateway and JSON handlers) the message is chosen by
+`errors.ClientStatus`:
+
+- Errors with a server-fault code (`Unknown`, `Internal`, `DataLoss`,
+  `Unavailable`, `DeadlineExceeded`) and plain Go errors are reported with a
+  generic message such as `internal error`.
+- Errors with any other code show the message you authored for clients: the
+  text passed to `errors.NewC` or `errors.Codef`, and prefixes added with
+  `errors.WrapPrefix`, **while the error had a client-facing code**. They never
+  show the text of an error they wrap, a `Codef` message that uses `%w`, or
+  text added with `Append`. If nothing was authored for clients the client
+  gets a generic message for the code, such as `not found`.
+- Text written for an error with a server-fault code or no code
+  (`errors.New`, `errors.Errorf`, `errors.NewC(..., codes.Internal)`, a
+  `WrapPrefix` around a plain error) describes the server. It stays hidden if
+  the error is later given a client-facing code with `WithCode`, `NewC` or
+  `Wrap`; only a prefix or presentable message added after that is shown.
+- A message set with `WithUserPresentableMessage` is always shown.
+- `status.Error` values pass through when their code is client-facing and are
+  made generic otherwise.
+- `context.DeadlineExceeded` and `context.Canceled`, bare or wrapped with
+  `%w`, are reported as `DeadlineExceeded` (504) and `Canceled` (499) with a
+  generic message.
+- `google.rpc.DebugInfo` details are removed from every status, including
+  client-coded statuses received from other services. Other details are sent
+  as attached.
+
+```go
+// Client sees: {"code": 13, "codeName": "INTERNAL", "message": "internal error"}
+return nil, errors.WrapPrefix(dbErr, "storage error", 0).WithCode(codes.Internal)
+
+// Client sees "not found": nothing was written for the client.
+return nil, errors.Wrap(dbErr, 0).WithCode(codes.NotFound)
+
+// Client sees `no user "42"`.
+return nil, errors.Codef(codes.NotFound, "no user %q", id)
+
+// Client sees "user lookup": the prefix was added after the code.
+return nil, errors.WrapPrefix(errors.WithCode(dbErr, codes.NotFound), "user lookup", 0)
+
+// Client sees "Could not save your changes, please retry".
+return nil, errors.Wrap(dbErr, 0).WithCode(codes.Internal).
+    WithUserPresentableMessage("Could not save your changes, please retry")
+```
+
+The full error, with its stack trace and log fields, is logged on the server
+for every failed request, in one entry. When the client was sent something
+other than the error's own text, that entry also has an
+`error.client_message` field with what the client received.
+
+A panic in a unary or streaming gRPC handler is recovered, logged with its
+stack, and reported as `Internal` with the fixed message
+`internal server error` (see [Streaming RPCs and SSE](#streaming-rpcs-and-sse)).
+SSE endpoints relay the status of the gRPC stream behind them, so they are
+subject to the same rules.
+
+During local development you can return the full error text to clients with
+`server.exposeErrorDetails: true` (or `prefab.WithExposeErrorDetails(true)`).
+It applies to native gRPC, gRPC Gateway and JSON handler responses, and also
+stops `DebugInfo` details being removed. It does not apply to the upload
+plugin's plain-text responses or to the fixed `Internal Server Error`
+responses of prefab's HTTP middleware. Prefab logs a warning at startup when
+it is on. Never enable it in production.
+
 ## TLS Configuration
 
 Prefab's built-in TLS config sets only the protocol versions and ALPN, and

@@ -304,6 +304,23 @@ err := errors.New("authentication failed").
     WithLogField("password", password)  // NEVER DO THIS
 ```
 
+## Error Messages
+
+Clients never receive the text of wrapped errors. Errors with a server-fault
+code (`Unknown`, `Internal`, `DataLoss`, `Unavailable`, `DeadlineExceeded`),
+plain Go errors and panics produce a generic message such as `internal error`;
+other codes show only the message you authored for clients (`NewC`, `Codef`,
+or a `WrapPrefix` prefix, written while the error had a client-facing code) or
+one set with `WithUserPresentableMessage`. Text written for an error with a
+server-fault code or no code stays hidden even if the error is re-coded later.
+`google.rpc.DebugInfo` details are always removed. The full error is logged
+server-side, with an `error.client_message` field when the client was sent
+something else. See [errors.md](errors.md) for the exact rules.
+
+`server.exposeErrorDetails: true` returns full error text to clients on gRPC,
+gRPC Gateway and JSON handler responses. It is a development aid; never enable
+it in production.
+
 ## HTTPS in Production
 
 Always use HTTPS in production. Prefab can be deployed behind a reverse proxy (nginx, Caddy, cloud load balancer) that handles TLS termination.

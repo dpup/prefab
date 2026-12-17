@@ -463,13 +463,13 @@ type Client struct {
 // control characters or are not absolute URLs with a scheme.
 func (c *Client) Validate() error {
 	if c.ID == "" {
-		return errors.Wrap(ErrInvalidClient, 0).Append("client_id is required")
+		return invalidClient("client_id is required")
 	}
 	if !c.Public && c.Secret == "" {
-		return errors.Wrap(ErrInvalidClient, 0).Append("confidential client must have a non-empty secret")
+		return invalidClient("confidential client must have a non-empty secret")
 	}
 	if c.Public && c.Secret != "" {
-		return errors.Wrap(ErrInvalidClient, 0).Append("public client must not have a secret")
+		return invalidClient("public client must not have a secret")
 	}
 	for _, u := range c.RedirectURIs {
 		if err := validateRedirectURI(u); err != nil {
@@ -479,22 +479,31 @@ func (c *Client) Validate() error {
 	return nil
 }
 
+// invalidClient returns a copy of ErrInvalidClient that says what is wrong with
+// the client's configuration. The reason is written for the developer who is
+// registering the client, so it is part of the message clients receive.
+func invalidClient(reason string) error {
+	return errors.Wrap(ErrInvalidClient, 0).
+		Append(reason).
+		WithUserPresentableMessage("%s: %s", ErrInvalidClient.Error(), reason)
+}
+
 // validateRedirectURI rejects URIs that contain control characters (which
 // would allow smuggling extra entries past the newline-joined GetDomain
 // representation) or that are not absolute URLs.
 func validateRedirectURI(u string) error {
 	if u == "" {
-		return errors.Wrap(ErrInvalidClient, 0).Append("redirect_uri must not be empty")
+		return invalidClient("redirect_uri must not be empty")
 	}
 	if strings.ContainsAny(u, "\r\n\t\x00") {
-		return errors.Wrap(ErrInvalidClient, 0).Append("redirect_uri must not contain control characters")
+		return invalidClient("redirect_uri must not contain control characters")
 	}
 	parsed, err := url.Parse(u)
 	if err != nil {
-		return errors.Wrap(ErrInvalidClient, 0).Append("redirect_uri is not a valid URL")
+		return invalidClient("redirect_uri is not a valid URL")
 	}
 	if parsed.Scheme == "" {
-		return errors.Wrap(ErrInvalidClient, 0).Append("redirect_uri must be an absolute URL with a scheme")
+		return invalidClient("redirect_uri must be an absolute URL with a scheme")
 	}
 	return nil
 }
