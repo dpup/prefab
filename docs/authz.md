@@ -91,6 +91,8 @@ Prefab uses **AWS IAM-style precedence** for clear, predictable authorization:
 2. **Explicit Allow wins**: If no Deny exists and ANY role has an Allow policy, access is granted
 3. **Default effect**: If no policies match any role, use the `default_effect` from the RPC method
 
+A policy **matches** when its role is one of the caller's roles, or a role one of them inherits through the [role hierarchy](#role-hierarchy), and its action is either the requested action or the wildcard `"*"`. All matching policies take part on equal terms: an action-specific policy is not "more specific" than a wildcard policy, and a policy on an inherited role is not weaker than one on a role the caller holds directly. See [Wildcard Actions and Resources](#wildcard-actions-and-resources).
+
 **Benefits:**
 - Create "blocklist" roles that override other permissions (e.g., suspended users)
 - Grant permissions safely knowing deny policies provide ultimate control
@@ -380,6 +382,22 @@ authz.OwnershipRole(authz.RoleOwner, func(doc *Document) string {
 })
 ```
 
+`OwnershipRole` never grants the role when the identity's `Subject` is empty or when the owner ID is empty, so an object with no owner yet is not "owned" by callers that have no subject. The same holds for `IdentityOwnershipRole` (which also ignores an empty resolved user ID).
+
+#### Identities without a subject
+
+Not every authenticated identity represents a user. Machine identities, such as OAuth **client-credentials** access tokens, carry a `Provider` (`oauth:<client-id>`) but an **empty `Subject`**. Anonymous callers have a zero-value identity. The built-in ownership and membership patterns (`OwnershipRole`, `IdentityOwnershipRole`, `MembershipRoles`) never match either of them.
+
+To give a machine identity access, grant it a role explicitly:
+
+```go
+authz.StaticRole(roleService, func(_ context.Context, id auth.Identity, _ *Document, _ authz.Scope) bool {
+    return id.Provider == "oauth:reporting-service"
+})
+```
+
+If you write your own describer, check `identity.Subject != ""` before comparing it with anything read from the object; comparing against the zero-value identity (`identity == auth.Identity{}`) is not enough.
+
 #### ConditionalRole - Async predicate
 
 Grants a role based on an async predicate (i.e. it might error, useful for database queries):
@@ -448,6 +466,8 @@ authz.MembershipRoles(
     },
 )
 ```
+
+`MembershipRoles` returns no roles (and does not call your lookup) for an identity with an empty `Subject` or an object with an empty scope ID.
 
 **Security Note:** `MembershipRoles` automatically validates that the object's scope ID matches the authorization scope parameter. This prevents scope confusion attacks where a request to `/api/orgs/123/documents/456` could access a document that actually belongs to org 999.
 
@@ -552,6 +572,9 @@ authz.WithRoleDescriber("pull_request", authz.Compose(
 
     // Use custom roles
     authz.ConditionalRole(reviewer, func(_ context.Context, identity auth.Identity, pr *PullRequest, _ authz.Scope) (bool, error) {
+        if identity.Subject == "" {
+            return false, nil // anonymous or machine identity
+        }
         for _, r := range pr.Reviewers {
             if r == identity.Subject {
                 return true, nil
@@ -604,6 +627,23 @@ authz.WithPolicy(authz.Allow, authz.RoleAdmin, authz.Action("*"))
 // Suspended users are denied everything
 authz.WithPolicy(authz.Deny, roleSuspended, authz.Action("*"))
 ```
+
+`authz.ActionWildcard` is a constant for `authz.Action("*")`. Wildcard policies are evaluated together with action-specific policies, under the same deny-wins precedence:
+
+| Caller's matching policies | Result |
+|---|---|
+| `Allow "*"` only | Allowed, for every action |
+| `Allow "*"` and `Deny "documents.delete"` | `documents.delete` denied, everything else allowed |
+| `Deny "*"` and `Allow "documents.view"` | Denied (a wildcard deny cannot be overridden by a specific allow) |
+| `Deny "*"` and `Allow "*"` | Denied |
+| `Deny "*"` on a role the caller only inherits | Denied |
+| No matching policy | The RPC's `default_effect` |
+
+`"*"` on its own is the only wildcard. Prefix or glob patterns such as `"documents.*"` are **not** supported: defining a policy with such an action panics at startup, because it would otherwise be a literal action name that never matches (and a `Deny` written that way would deny nothing). List each action explicitly.
+
+An RPC whose action has no action-specific policy is still authorized when a wildcard `Allow` policy exists. Otherwise the call fails with an `Internal` configuration error ("no policies configured"), whatever the method's `default_effect`. A wildcard `Deny` alone does not count as configuring an action: `Deny suspended "*"` is a blocklist, and must not turn a mistyped or forgotten action on a `default_effect: allow` method into an open endpoint.
+
+> **Upgrading from 0.6.x:** wildcard policies were documented but never evaluated before v0.7.0. `Deny "*"` policies now take effect, and `Allow "*"` roles now gain access to every annotated action. Review any `"*"` policies you have.
 
 Use wildcards in object fetchers and role describers for default handling:
 
@@ -864,8 +904,10 @@ builder.WithRoleDescriberFn("document", func(ctx context.Context, identity auth.
         return []authz.Role{}, nil
     }
 
+    // Manual empty-subject guard: without it, anonymous callers and machine
+    // identities "own" every document whose OwnerID is empty.
     var roles []authz.Role
-    if doc.OwnerID == identity.Subject {
+    if identity.Subject != "" && doc.OwnerID == identity.Subject {
         roles = append(roles, authz.RoleOwner)
     }
     return roles, nil

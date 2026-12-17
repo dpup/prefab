@@ -162,6 +162,13 @@ func (d *CustomRoleDescriber) DescribeRoles(ctx context.Context, id auth.Identit
 		}
 	}
 
+	// Anonymous callers and identities without a subject get no roles. Without
+	// this guard they would get the standard role and would "own" any document
+	// with an empty owner.
+	if id.Subject == "" {
+		return []authz.Role{}, nil
+	}
+
 	// All authenticated users get the standard role
 	roles := []authz.Role{roleStandard}
 
@@ -172,7 +179,7 @@ func (d *CustomRoleDescriber) DescribeRoles(ctx context.Context, id auth.Identit
 
 	// The author of a document is the owner
 	if owned, ok := object.(authz.OwnedObject); ok {
-		if owned.OwnerID() == id.Subject {
+		if ownerID := owned.OwnerID(); ownerID != "" && ownerID == id.Subject {
 			roles = append(roles, roleDocOwner)
 		}
 	}

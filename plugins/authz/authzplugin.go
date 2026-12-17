@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
@@ -214,7 +215,24 @@ func (ap *AuthzPlugin) ServerOptions() []prefab.ServerOption {
 
 // DefinePolicy defines an policy which allows/denies the given role to perform
 // the action.
+//
+// The action may be ActionWildcard ("*"), in which case the policy applies to
+// every action. Wildcard policies are evaluated together with action-specific
+// policies; see DetermineEffect for the precedence rules.
+//
+// "*" on its own is the only wildcard. Patterns such as "documents.*" are not
+// supported and would otherwise be stored as a literal action name that no RPC
+// ever requests, so a Deny written that way would silently deny nothing.
+// DefinePolicy panics for an empty action or an action that contains "*" but
+// is not exactly "*".
 func (ap *AuthzPlugin) DefinePolicy(effect Effect, role Role, action Action) {
+	if action == "" {
+		panic("authz: policy for role '" + string(role) + "' has an empty action")
+	}
+	if action != ActionWildcard && strings.Contains(string(action), "*") {
+		panic("authz: unsupported action pattern '" + string(action) + "' in policy for role '" + string(role) +
+			"': only the exact action \"*\" is a wildcard, list each action explicitly")
+	}
 	if ap.policies == nil {
 		ap.policies = make(map[Action]map[Role]Effect)
 	}
@@ -352,7 +370,7 @@ type AuthorizeParams struct {
 // Authorize takes the configuration and verifies that the caller is authorized
 // to perform the action on the object.
 func (ap *AuthzPlugin) Authorize(ctx context.Context, cfg AuthorizeParams) error {
-	if ap.policies[cfg.Action] == nil {
+	if !ap.actionConfigured(cfg.Action) {
 		return errors.Codef(codes.Internal, "authz error: no policies configured for '%s' on %s", cfg.Action, cfg.Info)
 	}
 	fetcher := ap.fetcherForKey(cfg.ObjectKey)
@@ -423,6 +441,26 @@ func (ap *AuthzPlugin) Authorize(ctx context.Context, cfg AuthorizeParams) error
 	return ap.handleDenied(ctx, decision, roles, evaluatedPolicies, cfg.Action, defaultError)
 }
 
+// actionConfigured reports whether the action has any policy that makes it a
+// deliberately configured action: an action-specific policy, or a wildcard
+// Allow (a role that is meant to be able to do everything).
+//
+// A wildcard Deny on its own does not count. It is a blocklist that applies to
+// every action, so treating it as configuration for every action would turn a
+// mistyped or forgotten action on a default_effect=allow method from a
+// configuration error into an open endpoint.
+func (ap *AuthzPlugin) actionConfigured(action Action) bool {
+	if ap.policies[action] != nil {
+		return true
+	}
+	for _, effect := range ap.policies[ActionWildcard] {
+		if effect == Allow {
+			return true
+		}
+	}
+	return false
+}
+
 // handleAllowed processes an allowed authorization decision.
 func (ap *AuthzPlugin) handleAllowed(ctx context.Context, decision AuthzDecision) error {
 	decision.Reason = "allowed by policy"
@@ -468,6 +506,9 @@ func buildDenialExplanation(action Action, roles []Role, evaluated []PolicyEvalu
 	// Check for explicit deny
 	for _, policy := range evaluated {
 		if policy.Effect == Deny {
+			if policy.Action == ActionWildcard {
+				return fmt.Sprintf("all actions are denied for role '%s'", policy.Role)
+			}
 			return fmt.Sprintf("explicitly denied by role '%s'", policy.Role)
 		}
 	}
@@ -481,6 +522,17 @@ func buildDenialExplanation(action Action, roles []Role, evaluated []PolicyEvalu
 // 1. Explicit Deny: If ANY role has a Deny policy for the action → Deny
 // 2. Explicit Allow: If ANY role has an Allow policy (and no Deny) → Allow
 // 3. Default Effect: If no policies match → Use the RPC's default_effect
+//
+// A policy matches when its role is one of the caller's roles, or a role one
+// of them inherits through the role hierarchy, and its action is either the
+// requested action or ActionWildcard ("*"). Every matching policy takes part in
+// the decision on equal terms: an action-specific policy is not "more specific"
+// than a wildcard one and an inherited role's policy is not weaker than a
+// directly held one. In particular:
+//
+//   - Allow "*" + Deny "documents.delete" → documents.delete is denied
+//   - Deny "*" + Allow "documents.view"   → documents.view is denied
+//   - Deny "*" on a role the caller only inherits still denies
 //
 // This precedence model makes authorization predictable and secure:
 // - Deny policies can block access even when other roles would grant it
@@ -500,12 +552,21 @@ func (ap *AuthzPlugin) DetermineEffect(action Action, roles []Role, defaultEffec
 	var effects effectList
 	var evaluated []PolicyEvaluation
 
+	// Policies that can match: the exact action and, unless the requested action
+	// is itself the wildcard, the wildcard.
+	actions := []Action{action}
+	if action != ActionWildcard {
+		actions = append(actions, ActionWildcard)
+	}
+
 	for _, role := range roles {
 		inheritedRoles := ap.RoleHierarchy(role)
 		for _, r := range inheritedRoles {
-			if roleEffect, ok := ap.policies[action][r]; ok {
-				effects = append(effects, roleEffect)
-				evaluated = append(evaluated, PolicyEvaluation{Role: r, Effect: roleEffect})
+			for _, a := range actions {
+				if roleEffect, ok := ap.policies[a][r]; ok {
+					effects = append(effects, roleEffect)
+					evaluated = append(evaluated, PolicyEvaluation{Role: r, Effect: roleEffect, Action: a})
+				}
 			}
 		}
 	}
