@@ -460,3 +460,41 @@ func TestMagicLinkURL(t *testing.T) {
 		})
 	}
 }
+
+func TestMagicLinkPlugin_parseToken_pinsHS256(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	p := Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute))
+
+	original, err := p.generateToken("test@example.com")
+	require.NoError(t, err)
+
+	resign := func(method jwt.SigningMethod, key any) string {
+		claims := &Claims{}
+		_, _, err := jwt.NewParser().ParseUnverified(original, claims)
+		require.NoError(t, err)
+		out, err := jwt.NewWithClaims(method, claims).SignedString(key)
+		require.NoError(t, err)
+		return out
+	}
+
+	// Control: identical claims re-signed with HS256 are accepted.
+	_, err = p.parseToken(resign(jwt.SigningMethodHS256, signingKey))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		method jwt.SigningMethod
+		key    any
+	}{
+		{"HS384 with the correct key", jwt.SigningMethodHS384, signingKey},
+		{"HS512 with the correct key", jwt.SigningMethodHS512, signingKey},
+		{"none", jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := p.parseToken(resign(tt.method, tt.key))
+			require.Error(t, err)
+			require.ErrorIs(t, err, jwt.ErrTokenSignatureInvalid)
+		})
+	}
+}
