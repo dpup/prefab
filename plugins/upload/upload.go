@@ -33,6 +33,7 @@ import (
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/authz"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -186,8 +187,14 @@ func (p *UploadPlugin) handleUpload(r *http.Request) (any, error) {
 
 	ctx := r.Context()
 
+	// domain and folder become path components and the authorization scope, so
+	// each must be a single, literal path segment. Validate before authorizing:
+	// otherwise the scope that is checked is not the location that is written.
 	domain := queryParam(r, "domain")
 	folder := queryParam(r, "folder")
+	if err := validatePathSegments(domain, folder); err != nil {
+		return nil, err
+	}
 
 	// If authz plugin is configured, use it to verify access to the upload.
 	// Otherwise we assume the upload endpoint is protected by other middleware or
@@ -237,7 +244,7 @@ func (p *UploadPlugin) handleUpload(r *http.Request) (any, error) {
 			path := fmt.Sprintf("%s/%s/%s%s", domain, folder, hex.EncodeToString(hash.Sum(nil)), ext)
 
 			if err := p.be.Save(path, data); err != nil {
-				return nil, errors.WrapPrefix(err, "upload: error saving file", 0)
+				return nil, clientSafeError(ctx, err, "upload: error saving file")
 			}
 
 			resp.Files = append(resp.Files, &UploadedFile{
@@ -328,6 +335,12 @@ func (p *UploadPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeTextError(w, r, errors.NewC("upload: invalid file path", codes.InvalidArgument))
 		return
 	}
+	// http.ServeMux normally cleans ".." out of the URL path, but don't rely on
+	// it: every segment must be a single, literal path component.
+	if err := validatePathSegments(parts...); err != nil {
+		writeTextError(w, r, err)
+		return
+	}
 
 	if p.az != nil {
 		err := p.az.Authorize(r.Context(), authz.AuthorizeParams{
@@ -346,7 +359,7 @@ func (p *UploadPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	data, err := p.be.Get(filePath)
 	if err != nil {
-		writeTextError(w, r, err)
+		writeTextError(w, r, clientSafeError(r.Context(), err, "upload: error reading file"))
 		return
 	}
 
@@ -368,6 +381,56 @@ func writeTextError(w http.ResponseWriter, r *http.Request, err error) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(errors.HTTPStatusCode(err))
 	w.Write([]byte(err.Error()))
+}
+
+// maxPathSegmentBytes is the longest path segment accepted. It matches the
+// file name limit of common filesystems, so over-long names are rejected here
+// rather than surfacing as an OS error.
+const maxPathSegmentBytes = 255
+
+// validatePathSegments checks that each segment is safe to use as exactly one
+// component of a storage path, and names the same location on every OS:
+//
+//   - not empty, ".", or "..", and no longer than maxPathSegmentBytes;
+//   - no path separators of either style;
+//   - no control characters (they corrupt logs and response bodies);
+//   - no trailing dot or space, which Windows silently strips, so that the
+//     authorized scope cannot differ from the directory written.
+func validatePathSegments(segments ...string) error {
+	for _, s := range segments {
+		if !validPathSegment(s) {
+			return errors.NewC("upload: invalid file path", codes.InvalidArgument)
+		}
+	}
+	return nil
+}
+
+func validPathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || len(s) > maxPathSegmentBytes {
+		return false
+	}
+	if strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") {
+		return false
+	}
+	for _, r := range s {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// clientSafeError passes through errors that were written for the client
+// (invalid argument, not found) and replaces anything else with a generic
+// message. Raw OS errors include the absolute storage path, which belongs in
+// the server log and not in a response body.
+func clientSafeError(ctx context.Context, err error, msg string) error {
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.NotFound:
+		return err
+	}
+	logging.Errorw(ctx, msg, "error", err)
+	return errors.NewC(msg, codes.Internal)
 }
 
 func queryParam(r *http.Request, key string) string {

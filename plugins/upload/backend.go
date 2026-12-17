@@ -53,26 +53,69 @@ func NewFSBackend(rootDir string) Backend {
 	return &FSBackend{rootDir: rootDir}
 }
 
-func (b *FSBackend) Save(path string, data []byte) error {
-	p := filepath.Join(b.rootDir, path)
+// cleanPath returns the lexically cleaned form of path, refusing any path that
+// is not local to the root. This is deliberately independent of the checks in
+// the HTTP handlers: the backend must be safe whatever its caller passes.
+func (b *FSBackend) cleanPath(path string) (string, error) {
+	// IsLocal rejects empty and absolute paths, and any path that escapes its
+	// starting directory via "..", after lexical cleaning.
+	cleaned := filepath.Clean(path)
+	if !filepath.IsLocal(path) || cleaned == "." {
+		return "", errors.NewC("upload: invalid file path", codes.InvalidArgument)
+	}
+	return cleaned, nil
+}
 
-	// Ensure folder exists.
-	err := os.MkdirAll(filepath.Dir(p), 0755)
+// Save writes data to path, relative to the backend's root directory.
+//
+// All file operations go through an os.Root, so the operating system itself
+// refuses to resolve anything outside the root directory. That covers what a
+// lexical check cannot: symbolic links inside the root that point elsewhere.
+func (b *FSBackend) Save(path string, data []byte) error {
+	path, err := b.cleanPath(path)
 	if err != nil {
-		return errors.WrapPrefix(err, "upload: failed to create directory", 0)
+		return err
 	}
 
-	// Write file.
-	err = os.WriteFile(p, data, 0600)
+	// Ensure the root exists, then confine everything else to it.
+	if err := os.MkdirAll(b.rootDir, 0755); err != nil {
+		return errors.WrapPrefix(err, "upload: failed to create root directory", 0)
+	}
+	root, err := os.OpenRoot(b.rootDir)
 	if err != nil {
+		return errors.WrapPrefix(err, "upload: failed to open root directory", 0)
+	}
+	defer root.Close()
+
+	if dir := filepath.Dir(path); dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			return errors.WrapPrefix(err, "upload: failed to create directory", 0)
+		}
+	}
+	if err := root.WriteFile(path, data, 0600); err != nil {
 		return errors.WrapPrefix(err, "upload: failed to write file", 0)
 	}
-
 	return nil
 }
 
+// Get reads the file at path, relative to the backend's root directory. Like
+// Save, it cannot be made to read outside the root.
 func (b *FSBackend) Get(path string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Join(b.rootDir, path))
+	path, err := b.cleanPath(path)
+	if err != nil {
+		return nil, err
+	}
+
+	root, err := os.OpenRoot(b.rootDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errors.NewC("upload: file not found", codes.NotFound)
+		}
+		return nil, errors.WrapPrefix(err, "upload: failed to open root directory", 0)
+	}
+	defer root.Close()
+
+	data, err := root.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, errors.NewC("upload: file not found", codes.NotFound)

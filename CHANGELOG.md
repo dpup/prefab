@@ -5,6 +5,33 @@ All notable changes to this project are documented here. The format is based on
 follow [Semantic Versioning](https://semver.org/) (note: pre-1.0, the public API
 may change between minor versions).
 
+## [Unreleased]
+
+### Security
+
+- **Upload plugin: path traversal in uploads and downloads.** The `domain` and
+  `folder` query parameters of the upload endpoint were used as path components
+  without validation, so a value such as `../../x` wrote the uploaded file
+  outside the configured storage root. The same values were used as the
+  authorization scope, so the scope that was checked was not the location that
+  was written. The download handler had the equivalent flaw for reads, masked
+  only by `http.ServeMux` path cleaning.
+
+  Every path segment must now be a single literal component, checked before
+  authorization: not empty, `.` or `..`; at most 255 bytes; free of `/`, `\`
+  and control characters; and not ending in a dot or space (which Windows
+  strips, so the authorized scope could differ from the directory written).
+  Requests that relied on nested `domain` or `folder` values, or on values
+  containing a backslash, are now rejected with `InvalidArgument`.
+
+  `FSBackend` independently rejects any path that is not local to its root and
+  performs all file access through an `os.Root`, so symbolic links inside the
+  root cannot be followed out of it.
+- **Upload plugin: storage errors no longer disclose the storage path.**
+  Backend failures were returned to the client verbatim, including OS error
+  text with the absolute path of the storage root. They are now logged and
+  replaced with a generic `Internal` error.
+
 ## [0.6.1] - 2026-08-06
 
 ### Added
