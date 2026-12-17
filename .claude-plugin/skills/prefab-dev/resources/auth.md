@@ -194,7 +194,8 @@ func (s *Server) GetProfile(ctx context.Context, req *pb.GetProfileRequest) (*pb
 ```yaml
 auth:
   # signingKey: required, at least 32 random bytes. Set PF__AUTH__SIGNING_KEY.
-  expiration: 24h                    # Token expiration
+  expiration: 24h                    # Token lifetime (default 24h; at least 1s, always with a unit)
+  # audience: billing-api            # aud claim; defaults to the server address. Set but empty is a startup error
 
   google:
     id: google-client-id

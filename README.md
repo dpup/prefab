@@ -166,7 +166,8 @@ code.
 | Functional Option | Configuration Key | Description                          |
 | ----------------- | ----------------- | ------------------------------------ |
 | `WithSigningKey`  | `auth.signingKey` | Key used when signing JWT tokens. Required: at least 32 random bytes |
-| `WithExpiration`  | `auth.expiration` | Expiry duration for which JWT tokens |
+| `WithExpiration`  | `auth.expiration` | How long identity tokens are valid. Default 24h; at least one second, written with a unit (`1h`, not `3600`) |
+| `WithAudience`    | `auth.audience`   | Audience (`aud`) tokens are issued for and must carry. Default: the server `address`. Must not be blank when set |
 | `WithBlocklist`   | -                 | Customize blocklist implementation   |
 
 The server does not start without a usable signing key. Generate one with

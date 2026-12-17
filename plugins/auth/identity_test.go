@@ -20,8 +20,9 @@ func TestTokenRoundTrip(t *testing.T) {
 	ctx := WithSigningKeyForTest(t.Context())
 
 	original := Identity{
-		Subject:  "1",
-		Provider: "test",
+		Subject:   "1",
+		Provider:  "test",
+		SessionID: "session-1",
 		// Use JWT time library to make sure the dates have the same precision when comparing in tests.
 		AuthTime:      jwt.NewNumericDate(time.Now()).Time,
 		Email:         "andor@aldhani-rebels.org",
@@ -90,9 +91,10 @@ func TestIdentityFromCookie(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "3",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "3",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -110,9 +112,10 @@ func TestIdentityFromAuthHeader(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "4",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "4",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -130,9 +133,10 @@ func TestIdentityFromBearerToken(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "4",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "4",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -190,9 +194,10 @@ func TestIdentityFromBasicAuth(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "4",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "4",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -211,9 +216,10 @@ func TestIdentityFromBasicAuth_invalidBasicAuth(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "4",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "4",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -230,9 +236,10 @@ func TestIdentityFromBasicAuth_invalidAuthorizationType(t *testing.T) {
 	ctx := WithIdentityExtractorsForTest(t.Context())
 
 	expected := Identity{
-		Subject:  "4",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
-		Provider: "test",
+		Subject:   "4",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
+		Provider:  "test",
+		SessionID: "session-1",
 	}
 	tokenString, err := IdentityToken(ctx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -315,9 +322,10 @@ func TestCustomIdentityExtractor(t *testing.T) {
 
 	// Test that standard extractors still work when custom one is registered
 	expected := Identity{
-		Subject:  "auth-header-subject",
-		Provider: "test-provider",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
+		Subject:   "auth-header-subject",
+		Provider:  "test-provider",
+		SessionID: "session-1",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
 	}
 	tokenString, err := IdentityToken(baseCtx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -385,9 +393,10 @@ func TestCustomIdentityExtractor_usingAuthHeader(t *testing.T) {
 
 	// Test that standard extractors still work when custom one is registered
 	expected := Identity{
-		Subject:  "auth-header-subject",
-		Provider: "test-provider",
-		AuthTime: jwt.NewNumericDate(time.Now()).Time,
+		Subject:   "auth-header-subject",
+		Provider:  "test-provider",
+		SessionID: "session-1",
+		AuthTime:  jwt.NewNumericDate(time.Now()).Time,
 	}
 	tokenString, err := IdentityToken(baseCtx, expected)
 	require.NoError(t, err, "failed to issue token")
@@ -420,9 +429,10 @@ func TestParseIdentityToken_pinsHS256(t *testing.T) {
 	ctx := injectSigningKey([]byte(key))(t.Context())
 
 	original, err := IdentityToken(ctx, Identity{
-		Subject:  "1",
-		Provider: "test",
-		AuthTime: time.Now(),
+		Subject:   "1",
+		Provider:  "test",
+		SessionID: "session-1",
+		AuthTime:  time.Now(),
 	})
 	require.NoError(t, err)
 

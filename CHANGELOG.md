@@ -234,6 +234,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** **The server refuses to start with a missing or weak signing key.** `auth.signingKey`, `auth.magiclink.signingKey` and `server.csrfSigningKey` must be at least 32 random bytes (raw, hex or base64). A key that is blank or too short, or that is plainly a placeholder or a mistake (one of prefab's own sample keys such as the `dev-only-...` values; an unrendered `${VAR}`, `$(command)`, `{{ template }}` or `<hint>` with little else; placeholder words such as `changeme`, `secret` or `password` with fewer than 12 other characters; a repeated byte or pattern, an alphabet or a counting sequence) is an error: a panic from `prefab.New()` for the CSRF key, an error from `Server.Start()` for plugin keys. The error names the config key, environment variable and option to set. An environment variable that is set but empty counts as a blank key. The placeholder check catches obvious mistakes only and is not a test of key strength: a label on a random value (`production-<64 hex>`, `secret_<64 hex>`) and passphrases are accepted, and so are weak keys that look random (#52).
 - **Breaking:** **No fallback signing keys.** The auth plugin no longer generates a random JWT key when `auth.signingKey` is unset, the server no longer generates a random CSRF key, and token operations on a context without a key return `auth.ErrNoSigningKey` instead of using a per-process fallback. `auth.WithSigningKey("")` and `prefab.WithCSRFSigningKey("")` are errors instead of being ignored (#52).
 - **Breaking:** **Without `server.csrfSigningKey`, signed CSRF tokens are disabled.** `/api/meta/config` returns an empty `csrfToken`, no `pf-ct` cookie is set, and only the `X-CSRF-Protection` header passes the CSRF check, so plain form posts need the key. A warning is logged at startup. Previously a random key was generated.
+- **Breaking:** **Identity tokens must carry `sub` and `jti`.** `auth.ParseIdentityToken` rejects tokens with a missing or blank subject or token ID, or a token ID in the reserved `magiclink:` namespace, with `ErrInvalidToken`. A token without an ID could not be revoked. `auth.IdentityToken` generates an ID when the identity has no `SessionID` and returns an error for an identity with no `Subject`.
+- **Identity tokens can be bound to an audience.** New `auth.audience` config key and `auth.WithAudience` option set the `aud` claim that tokens are issued with and must carry. The default is still the server address. Services that share a signing key should each set their own.
+- Issuer and audience are compared exactly on every parse, including when the expected issuer is empty (the JWT library skips that case). The auth plugin refuses to start with an empty `address`.
 
 ### Added
 
@@ -335,6 +338,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `serverutil.IsLoopbackAddress`.
 - `prefab.ValidateSigningKey`, `prefab.ResolveSigningKey` and `prefab.SigningKeySpec` for plugins that sign with their own keys; `prefab.EphemeralSigningKeysEnabled` and `prefab.ContextWithEphemeralSigningKeys`.
 - `auth.ErrNoSigningKey` and `auth.WithSigningKeyForTest`.
+- `auth.WithAudience`, config key `auth.audience`.
 
 ### Changed
 
@@ -469,6 +473,12 @@ finished. More breaking changes will be added to this list before it ships.
 - `prefab.SendCSRFToken` returns `""` and sets no cookie when given an empty key.
 - The sample `prefab.yaml` no longer contains signing keys and does not enable ephemeral keys. Auth examples call `prefab.WithEphemeralSigningKeys()`.
 - The auth and magiclink plugins read their signing key from configuration when the server starts rather than when `Plugin()` is called, so configuration loaded after the plugin is constructed is used.
+- **Breaking:** `auth.WithExpiration` or `auth.expiration` under one second (which includes zero, negative values and a bare number such as `3600`, read as nanoseconds) is an error from `Server.Start()` instead of producing tokens that expire immediately. The message says to use a unit.
+- **Breaking:** `auth.ErrInvalidToken` carries `codes.Unauthenticated` (HTTP 401) instead of `InvalidArgument` (400), so every rejected identity token, and an unknown or expired OAuth bearer token, is a 401.
+- **Breaking:** an `auth.audience` that is set but blank, or `auth.WithAudience("")`, is an error from `Server.Start()`.
+- The fallback token lifetime for contexts without a configured expiration (test contexts) is 24h, matching the documented default. It was 30 days.
+- `auth.WithIdentityForTest` supplies an identity that has no `Subject` or no `SessionID` unchanged through an identity extractor, without a token; such an identity is not a first-party session. Identities with both still travel in a token.
+- `magiclink`: a negative `auth.magiclink.expiration` is rejected at startup.
 
 ### Deprecated
 
@@ -525,6 +535,7 @@ finished. More breaking changes will be added to this list before it ships.
 - JSON handler error responses now send `Content-Type: application/json`, and never use a 2xx or 3xx status.
 - A nil `*errors.Error` stored in an `error` value no longer panics when it is presented or logged.
 - Google id token validation failures and upload backend failures are logged once instead of twice.
+- `auth.Plugin()` no longer panics with `invalid value: auth.expiration=0s` when `auth.expiration` is not set by a config file or the environment. The 24h default applies regardless of when the plugin is constructed.
 
 ### Documentation
 

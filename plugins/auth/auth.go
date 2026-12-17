@@ -30,8 +30,12 @@ var (
 	// The token's expiration date was in the past.
 	ErrExpired = errors.NewC("token has expired", codes.Unauthenticated)
 
-	// The token was not signed correctly.
-	ErrInvalidToken = errors.NewC("token is invalid", codes.InvalidArgument)
+	// The token is not acceptable as a credential: it is not an identity
+	// token, or one of its claims is missing or wrong. Like every other reason
+	// a presented credential is refused it carries Unauthenticated (HTTP 401),
+	// so that clients treat it as "sign in again" and not as a malformed
+	// request. (It was InvalidArgument, HTTP 400, before v0.7.0.)
+	ErrInvalidToken = errors.NewC("token is invalid", codes.Unauthenticated)
 
 	// Invalid authorization header.
 	ErrInvalidHeader = errors.NewC("bad authorization header", codes.InvalidArgument)

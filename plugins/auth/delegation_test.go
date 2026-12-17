@@ -585,8 +585,9 @@ func TestAssumeIdentityDelegationChaining(t *testing.T) {
 
 	// Create a delegated identity (already assumed)
 	delegatedIdentity := Identity{
-		Subject:  "user456",
-		Provider: "github",
+		Subject:   "user456",
+		Provider:  "github",
+		SessionID: "delegated-session",
 		Delegation: &DelegationInfo{
 			DelegatorSub:       "admin123",
 			DelegatorProvider:  "google",
@@ -621,8 +622,9 @@ func TestAssumeIdentityNoAdminChecker(t *testing.T) {
 	ctx := context.Background()
 
 	adminIdentity := Identity{
-		Subject:  "admin123",
-		Provider: "google",
+		Subject:   "admin123",
+		Provider:  "google",
+		SessionID: "admin-session",
 	}
 	ctx = WithIdentityForTest(ctx, adminIdentity)
 
@@ -648,8 +650,9 @@ func TestAssumeIdentityUnauthorized(t *testing.T) {
 	ctx := context.Background()
 
 	adminIdentity := Identity{
-		Subject:  "user123",
-		Provider: "google",
+		Subject:   "user123",
+		Provider:  "google",
+		SessionID: "user-session",
 	}
 	ctx = WithIdentityForTest(ctx, adminIdentity)
 
@@ -677,8 +680,9 @@ func TestAssumeIdentityAdminCheckerError(t *testing.T) {
 	ctx := context.Background()
 
 	adminIdentity := Identity{
-		Subject:  "admin123",
-		Provider: "google",
+		Subject:   "admin123",
+		Provider:  "google",
+		SessionID: "admin-session",
 	}
 	ctx = WithIdentityForTest(ctx, adminIdentity)
 

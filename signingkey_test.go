@@ -139,6 +139,42 @@ func TestValidateSigningKey_accepts(t *testing.T) {
 	}
 }
 
+// Each "not random" check is the only one that refuses its key here, so that
+// removing any one of them fails this test.
+func TestWeakSigningKeyReason_eachEntropyCheckIsLoadBearing(t *testing.T) {
+	for _, tt := range []struct {
+		name, key, want string
+	}{
+		// Seven distinct characters, no order to them, none dominant.
+		{"few distinct bytes", "kqz7afvzq7kfvakz7qfvkaq7zfkvaqz7fkva", "fewer than 8 different byte values"},
+		{"few distinct raw bytes", "\x01\x80\xfe\x33\x80\x01\xfe\x7a\x33\x01\xc4\x80\x7a\xfe\x01\x33\xc4\x7a\x80\xfe\x01\xc4\x33\x7a\xfe\x80\x01\x33\xc4\x7a\x80\x01", "fewer than 8 different byte values"},
+		// Plenty of distinct characters but one of them is most of the key.
+		{"one byte dominates", "m7mfmqm2mxmbmkm9mmmmmmmmmmmmmmmmmmmm", "more than half of it is one repeated byte"},
+		// Varied, unordered, and the same 17 characters twice.
+		{"periodic", "k7qz2fvx9bm4hw6pdk7qz2fvx9bm4hw6pd", "short sequence repeated"},
+		// Varied, not repeating, but counting.
+		{"sequential", "hijklmnopqrstuvwxyz23456789abcdefg", "run of consecutive or repeated characters"},
+	} {
+		got := weakSigningKeyReason([]byte(tt.key))
+		assert.Contains(t, got, tt.want, tt.name)
+
+		// Control for the test itself: the key trips exactly one of the checks.
+		key := []byte(tt.key)
+		tripped := 0
+		for _, bad := range []bool{
+			distinctBytes(key) < minDistinctKeyBytes,
+			mostCommonByteCount(key)*2 > len(key),
+			isPeriodic(key),
+			isMostlySequential(key, 3, 4),
+		} {
+			if bad {
+				tripped++
+			}
+		}
+		assert.Equal(t, 1, tripped, "%s should trip exactly one check", tt.name)
+	}
+}
+
 // ValidateSigningKey catches placeholders and obvious mistakes. It is not a
 // strength test, and these weak keys pass it. The test exists so that nobody
 // reads the heuristics as a promise: if one of these starts to be refused,

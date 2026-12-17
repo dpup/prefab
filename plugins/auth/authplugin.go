@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,10 +37,37 @@ func WithSigningKey(signingKey string) AuthOption {
 	}
 }
 
-// WithExpiration sets the expiration to use when signing JWT tokens.
+// WithExpiration sets how long identity tokens are valid for. It must be at
+// least one second: the server refuses to start otherwise. (A lifetime below a
+// second is almost always a number that lost its unit: Go reads a bare 3600 as
+// nanoseconds.)
+//
+// Config key: `auth.expiration` (default 24h).
 func WithExpiration(expiration time.Duration) AuthOption {
 	return func(p *AuthPlugin) {
 		p.jwtExpiration = expiration
+		p.jwtExpirationSet = true
+	}
+}
+
+// WithAudience sets the audience (`aud` claim) that identity tokens are issued
+// for and must carry to be accepted. It defaults to the server's address, the
+// same value as the issuer, so a token is only good for the service that
+// issued it.
+//
+// Set it when several services share an address or a signing key and must not
+// accept each other's tokens, or when the address differs between the
+// instances that issue and verify tokens.
+//
+// A blank audience is not "use the default": like a blank signing key it
+// normally means a value failed to render, and the server refuses to start.
+// Do not call WithAudience, and leave `auth.audience` unset, for the default.
+//
+// Config key: `auth.audience`.
+func WithAudience(audience string) AuthOption {
+	return func(p *AuthPlugin) {
+		p.audience = audience
+		p.audienceSet = true
 	}
 }
 
@@ -128,9 +156,9 @@ var signingKeySpec = prefab.SigningKeySpec{
 func Plugin(opts ...AuthOption) *AuthPlugin {
 	ap := &AuthPlugin{
 		authService: &impl{},
-		// The signing key is not read here: Init resolves it from WithSigningKey
-		// or `auth.signingKey`, see resolveSigningKey.
-		jwtExpiration: prefab.ConfigMustDuration("auth.expiration"),
+		// The signing key, token lifetime and audience are not read here: Init
+		// resolves each from its option or from config, see resolveSigningKey,
+		// resolveExpiration and resolveAudience.
 		identityExtractors: []IdentityExtractor{
 			identityFromAuthHeader,
 			identityFromCookie,
@@ -168,10 +196,17 @@ type AuthPlugin struct {
 	jwtSigningKey    []byte
 	jwtSigningKeySet bool
 	jwtExpiration    time.Duration
+	jwtExpirationSet bool
+	// The audience passed to WithAudience, if any. It takes precedence over
+	// `auth.audience`.
+	audience    string
+	audienceSet bool
 	// The key that tokens are signed with, set by Init once the option or
-	// config value has been validated (or replaced by an ephemeral key).
+	// config value has been validated (or replaced by an ephemeral key). The
+	// resolved lifetime and audience are guarded by the same mutex.
 	signingKeyMu       sync.RWMutex
 	resolvedSigningKey []byte
+	resolvedAudience   string
 
 	blocklist          Blocklist
 	identityExtractors []IdentityExtractor
@@ -215,8 +250,27 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	if err != nil {
 		return err
 	}
+	expiration, err := ap.resolveExpiration()
+	if err != nil {
+		return err
+	}
+	audience, err := ap.resolveAudience()
+	if err != nil {
+		return err
+	}
+
+	// The server address is the issuer of every identity token and, unless
+	// auth.audience is set, the audience. An empty one cannot be verified.
+	if prefab.ConfigExists("address") && strings.TrimSpace(prefab.ConfigString("address")) == "" {
+		return errors.NewC("auth: the server `address` is empty. Identity tokens are issued by, and by default for, "+
+			"the server address: set `address` (environment variable PF__ADDRESS) to the server's external URL",
+			codes.FailedPrecondition)
+	}
+
 	ap.signingKeyMu.Lock()
 	ap.resolvedSigningKey = key
+	ap.jwtExpiration = expiration
+	ap.resolvedAudience = audience
 	ap.signingKeyMu.Unlock()
 
 	ap.initBlocklist(ctx, r)
@@ -352,7 +406,8 @@ func (ap *AuthPlugin) ServerOptions() []prefab.ServerOption {
 		prefab.WithGRPCService(&AuthService_ServiceDesc, ap.authService),
 		prefab.WithGRPCGateway(RegisterAuthServiceHandlerFromEndpoint),
 		prefab.WithRequestConfig(ap.injectSigningKey),
-		prefab.WithRequestConfig(injectExpiration(ap.jwtExpiration)),
+		prefab.WithRequestConfig(ap.injectExpiration),
+		prefab.WithRequestConfig(ap.injectAudience),
 		prefab.WithRequestConfig(ap.injectBlocklist),
 		prefab.WithRequestConfig(ap.injectIdentityExtractors),
 	}
@@ -405,6 +460,91 @@ func (ap *AuthPlugin) injectSigningKey(ctx context.Context) context.Context {
 		return ctx
 	}
 	return injectSigningKey(key)(ctx)
+}
+
+// minTokenExpiration is the shortest identity token lifetime the plugin
+// accepts. Anything shorter is treated as a configuration mistake.
+const minTokenExpiration = time.Second
+
+// resolveExpiration returns the identity token lifetime: the option if one was
+// given, otherwise `auth.expiration`, otherwise the default.
+//
+// The config value is read here, at Init, rather than in Plugin(). Registered
+// defaults are only copied into the config by prefab.New, which runs after
+// the application has already called auth.Plugin(), so reading it earlier saw
+// no value at all unless a config file or environment variable set one.
+//
+// A lifetime under one second is an error. `auth.expiration: 3600` is 3600
+// nanoseconds, and auth.WithExpiration(3600) is the same mistake in Go: both
+// would otherwise issue tokens that have expired before the client can use
+// them, which shows up as "login does not work" rather than as a config error.
+func (ap *AuthPlugin) resolveExpiration() (time.Duration, error) {
+	if ap.jwtExpirationSet {
+		if ap.jwtExpiration < minTokenExpiration {
+			return 0, errors.Codef(codes.FailedPrecondition,
+				"auth: invalid expiration %s passed to auth.WithExpiration: identity tokens need a lifetime of at least "+
+					"one second. A bare number is nanoseconds: use a unit, e.g. time.Hour", ap.jwtExpiration)
+		}
+		return ap.jwtExpiration, nil
+	}
+	if !prefab.ConfigExists("auth.expiration") {
+		return defaultTokenExpiration, nil
+	}
+	expiration := prefab.ConfigDuration("auth.expiration")
+	if expiration < minTokenExpiration {
+		return 0, errors.Codef(codes.FailedPrecondition,
+			"auth: invalid auth.expiration %q: identity tokens need a lifetime of at least one second. "+
+				"A bare number is nanoseconds: use a unit, e.g. 1h. "+
+				"Set auth.expiration (environment variable PF__AUTH__EXPIRATION) or use auth.WithExpiration",
+			prefab.ConfigString("auth.expiration"))
+	}
+	return expiration, nil
+}
+
+// resolveAudience returns the configured token audience: the option if one
+// was given, otherwise `auth.audience`. "" means neither was set, and the
+// server address is the audience.
+//
+// An audience that is set but blank is an error, as it is for signing keys:
+// PF__AUTH__AUDIENCE= usually means a value failed to render, and silently
+// falling back to the address would make this service accept the tokens of
+// every other service that shares its key and address.
+func (ap *AuthPlugin) resolveAudience() (string, error) {
+	audience, isSet, source := ap.audience, ap.audienceSet, "the audience passed to auth.WithAudience"
+	if !isSet {
+		audience, isSet, source = prefab.ConfigString("auth.audience"), prefab.ConfigExists("auth.audience"), "auth.audience"
+	}
+	if !isSet {
+		return "", nil
+	}
+	if strings.TrimSpace(audience) == "" {
+		return "", errors.Codef(codes.FailedPrecondition,
+			"auth: %s is set but blank. Set auth.audience (environment variable PF__AUTH__AUDIENCE) or "+
+				"auth.WithAudience to the audience identity tokens are issued for, or leave it unset to use the "+
+				"server address", source)
+	}
+	return audience, nil
+}
+
+// injectExpiration adds the token lifetime that Init resolved to the request
+// context.
+func (ap *AuthPlugin) injectExpiration(ctx context.Context) context.Context {
+	ap.signingKeyMu.RLock()
+	expiration := ap.jwtExpiration
+	ap.signingKeyMu.RUnlock()
+	return injectExpiration(expiration)(ctx)
+}
+
+// injectAudience adds the configured token audience, if any, to the request
+// context. Without one the server address is the audience.
+func (ap *AuthPlugin) injectAudience(ctx context.Context) context.Context {
+	ap.signingKeyMu.RLock()
+	audience := ap.resolvedAudience
+	ap.signingKeyMu.RUnlock()
+	if audience == "" {
+		return ctx
+	}
+	return injectAudience(audience)(ctx)
 }
 
 func (ap *AuthPlugin) injectBlocklist(ctx context.Context) context.Context {
