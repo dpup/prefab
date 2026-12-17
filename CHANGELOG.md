@@ -279,6 +279,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `upload.maxFileSize` config key and `upload.WithMaxFileSize`, `upload.WithMaxFiles`, `upload.WithMaxMemory` options.
 - `upload.WithDownloadCacheControl` and the `upload.downloadCacheControl` config key set the `Cache-Control` header of successful downloads (default `private, no-cache`), for applications whose files are public and can be cached long-term, e.g. `public, max-age=31536000, immutable`. Invalid values stop startup; a value that lets shared caches store files logs a warning when authz is installed.
 - `serverutil.UncompressedWriter` returns a response writer that bypasses the server's gzip compression, for handlers that serve byte ranges or strong ETags.
+- `prefab.WithShutdownGracePeriod(d)` and the `server.shutdownGracePeriod` config key set how long `Server.Shutdown` waits for in-flight HTTP requests, and then again for plugins. Default `2s`.
+- `membus.WithMaxPending(n)` and `memqueue.WithMaxPending(n)` set the backlog bound (default `DefaultMaxPending`, 10,000; negative for no limit).
+- `(*membus.Bus).Dropped()` and `(*memqueue.Queue).Dropped()` report how many deliveries were dropped.
 
 ### Changed
 
@@ -373,6 +376,10 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** `upload.validTypes` entries are matched case-insensitively, ignoring surrounding whitespace and parameters. Entries such as `Text/HTML` or `text/html; charset=utf-8`, which never matched anything before, now allow that type.
 - **Breaking:** Downloads are no longer gzip-compressed by the server, whatever the client's `Accept-Encoding`. The bytes sent are the bytes stored, so the byte ranges and strong `ETag` added in this release mean the same thing for every client.
 - The download endpoint answers `If-None-Match` and single-range `Range` requests. Multi-range requests receive the full file. The `ETag` is the content hash from the stored name, so a matching `If-None-Match` is answered with `304` after authorization without reading the file from the backend.
+- **Breaking:** the in-memory event bus and work queue no longer block the publisher and can drop. Previously `Publish`/`Enqueue` blocked once 500 deliveries were queued and never dropped an accepted message while the process lived. Now they never block; at most 10,000 deliveries wait for a worker and any beyond that are dropped, counted and logged; and at the shutdown deadline deliveries that have not started are discarded.
+- `Server.Shutdown` can take up to twice the grace period (4s by default): one period for HTTP, one for plugins.
+- The context passed to event and task handlers is cancelled once `Shutdown` returns.
+- An idle in-memory bus or queue holds no goroutines.
 
 ### Deprecated
 
@@ -410,6 +417,14 @@ finished. More breaking changes will be added to this list before it ships.
 - `upload.Plugin()` ignored its registered config defaults when no config file or environment variable set them: every setting was a zero value and `prefab.New` panicked with `http: invalid pattern`. Settings are now resolved on first use, after defaults are loaded. Options still override config.
 - Downloads of the default image types were sent with an empty `Content-Type` header.
 - The upload plugin logs a startup warning for `upload.validTypes` entries that content detection never reports and that therefore had no effect (`image/svg+xml`, `text/javascript`, `text/css`, `application/json`, `audio/basic`, ...).
+- **`membus.Publish` and `memqueue.Enqueue` no longer panic after `Shutdown`.** They used to send on a closed channel, which crashed the process from whatever goroutine published late. A message published after shutdown is now dropped, counted and logged.
+- **Publishing from inside a handler no longer deadlocks the in-memory event bus or work queue**, and a full queue no longer blocks the publisher.
+- **Plugins get their own time to shut down.** `Server.Shutdown` used to hand plugins the context it had already spent draining HTTP, so an open SSE or gRPC stream left the event bus and work queue no time and they discarded their backlog. Plugins now get a full grace period after the HTTP drain, even if the server's base context has been cancelled.
+- Plugin shutdown errors are logged and returned from `Server.Shutdown` (joined with the HTTP error). They used to be silently dropped.
+- `Registry.Shutdown` shuts down every plugin even when one fails, and returns all the errors joined. It used to stop at the first error.
+- `Shutdown` on the in-memory bus and queue honours its context: at the deadline it discards deliveries that have not started, cancels the context passed to handlers, and returns an error saying how many handlers were still running and how many deliveries were discarded. Follow-up messages published by handlers while it drains are handled as long as time remains.
+- `Wait` can be called concurrently with `Publish`/`Enqueue` (it no longer uses a `sync.WaitGroup`). `Wait` and `Shutdown` return an error instead of deadlocking when called with a handler's own context.
+- A panic in an event or task handler is contained even if logging it fails, and a handler that calls `runtime.Goexit` no longer loses a worker.
 
 ### Documentation
 
@@ -443,6 +458,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `uploads.md` documents the three limits, what each bounds, which parts count as files, the error responses, what is stored when a request fails, the memory one request uses, the absence of a concurrency limit and of a read deadline (with `server.readTimeout` as the remedy), and the built-in backends (replacing a hand-written filesystem backend example that joined paths unsafely).
 - The upload package documentation and `uploads.md` no longer describe stored names as a "salted hash". Names are the plain SHA-256 of the content: identical content has an identical path that anyone holding the content can compute, and access control is the authz check on download.
 - `uploads.md`: allowed-type guidance, how types are detected, the download response table, that the inline list is fixed (no option for PDF and the like in this release), caching behaviour and the trade-offs of each `Cache-Control` choice.
+- Delivery guarantees (at-most-once, no retry, not durable), the backlog bound, how to read `Dropped()` and shutdown behaviour are documented on `membus` and `memqueue` and in the prefab-dev skill, whose event bus page also had an out-of-date API.
 
 ## [0.6.2] - 2026-12-17
 

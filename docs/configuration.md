@@ -617,6 +617,11 @@ server:
   readTimeout: 0
   writeTimeout: 0
 
+  # Graceful shutdown: time for in-flight HTTP requests to finish, then the
+  # same again for plugins (event bus, work queue) to drain. Shutdown takes at
+  # most twice this value.
+  shutdownGracePeriod: 2s
+
   tls:
     certFile: ./certs/cert.pem
     keyFile: ./certs/key.pem
@@ -763,6 +768,7 @@ When you call `prefab.New()`, the following validations are performed:
 - **server.host**: Cannot be empty
 - **server.maxMsgSizeBytes**: Must be positive if set
 - **server.readHeaderTimeout**, **server.readTimeout**, **server.writeTimeout**, **server.idleTimeout**: `0` or a non-negative duration with a unit (`10s`); a bare number is rejected
+- **server.shutdownGracePeriod**: A positive duration with a unit (`10s`); `0`, a negative value or a bare number is rejected
 - **server.maxHeaderBytes**: A whole number of bytes, at least 4096 (`1MB` is rejected)
 - **server.tls.minVersion**: Must be `"1.2"` or `"1.3"`. Only checked when TLS is enabled
 - **server.security.hstsExpiration**: `0` (turns HSTS off) or a duration of at least `1s` with a unit, such as `8760h`. `31536000` and `1y` are rejected

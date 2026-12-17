@@ -26,7 +26,7 @@ import (
 type GatewayHandlerFunc func(ctx context.Context, mux *runtime.ServeMux, conn *grpc.ClientConn) error
 
 const (
-	shutdownGracePeriod = time.Second * 2
+	defaultShutdownGracePeriod = time.Second * 2
 
 	// Defaults for the HTTP server limits. There is deliberately no default
 	// read or write timeout: see WithReadTimeout and WithWriteTimeout.
@@ -78,6 +78,9 @@ type Server struct {
 	writeTimeout      time.Duration
 	idleTimeout       time.Duration
 	maxHeaderBytes    int
+
+	// Time allowed for HTTP drain, and then again for plugins, on Shutdown.
+	shutdownGracePeriod time.Duration
 
 	// Context that is propagated to gateway handlers.
 	baseContext context.Context
@@ -319,9 +322,19 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Shutdown gracefully shuts down the server with a 2s timeout.
+// Shutdown gracefully shuts down the server. In-flight HTTP requests get the
+// shutdown grace period (2s by default, see WithShutdownGracePeriod) to
+// finish. Plugins are then shut down with a grace period of their own, so
+// that a request or stream that uses up the first one does not leave plugins
+// with an expired context; Shutdown can therefore take up to twice the grace
+// period. The returned error joins the HTTP drain error and any plugin
+// shutdown errors.
 func (s *Server) Shutdown() error {
-	ctx, cancel := context.WithTimeout(s.baseContext, shutdownGracePeriod)
+	grace := s.shutdownGracePeriod
+	if grace <= 0 {
+		grace = defaultShutdownGracePeriod
+	}
+	ctx, cancel := context.WithTimeout(s.baseContext, grace)
 	defer cancel()
 
 	err := s.httpServer.Shutdown(ctx)
@@ -342,8 +355,13 @@ func (s *Server) Shutdown() error {
 		s.sseClientConn = nil
 	}
 
-	if perr := s.plugins.Shutdown(ctx); err != nil {
+	// The plugins' budget starts now and does not end early if the base
+	// context has been cancelled, which is a common way to trigger shutdown.
+	pctx, pcancel := context.WithTimeout(context.WithoutCancel(s.baseContext), grace)
+	defer pcancel()
+	if perr := s.plugins.Shutdown(pctx); perr != nil {
 		logging.Infof(s.baseContext, "❌ Plugin shutdown error: %v", perr)
+		err = errors.Join(err, perr)
 	}
 
 	return err

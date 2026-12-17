@@ -77,6 +77,8 @@ func New(opts ...ServerOption) *Server {
 		csrfSigningKey:    resolveCSRFSigningKey(),
 		securityHeaders:   securityHeadersFromConfig(),
 
+		shutdownGracePeriod: configDurationOr("server.shutdownGracePeriod", defaultShutdownGracePeriod),
+
 		plugins: &Registry{},
 	}
 	// A bad server.tls.minVersion only matters if TLS ends up enabled and no
@@ -138,6 +140,9 @@ type builder struct {
 	writeTimeout      time.Duration
 	idleTimeout       time.Duration
 	maxHeaderBytes    int
+
+	// Time allowed for graceful shutdown, see WithShutdownGracePeriod.
+	shutdownGracePeriod time.Duration
 
 	securityHeaders *SecurityHeaders
 	secureCookies   *bool // nil: decide from address and TLS, see WithSecureCookies.
@@ -243,6 +248,8 @@ func (b *builder) build() *Server {
 		writeTimeout:      b.writeTimeout,
 		idleTimeout:       b.idleTimeout,
 		maxHeaderBytes:    b.maxHeaderBytes,
+
+		shutdownGracePeriod: b.shutdownGracePeriod,
 
 		httpMux:     http.NewServeMux(),
 		unaryOnly:   b.unaryOnlyInterceptors,
@@ -483,6 +490,24 @@ func WithWriteTimeout(d time.Duration) ServerOption {
 func WithIdleTimeout(d time.Duration) ServerOption {
 	return func(b *builder) {
 		b.idleTimeout = d
+	}
+}
+
+// WithShutdownGracePeriod sets how long Server.Shutdown (which also runs on
+// SIGINT and SIGTERM) waits for work to finish. Default 2s. Must be positive.
+//
+// The period is applied twice, one after the other: first in-flight HTTP
+// requests get it to complete (open SSE and gRPC streams do not end on their
+// own, so they use all of it), then plugins get the same amount again to shut
+// down, for example for the in-memory event bus and work queue to drain their
+// handlers. Shutdown therefore takes at most twice this value. Keep that
+// below the time your platform allows between SIGTERM and SIGKILL (30s by
+// default on Kubernetes).
+//
+// Config key: `server.shutdownGracePeriod`.
+func WithShutdownGracePeriod(d time.Duration) ServerOption {
+	return func(b *builder) {
+		b.shutdownGracePeriod = d
 	}
 }
 
@@ -909,6 +934,10 @@ func (b *builder) validateHTTPServerOptions() error {
 		if t.d < 0 {
 			return errors.Codef(codes.FailedPrecondition, "%s must not be negative, got: %s", t.name, t.d)
 		}
+	}
+	if b.shutdownGracePeriod <= 0 {
+		return errors.Codef(codes.FailedPrecondition,
+			"server.shutdownGracePeriod (WithShutdownGracePeriod) must be positive, got: %s", b.shutdownGracePeriod)
 	}
 	if b.maxHeaderBytes < minMaxHeaderBytes {
 		return errors.Codef(codes.FailedPrecondition,

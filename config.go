@@ -439,6 +439,12 @@ func registerServerAndTLSConfigKeys() {
 			Default:     defaultIdleTimeout.String(),
 		},
 		ConfigKeyInfo{
+			Key:         "server.shutdownGracePeriod",
+			Description: "Time Shutdown allows in-flight HTTP requests to finish, and then again for plugins to shut down (must be positive)",
+			Type:        "duration",
+			Default:     defaultShutdownGracePeriod.String(),
+		},
+		ConfigKeyInfo{
 			Key:         "server.maxHeaderBytes",
 			Description: "Maximum size of request headers in bytes (whole number, at least 4096)",
 			Type:        "int",
