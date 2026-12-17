@@ -7,6 +7,37 @@ may change between minor versions).
 
 ## [Unreleased]
 
+These changes are on `main` for v0.7.0, which is a breaking release and is not
+finished. More breaking changes will be added to this list before it ships.
+
+### Upgrading from 0.6.2
+
+1. **Go 1.26.12 or later is required** to build prefab and anything that
+   depends on it. Contributors also need golangci-lint v2.9.0 or later.
+
+2. **Using `pwdauth`?**
+   - `pwdauth.TestHasher` is gone. In tests and examples use
+     `pwdauthtest.PlaintextHasher{}` from
+     `github.com/dpup/prefab/plugins/auth/pwdauth/pwdauthtest`.
+   - `pwdauth.DefaultHasher.Generate` now returns Argon2id hashes, which are 97
+     bytes against bcrypt's 60. Widen the column that stores password hashes
+     before deploying if it is narrower than that. Existing bcrypt hashes keep
+     verifying with no action.
+   - If you passed your own `pwdauth.WithHasher(...)`, nothing changes for you.
+     To tune Argon2id and still accept existing bcrypt hashes, use
+     `pwdauth.MigratingHasher{Current: pwdauth.Argon2idHasher{...}}`; a bare
+     `Argon2idHasher` rejects bcrypt hashes.
+   - Optional: implement `pwdauth.PasswordUpdater` on your account store to
+     migrate hashes as users sign in. It must be a conditional update
+     (`... WHERE id = $id AND password_hash = $old`).
+   - Each login now uses about 19 MiB of memory while it hashes, with at most
+     `max(4, 2×GOMAXPROCS)` running at once. Size small containers accordingly.
+
+3. **Using Google login?** OAuth `state` values issued by 0.6.x do not verify on
+   0.7.0 and vice versa. Users who start a Google login on one version and
+   finish on the other must start again; in a rolling deploy that lasts until
+   the rollout completes.
+
 ### Security
 
 - **Google OAuth state is signed with a derived key.** The `state` parameter was
@@ -66,6 +97,79 @@ may change between minor versions).
   `pwdauth.BcryptHasher{}` to keep producing bcrypt.
 
 ## [0.6.2] - 2026-12-17
+
+This is a security release. It fixes two vulnerabilities (path traversal in the
+upload plugin, GHSA-c674-v82c-3cq8; login-token leak through `redirect_uri`,
+GHSA-9gjj-4f4w-94jq) and tightens several defaults. It still builds with Go
+1.25.
+
+### Upgrading from 0.6.1
+
+Most applications need no code changes, but check each of these:
+
+1. **Frontend on a different origin from the API?** Login and logout now reject
+   a `redirect_uri` that is not a path on the server (`/dashboard`) or a URL on
+   the server's own `address`. Add every other origin you redirect to:
+
+   ```yaml
+   auth:
+     redirectAllowlist:
+       - https://app.example.com
+   ```
+
+   or `auth.Plugin(auth.WithRedirectAllowlist("https://app.example.com"))`.
+
+   - Entries are exact `http(s)` origins: no wildcards, no paths, no custom
+     schemes (`myapp://`). A malformed entry stops the server at startup.
+   - The key is a list, and list-valued keys cannot be set from a `PF__`
+     environment variable. If you configure by environment, read your own
+     variable and pass it to `auth.WithRedirectAllowlist`.
+   - Check that the top-level `address` setting (`PF__ADDRESS`) is the URL
+     users actually see. It is the one origin allowed by default.
+   - A relative value with no leading slash (`dashboard`) is now rejected; send
+     `/dashboard`.
+   - Symptom if missed: login returns `InvalidArgument: auth: redirect_uri is
+     not allowed`; logout succeeds but lands on the server address.
+
+2. **Magic-link emails.** The emailed link is now always absolute, and the token
+   is always the `token` query parameter. A relative `redirect_uri` is resolved
+   against `address`, and other query parameters may be reordered. Frontends
+   that read `token` from the query string need no change.
+
+3. **Signing keys.** Set `auth.signingKey`, `auth.magiclink.signingKey` and
+   `server.csrfSigningKey` to distinct random values of at least 32 bytes, for
+   example from `openssl rand -hex 32`.
+
+   - Shorter keys still work in this release but log a warning at startup, and
+     will be rejected in 0.7.0.
+   - Changing a key invalidates what it signed: users are logged out, and
+     outstanding magic links and CSRF tokens stop working. Plan the rotation.
+   - An empty or whitespace-only key is now ignored and replaced with a random
+     per-process key. If more than one instance ran that way, tokens stop
+     validating across instances until you set a real key.
+   - If you copied keys from this repository's sample `prefab.yaml`
+     (`helloworld`, or the new `dev-only-...` placeholders), replace them.
+
+4. **Using the upload plugin?** The `domain` and `folder` query parameters must
+   each be a single path segment: no `/` or `\`, no control characters, no
+   trailing dot or space, at most 255 bytes. Clients that sent nested values
+   such as `folder=a/b` get `InvalidArgument` and must flatten them. Code that
+   calls `FSBackend.Save` or `Get` directly must pass a relative path with no
+   leading slash.
+
+5. **Calling the CSRF helpers yourself?** `prefab.VerifyCSRFToken` and
+   `prefab.VerifyCSRF` now fail for every token when the key is empty. Make
+   sure the key you pass is set. Rename `WithCRSFSigningKey` to
+   `WithCSRFSigningKey`; the misspelled name still works but is deprecated.
+
+6. **New startup warning about revocation.** If the auth plugin has no blocklist
+   and `auth.expiration` is over one hour (the default is 24h), it warns that
+   tokens cannot be revoked. Register a storage plugin or pass
+   `auth.WithBlocklist` to enable revocation, or shorten `auth.expiration`.
+   Nothing breaks if you leave it.
+
+7. **Minting identity tokens outside prefab?** Tokens must be signed with HS256
+   and carry `exp` and `auth_time`. Tokens minted by prefab already do.
 
 ### Security
 
