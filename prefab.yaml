@@ -15,7 +15,9 @@ server:
 
   # Key used to sign CSRF tokens. Changing this will invalidate any outstanding
   # tokens.
-  csrfSigningKey: helloworld
+  # Use at least 32 random bytes, e.g. `openssl rand -hex 32`. This value is a
+  # development placeholder; never reuse it.
+  csrfSigningKey: dev-only-csrf-key-replace-with-32-random-bytes
 
   # Override the default GRPC max msg size.
   maxMsgSizeBytes: 10485760 # 10MB
@@ -71,8 +73,9 @@ email:
 
 # Authentication configuration.
 auth:
-  # Signing key for identity tokens.
-  signingKey: helloworld
+  # Signing key for identity tokens. Use at least 32 random bytes, and a
+  # different value for each signing key in this file.
+  signingKey: dev-only-auth-key-replace-with-32-random-bytes
   # Origins that a login or logout `redirect_uri` may point at, in addition to
   # paths on this server and the server's own address. Needed when the frontend
   # is served from a different origin than the API.
@@ -86,7 +89,7 @@ auth:
   magiclink:
     # JWT signing key for magic links. Changing this will invalidate any
     # outstanding links.
-    signingKey: helloworld
+    signingKey: dev-only-magiclink-key-replace-with-32-random-bytes
     # How magiclinks should should be active for.
     expiration: 15m
 

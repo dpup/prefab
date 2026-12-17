@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/dpup/prefab/internal/config"
 	"github.com/dpup/prefab/logging"
@@ -79,6 +80,8 @@ func New(opts ...ServerOption) *Server {
 	for _, opt := range opts {
 		opt(b)
 	}
+
+	WarnIfWeakSigningKey("CSRF", "server.csrfSigningKey", b.csrfSigningKey)
 
 	// Add the CSRF header to the safe-lists.
 	b.incomingHeaders = append(b.incomingHeaders, csrfHeader)
@@ -303,12 +306,63 @@ func WithMaxRecvMsgSize(maxMsgSizeBytes int) ServerOption {
 	}
 }
 
-// WithCRSFSigningKey sets the key used to sign CSRF tokens.
+// MinSigningKeyBytes is the recommended minimum length for HMAC-SHA256 signing
+// keys (CSRF tokens, identity tokens, magic links). A key should be at least as
+// long as the hash output; shorter keys reduce the effective security level.
+// Prefab logs a startup warning for keys shorter than this.
+const MinSigningKeyBytes = 32
+
+// WithCSRFSigningKey sets the key used to sign CSRF tokens. The key should be
+// at least MinSigningKeyBytes long.
+//
+// An empty or whitespace-only key is ignored (with a warning) rather than
+// applied: HMAC-signing with an empty key would make every token forgeable.
+// The server keeps the key from `server.csrfSigningKey`, or a randomly
+// generated one if that is unset.
 //
 // Config key: `server.csrfSigningKey`.
-func WithCRSFSigningKey(signingKey string) ServerOption {
+func WithCSRFSigningKey(signingKey string) ServerOption {
 	return func(b *builder) {
+		if IsBlankSigningKey(signingKey) {
+			log.Println("⚠️  WARNING: WithCSRFSigningKey called with an empty key; ignoring it. " +
+				"Set PF__SERVER__CSRF_SIGNING_KEY or server.csrfSigningKey in prefab.yaml for production.")
+			return
+		}
 		b.csrfSigningKey = []byte(signingKey)
+	}
+}
+
+// WithCRSFSigningKey sets the key used to sign CSRF tokens.
+//
+// Deprecated: the name is misspelled. Use WithCSRFSigningKey.
+func WithCRSFSigningKey(signingKey string) ServerOption {
+	return WithCSRFSigningKey(signingKey)
+}
+
+// placeholderKeyPrefix marks the development keys in the repository's sample
+// prefab.yaml. They are long enough to pass the length check but are public.
+const placeholderKeyPrefix = "dev-only-"
+
+// IsBlankSigningKey reports whether a signing key is empty or whitespace only.
+// Such a key provides no signing strength and usually means a secret failed to
+// render (an unset environment variable or an empty template value).
+func IsBlankSigningKey(key string) bool {
+	return strings.TrimSpace(key) == ""
+}
+
+// WarnIfWeakSigningKey logs a startup warning when an HMAC signing key is
+// shorter than MinSigningKeyBytes or is one of the placeholder keys from the
+// sample configuration. name describes the key ("CSRF") and configKey is the
+// setting that controls it. The key itself is never logged.
+func WarnIfWeakSigningKey(name, configKey string, key []byte) {
+	if strings.HasPrefix(string(key), placeholderKeyPrefix) {
+		log.Printf("⚠️  WARNING: %s signing key is a placeholder from the sample configuration and is publicly known. "+
+			"Set %s to a random value, e.g. from `openssl rand -hex 32`.", name, configKey)
+		return
+	}
+	if len(key) < MinSigningKeyBytes {
+		log.Printf("⚠️  WARNING: %s signing key is %d bytes; at least %d bytes are recommended for HMAC-SHA256. "+
+			"Set a longer %s.", name, len(key), MinSigningKeyBytes, configKey)
 	}
 }
 
@@ -318,7 +372,7 @@ func WithCRSFSigningKey(signingKey string) ServerOption {
 // fail safe by generating an ephemeral key instead — mirroring the auth
 // plugin's JWT signing key behavior.
 func resolveCSRFSigningKey() []byte {
-	if key := Config.String("server.csrfSigningKey"); key != "" {
+	if key := Config.String("server.csrfSigningKey"); !IsBlankSigningKey(key) {
 		return []byte(key)
 	}
 	log.Println("⚠️  WARNING: Using randomly generated CSRF signing key. " +

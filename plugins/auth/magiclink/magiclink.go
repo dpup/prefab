@@ -128,9 +128,10 @@ func (p *MagicLinkPlugin) Deps() []string {
 
 // From prefab.InitializablePlugin.
 func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
-	if len(p.signingKey) == 0 {
+	if prefab.IsBlankSigningKey(string(p.signingKey)) {
 		return errors.New("magiclink: config missing signing key")
 	}
+	prefab.WarnIfWeakSigningKey("magic-link", "auth.magiclink.signingKey", p.signingKey)
 	if p.tokenExpiration == 0 {
 		return errors.New("magiclink: config missing token expiration")
 	}

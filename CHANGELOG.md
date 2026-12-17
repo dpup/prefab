@@ -72,12 +72,44 @@ may change between minor versions).
 - **A token without `auth_time` no longer panics.** `ParseIdentityToken`
   dereferenced the claim unconditionally; a signed token omitting it now
   returns `ErrInvalidToken`.
+- **Empty signing keys are no longer used.** `WithCRSFSigningKey("")` and
+  `auth.WithSigningKey("")` previously replaced the configured (or randomly
+  generated) key with an empty one, so CSRF tokens and identity tokens were
+  HMAC-signed with an empty key and forgeable. Both options now log a warning
+  and keep the existing key, and whitespace-only keys (from options or config)
+  are treated the same as unset. `VerifyCSRFToken` and `VerifyCSRF` reject every
+  token when called with an empty key, and an empty JWT key in the request
+  context falls back to the per-process key (#52).
+
+  A multi-instance deployment that relied on an empty key now gets a different
+  random key per instance, so tokens stop validating across instances until a
+  real key is configured.
+- **Startup warning for short signing keys.** The CSRF key, `auth.signingKey`
+  and `auth.magiclink.signingKey` log a warning when shorter than the new
+  `prefab.MinSigningKeyBytes` (32), or when it is one of the `dev-only-`
+  placeholder keys from the sample `prefab.yaml`. This will become an error in
+  v0.7.0 (#51, #52).
+- **Startup warning when tokens cannot be revoked.** The auth plugin warns when
+  it has no blocklist and `auth.expiration` is longer than one hour (#52).
 
 ### Added
 
 - `auth.ValidateRedirectURI`, `auth.ParseRedirectOrigin`,
   `auth.ErrInvalidRedirect`, `auth.WithRedirectAllowlist` and the
   `auth.redirectAllowlist` config key.
+- `prefab.WithCSRFSigningKey`, the correctly spelled replacement for
+  `WithCRSFSigningKey`.
+- `prefab.MinSigningKeyBytes`, `prefab.WarnIfWeakSigningKey` and
+  `prefab.IsBlankSigningKey`.
+
+### Changed
+
+- The repository's sample `prefab.yaml` uses distinct `dev-only-` placeholder
+  keys instead of `helloworld`. Servers started with them log a warning.
+
+### Deprecated
+
+- `prefab.WithCRSFSigningKey` (misspelled). Use `WithCSRFSigningKey`.
 
 ## [0.6.1] - 2026-08-06
 

@@ -100,6 +100,10 @@ When using authentication plugins, follow these security practices:
    auth:
      signingKey: your-strong-secret-key
    ```
+   Signing keys (`auth.signingKey`, `auth.magiclink.signingKey`,
+   `server.csrfSigningKey`) should be at least 32 random bytes, for example from
+   `openssl rand -hex 32`, and each should have its own value. Prefab logs a
+   startup warning for shorter keys.
 
 2. **Set appropriate token expiration**:
    ```yaml
