@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format is based on
 follow [Semantic Versioning](https://semver.org/) (note: pre-1.0, the public API
 may change between minor versions).
 
-## [Unreleased]
+## [0.6.2] - 2026-12-17
 
 ### Security
 
