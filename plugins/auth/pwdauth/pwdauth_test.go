@@ -6,6 +6,7 @@ import (
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/plugins/auth"
+	"github.com/dpup/prefab/plugins/auth/pwdauth/pwdauthtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
@@ -27,7 +28,7 @@ func TestPlugin(t *testing.T) {
 		{
 			name: "custom hasher",
 			opts: []PwdAuthOption{
-				WithHasher(TestHasher),
+				WithHasher(pwdauthtest.PlaintextHasher{}),
 			},
 			validateHasher: false,
 		},
@@ -263,7 +264,7 @@ func TestPwdAuthPlugin_handleLogin(t *testing.T) {
 					}, nil
 				},
 			},
-			hasher:        TestHasher,
+			hasher:        pwdauthtest.PlaintextHasher{},
 			expectedError: false,
 			validateResp: func(t *testing.T, resp *auth.LoginResponse) {
 				assert.True(t, resp.Issued)
@@ -321,7 +322,7 @@ func TestIdentityFromAccount(t *testing.T) {
 }
 
 func TestWithHasher(t *testing.T) {
-	customHasher := TestHasher
+	customHasher := pwdauthtest.PlaintextHasher{}
 	p := Plugin(WithHasher(customHasher))
 	assert.Equal(t, customHasher, p.hasher)
 }

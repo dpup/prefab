@@ -17,6 +17,36 @@ may change between minor versions).
   start on one version and finish on the other must be restarted. That covers
   logins in flight at deploy and, in a rolling deploy, any login that crosses
   versions until the rollout completes (#51).
+- **pwdauth: Argon2id is the default password hasher.** `DefaultHasher` now
+  generates Argon2id hashes in PHC format (19 MiB, 2 iterations, 1 thread, per
+  the OWASP recommendation) and still verifies existing bcrypt hashes, so no
+  stored password stops working. Argon2id has no 72-byte input limit.
+
+  Argon2id hashes are 97 bytes with the default parameters, against 60 for
+  bcrypt: **check that the column storing password hashes is wide enough**
+  before enabling rehash-on-login. At most `max(4, 2×GOMAXPROCS)` Argon2
+  computations run at once, which bounds the memory a burst of logins can use.
+- **pwdauth: stored hashes are upgraded on login.** If the account store
+  implements the new optional `PasswordUpdater` interface, a successful login
+  with an outdated hash (bcrypt, or Argon2id with other parameters) stores a
+  fresh hash. Without it, behavior is unchanged. The update is conditional on
+  the hash the login verified against, so it cannot undo a concurrent password
+  change, and it is skipped when a bcrypt match is ambiguous (passwords over 72
+  bytes or containing NUL). A failed update is logged and never fails the login.
+- **pwdauth: unknown emails no longer return early.** Login for an email with
+  no account now performs a password comparison against a throwaway hash. This
+  removes the timing difference between an unknown email and a wrong password
+  for accounts on the current hash parameters. Accounts still on bcrypt, or on
+  other parameters, take a different amount of time until they are rehashed
+  (#51).
+
+### Added
+
+- `pwdauth.Argon2idHasher`, `pwdauth.BcryptHasher` and `pwdauth.MigratingHasher`
+  (with configurable parameters and cost), the optional `pwdauth.Rehasher` and
+  `pwdauth.PasswordUpdater` interfaces, and
+  `pwdauth.ErrMismatchedHashAndPassword`.
+- `pwdauth/pwdauthtest.PlaintextHasher` for tests and examples.
 
 ### Changed
 
@@ -27,6 +57,13 @@ may change between minor versions).
   1.26.12 or later. CI's golangci-lint moves to v2.9.0, the first release built
   with Go 1.26; contributors need v2.9.0 or later locally, since older builds
   refuse to load a module that targets Go 1.26 (#51).
+- **Breaking: `pwdauth.TestHasher` is removed** so a hasher that stores
+  plaintext cannot be wired into production from the main package. Use
+  `pwdauthtest.PlaintextHasher{}` in tests.
+- **Breaking: `pwdauth.DefaultHasher` is now declared as a `Hasher`** rather
+  than a concrete bcrypt type. Code that hashes new passwords with
+  `DefaultHasher.Generate` now produces Argon2id hashes; use
+  `pwdauth.BcryptHasher{}` to keep producing bcrypt.
 
 ## [0.6.2] - 2026-12-17
 
