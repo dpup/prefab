@@ -80,6 +80,12 @@ s := prefab.New(
 )
 ```
 
+The `email` credential must be a bare, printable-ASCII address with a host name
+domain (`email.NormalizeAddress`): display names, quoted local parts, address
+literals, `localhost`, white space and invisible or non-ASCII characters are
+rejected with `InvalidArgument`. The domain is lower-cased, and that normalized
+address is both mailed and used as the identity's subject and email.
+
 ## Fake Authentication (Testing)
 
 ```go

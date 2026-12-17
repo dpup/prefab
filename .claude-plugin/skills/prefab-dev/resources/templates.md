@@ -95,11 +95,11 @@ func (s *Server) SendEmail(ctx context.Context, to, templateName string, data in
         return err
     }
 
-    msg := gomail.NewMessage()
-    msg.SetHeader("To", to)
-    msg.SetBody("text/html", body)
-
-    return s.email.Send(ctx, msg)
+    return s.email.Send(ctx, &email.Message{
+        To:      []string{to},
+        Subject: "Hello",
+        HTML:    body,
+    })
 }
 ```
 

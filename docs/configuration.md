@@ -687,7 +687,69 @@ email:
     port: 587
     username: user
     password: pass
+    # Optional. Defaults shown.
+    # requireTLS: true
+    # tlsMode: auto
 ```
+
+| Key | Env | Default | Description |
+| --- | --- | --- | --- |
+| `email.smtp.requireTLS` | `PF__EMAIL__SMTP__REQUIRE_TLS` | `true` | Only send over a TLS connection whose certificate verifies for `email.smtp.host`. Credentials and message content are never sent before the handshake completes; if TLS cannot be established the send fails. |
+| `email.smtp.tlsMode` | `PF__EMAIL__SMTP__TLS_MODE` | `auto` | `auto`: implicit TLS when the port is 465, STARTTLS otherwise. `starttls`: always STARTTLS. `implicit`: TLS from the first byte, for SMTPS on a port other than 465. Any other value is a startup error. |
+
+TLS 1.2 is the minimum version. The certificate is checked against the system
+roots; for a relay with a certificate from a private CA use
+`email.WithRootCAs(pool)`. There is no option to skip certificate verification.
+
+For a local development SMTP server without TLS (MailHog, Mailpit), opt out
+explicitly:
+
+```yaml
+email:
+  from: dev@example.com
+  smtp:
+    host: localhost
+    port: 1025
+    requireTLS: false   # development only: mail may be sent in plain text
+```
+
+With `requireTLS: false` a warning is logged at startup and on every send, and
+STARTTLS is still used when the server offers it (with certificate
+verification). Credentials are not protected by this mode on their own account:
+if `username` and `password` are set and the host is anything other than
+`localhost` or a loopback address, the plugin still insists on an encrypted
+connection and otherwise fails with `email: credentials configured but
+connection is not encrypted` without starting any authentication exchange.
+Leave the credentials out for a development server.
+
+`username` and `password` are optional in every mode, as a pair (both or
+neither), so a relay that authorizes by network address works without them.
+
+**Key spelling is checked.** A key under `email.smtp` that differs from a known
+key only in case or separators is a startup error naming the correct spelling,
+because a transport-security setting that is silently ignored fails open:
+
+| Written | Result |
+| --- | --- |
+| `PF__EMAIL__SMTP__REQUIRE_TLS` (maps to `email.smtp.requireTls`) | accepted |
+| `email.smtp.requireTLS` or `email.smtp.requireTls` in a file | accepted |
+| `PF__EMAIL__SMTP__REQUIRETLS`, `PF__EMAIL__SMTP__REQUIRE__TLS`, `email.smtp.require_tls`, `email.smtp.RequireTLS` | startup error |
+| `PF__EMAIL__SMTP__TLSMODE`, `email.smtp.tlsmode`, `email.smtp.tls_mode` | startup error |
+
+`email.smtp.requireTLS` and `email.smtp.requireTls` are two spellings of one
+setting, and environment variables do not replace a file key that is spelled
+differently. If both are present they must agree; if they disagree startup
+fails rather than picking one. A config file whose value should be overridable
+with `PF__EMAIL__SMTP__REQUIRE_TLS` must therefore spell the key `requireTls`.
+A value that is not a boolean (`requireTLS: nope`) is also a startup error.
+
+The SMTP sender does not support internationalized addresses (SMTPUTF8) or
+internationalized domain names; such recipients are rejected with an error. Use
+the `xn--` form of the domain.
+
+The client identifies itself in `EHLO` with the host of the server's `address`
+setting, or `localhost`, never the machine's host name, and `Message-ID` uses
+the domain of the from address.
 
 ## Configuration Validation
 

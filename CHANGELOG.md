@@ -119,6 +119,30 @@ finished. More breaking changes will be added to this list before it ships.
   at startup.
 - The HTTP server now has an idle timeout (120s) and an explicit 1 MiB header
   limit in addition to the 10s header read timeout.
+- **Breaking:** The email plugin only sends mail over a verified TLS connection. New config key
+  `email.smtp.requireTLS` (default `true`) requires implicit TLS (port 465) or STARTTLS (any other
+  port), verifies the server certificate for `email.smtp.host`, and never sends credentials or
+  message content before the handshake completes. Previously STARTTLS was opportunistic, so an
+  attacker on the network path could strip it and read outgoing mail, including magic-link tokens.
+  Set `email.smtp.requireTLS: false` only for local development SMTP servers; a warning is logged
+  at startup and on every send. Even then, configured credentials are only used on an encrypted
+  connection unless the SMTP host is `localhost` or a loopback address. (#51, #52)
+- **Breaking:** Keys under `email.smtp` that differ from a known key only in case or separators
+  (for example `PF__EMAIL__SMTP__REQUIRETLS` or `email.smtp.tls_mode`) are a startup error naming
+  the correct spelling, as is setting `email.smtp.requireTLS` and `email.smtp.requireTls` (the
+  spelling `PF__EMAIL__SMTP__REQUIRE_TLS` produces) to different values or to a non-boolean.
+- **Breaking:** Messages are validated before they are sent. Addresses must be single RFC 5322
+  addresses and no header field may contain CR, LF, other control characters, invalid UTF-8, or
+  unbroken text too long for a header line; trace, signature and generated headers cannot be set
+  through `Message.Headers`; attachment names must be plain file names. Such messages are rejected
+  with `InvalidArgument`.
+- **Breaking:** Magic-link login accepts only a bare, printable-ASCII email address with a
+  dot-atom local part and a host-name domain, at most 254 bytes. Display names, comments, quoted
+  local parts, address literals, single-label domains, white space, and invisible or non-ASCII
+  characters are rejected with `InvalidArgument` before a token is issued. The domain is
+  lower-cased, and the normalised address is used for both the mail and the identity.
+- The SMTP client no longer discloses the machine's host name: `EHLO` uses the host of the
+  server's `address` setting (or `localhost`) and `Message-ID` the domain of the from address.
 
 ### Added
 
@@ -159,6 +183,11 @@ finished. More breaking changes will be added to this list before it ships.
   `server.incomingHeaders`, `auth.redirectAllowlist`) the value is split on
   commas: `PF__AUTH__REDIRECT_ALLOWLIST="https://a.example.com,https://b.example.com"`.
   Values of other keys are never split.
+- `email.smtp.tlsMode` (`auto`, `starttls`, `implicit`) and the options `email.WithRequireTLS`,
+  `email.WithTLSMode` and `email.WithRootCAs`.
+- `email.Message` and `email.Attachment`, a prefab-owned message type, and `Message.Validate`.
+- `email.NormalizeAddress` for validating addresses supplied by users, `email.FormatAddress` for
+  building `"Display Name" <addr>` safely, and `email.ParseAddress`.
 
 ### Changed
 
@@ -189,11 +218,26 @@ finished. More breaking changes will be added to this list before it ships.
   the server at startup.
 - A `server.*` key from the list above that is present but null or blank is
   treated as not set and gets its default.
+- **Breaking:** `EmailPlugin.Send` takes `*email.Message` instead of `*gomail.Message`.
+- **Breaking:** The `email.Sender` interface is now `Send(ctx context.Context, msg *email.Message) error`
+  (was `DialAndSend(*gomail.Message) error`).
+- The email plugin uses `github.com/wneessen/go-mail` in place of the unmaintained
+  `gopkg.in/gomail.v2`.
+- `email.smtp.username` and `email.smtp.password` are optional (set both or neither), and with
+  `email.WithSender` the SMTP settings are not required at all.
+- **Breaking:** The SMTP sender rejects addresses with non-ASCII characters in the local part or
+  domain (no SMTPUTF8 or IDN support); use the `xn--` form of the domain.
+- The magic-link email subject has leading, trailing and repeated whitespace removed.
 
 ### Deprecated
 
 - Config key `server.security.xFramesOptions`; use
   `server.security.xFrameOptions`.
+
+### Removed
+
+- **Breaking:** The dependency on `gopkg.in/gomail.v2`. Applications that import it only to build
+  messages for prefab can drop it.
 
 ### Fixed
 
@@ -224,6 +268,8 @@ finished. More breaking changes will be added to this list before it ships.
 - docs/configuration.md: lists in environment variables, how to register an
   application's own list keys, and how to keep the environment above
   application config files with `LoadConfigEnv`.
+- Corrected the environment variable names for SMTP credentials
+  (`PF__EMAIL__SMTP__USERNAME`, `PF__EMAIL__SMTP__PASSWORD`).
 
 ## [0.6.2] - 2026-12-17
 
