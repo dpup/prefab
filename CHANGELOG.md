@@ -74,6 +74,11 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking: the `Secure` cookie attribute no longer depends on `address` starting with `https`.** Cookies are `Secure` when `address` is an https URL, when the server terminates TLS itself, or when `server.security.secureCookies` is true. They are not `Secure` only for an http `address` on a loopback host or when `server.security.secureCookies` is false. In any other configuration (an http `address` for a non-loopback host, no TLS, no explicit setting) cookies are `Secure` and a startup warning says so, instead of silently issuing session cookies that travel over plain http; a deployment really served over plain http must set `server.security.secureCookies: false` or browsers will not store its cookies. On a loopback `address`, requests carrying `X-Forwarded-Proto: https` still get `Secure` cookies, and prefab logs a warning when requests to such a server appear to come through a proxy without that header (those cookies are not `Secure`: set `address`).
 - **Auth responses are sent with `Cache-Control: no-store` and `Pragma: no-cache`.** This covers everything under `/api/auth/` and `/api/meta/` (login, logout, identity, assume, the CSRF token endpoint) and the Google callback, including redirects, handler errors and requests rejected before a handler runs (CSRF failures, malformed bodies, unknown paths or methods). Previously responses carrying an identity token, a session cookie or the signed-in user's details could be stored by a shared cache.
 - **Gateway responses that set a cookie are never cacheable.** Any `/api/...` response with a `Set-Cookie` header is forced to `Cache-Control: no-store`, replacing whatever `Cache-Control` the handler set.
+- **Breaking: Google login is bound to the browser that started it.** Starting a server-side Google login sets a 5 minute `HttpOnly` cookie (`__Host-pf-google-oauth`; `pf-google-oauth` on http://localhost) holding a random secret, and the OAuth `state` only verifies together with it. Previously an attacker could begin a login with their own Google account and have a victim's browser complete it, signing the victim in as the attacker (login CSRF). The cookie is cleared when the authorization code is exchanged, so a state cannot be used twice in a browser.
+- **Google login uses PKCE.** The secret in the cookie is the PKCE code verifier (S256), so Google only redeems the authorization code for the browser that started the login.
+- **Google OAuth state has a single valid encoding.** The MAC now covers the state payload exactly as transmitted and is compared as text. Before, it was computed over a re-encoding of the parsed JSON, so states with extra or duplicate members, different key casing, whitespace or alternative base64 were accepted as equivalent. State parameters issued by earlier versions do not verify.
+- **The post-login destination of a Google login is fixed when the login starts.** The `redirect_uri` presented with the authorization code must equal the one validated at the start of the login, in addition to passing `auth.ValidateRedirectURI` again.
+- **Breaking: over HTTP, a Google `idtoken` is only accepted in a `POST`.** `GET /api/auth/login?provider=google&creds[idtoken]=...` is rejected, as is any request whose HTTP method is not exactly one `POST` (HEAD, method overrides, a `Grpc-Metadata-Pf-Http-Method` header): GET requests are exempt from CSRF checks, so such a link could sign whoever followed it in to the token owner's account. Native GRPC callers are unaffected.
 
 ### Added
 
@@ -103,6 +108,11 @@ finished. More breaking changes will be added to this list before it ships.
   `DefaultHasher.Generate` now produces Argon2id hashes; use
   `pwdauth.BcryptHasher{}` to keep producing bcrypt.
 - `auth.IdentityTokenCookieName` (`"pf-id"`) is now the base name of the identity cookie, not necessarily the name on the wire. Use `auth.IdentityCookieName(ctx)`.
+- `AuthService.Login` logs the redirect it sends as scheme, host and path only. The query string, which for Google holds the OAuth `state` and PKCE challenge, is no longer written to the log. This applies to every login provider.
+
+### Fixed
+
+- A Google callback without an authorization code (the user declined, or Google returned an error) now ends the login with a 400. It was previously treated as a request to start a new login and sent the user back to Google.
 
 ### Documentation
 

@@ -1,254 +1,359 @@
 package google
 
 import (
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/dpup/prefab/serverutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 )
 
-func TestOauthState_Encode(t *testing.T) {
-	state := &oauthState{
-		OriginalState: "client-state",
-		RequestUri:    "/dashboard",
-		TimeStamp:     time.Now(),
-		Signature:     "test-signature",
-	}
-
-	encoded := state.Encode()
-	assert.NotEmpty(t, encoded)
-
-	// Verify it's valid base64
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
-	require.NoError(t, err)
-
-	// Verify it's valid JSON
-	var decodedState oauthState
-	err = json.Unmarshal(decoded, &decodedState)
-	require.NoError(t, err)
-
-	assert.Equal(t, state.OriginalState, decodedState.OriginalState)
-	assert.Equal(t, state.RequestUri, decodedState.RequestUri)
-	assert.Equal(t, state.Signature, decodedState.Signature)
+func testPlugin() *GooglePlugin {
+	return &GooglePlugin{clientID: "test-client-id", clientSecret: "test-client-secret-of-some-length"}
 }
 
-func TestGooglePlugin_newOauthState(t *testing.T) {
-	p := &GooglePlugin{
-		clientID:     "test-client-id",
-		clientSecret: "test-client-secret",
-	}
-
-	code := "original-code"
-	redirectUri := "/redirect-uri"
-
-	state := p.newOauthState(code, redirectUri)
-
-	assert.NotNil(t, state)
-	assert.Equal(t, redirectUri, state.OriginalState)
-	assert.Equal(t, code, state.RequestUri)
-	assert.NotEmpty(t, state.Signature)
-	assert.False(t, state.TimeStamp.IsZero())
-
-	// Verify signature is a hex-encoded string
-	assert.Len(t, state.Signature, 64) // SHA256 produces 32 bytes, hex encoded = 64 chars
+// rawState builds a correctly signed state from arbitrary payload bytes, for
+// tests that need contents newOauthState would never produce.
+func rawState(p *GooglePlugin, payload, flowSecret string) string {
+	encoded := stateEncoding.EncodeToString([]byte(payload))
+	return encoded + "." + p.stateMAC(encoded, flowSecret)
 }
 
-func TestGooglePlugin_parseState(t *testing.T) {
-	p := &GooglePlugin{
-		clientID:     "test-client-id",
-		clientSecret: "test-client-secret",
-	}
+func splitState(t *testing.T, state string) (payload []byte, encoded, mac string) {
+	t.Helper()
+	encoded, mac, ok := strings.Cut(state, ".")
+	require.True(t, ok)
+	payload, err := stateEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+	return payload, encoded, mac
+}
 
-	tests := []struct {
-		name          string
-		setupState    func() string
-		expectedError bool
-		validateState func(*testing.T, *oauthState)
-	}{
-		{
-			name: "valid state",
-			setupState: func() string {
-				state := p.newOauthState("test-code", "/dashboard")
-				return state.Encode()
-			},
-			expectedError: false,
-			validateState: func(t *testing.T, s *oauthState) {
-				assert.Equal(t, "/dashboard", s.OriginalState)
-				assert.Equal(t, "test-code", s.RequestUri)
-			},
-		},
-		{
-			name: "empty state",
-			setupState: func() string {
-				return ""
-			},
-			expectedError: true,
-		},
-		{
-			name: "invalid base64",
-			setupState: func() string {
-				return "not-valid-base64!!!"
-			},
-			expectedError: true,
-		},
-		{
-			name: "invalid JSON",
-			setupState: func() string {
-				return base64.StdEncoding.EncodeToString([]byte("not json"))
-			},
-			expectedError: true,
-		},
-		{
-			name: "expired state",
-			setupState: func() string {
-				state := &oauthState{
-					OriginalState: "test",
-					RequestUri:    "/test",
-					TimeStamp:     time.Now().Add(-10 * time.Minute),
-				}
+func TestOauthState_RoundTrip(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
 
-				// Re-parse to get the signature
-				p2 := &GooglePlugin{clientSecret: "test-client-secret"}
-				fullState := p2.newOauthState(state.RequestUri, state.OriginalState)
-				fullState.TimeStamp = state.TimeStamp
+	encoded := p.newOauthState("/dashboard?tab=1", "client-state", secret)
+	state, err := p.parseState(encoded, secret)
+	require.NoError(t, err)
+	assert.Equal(t, "/dashboard?tab=1", state.RequestUri)
+	assert.Equal(t, "client-state", state.OriginalState)
+	assert.InDelta(t, time.Now().Unix(), state.IssuedAt, 2)
 
-				return fullState.Encode()
-			},
-			expectedError: true,
-		},
-		{
-			name: "wrong signature",
-			setupState: func() string {
-				// Create state with correct signature
-				state := p.newOauthState("test-code", "/dashboard")
+	// Only URL-safe characters, so no layer has to escape it.
+	assert.Regexp(t, `^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$`, encoded)
+}
 
-				// Tamper with the state by changing the request URI
-				decoded, _ := base64.StdEncoding.DecodeString(state.Encode())
-				var s oauthState
-				json.Unmarshal(decoded, &s)
-				s.RequestUri = "/tampered"
+// A state is useless without the flow secret from the browser that started the
+// login. This is the property that stops login CSRF.
+func TestParseState_requiresMatchingFlowSecret(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+	encoded := p.newOauthState("/dashboard", "", secret)
 
-				tampered, _ := json.Marshal(s)
-				return base64.StdEncoding.EncodeToString(tampered)
-			},
-			expectedError: true,
-		},
-		{
-			name: "invalid signature format",
-			setupState: func() string {
-				state := &oauthState{
-					OriginalState: "test",
-					RequestUri:    "/test",
-					TimeStamp:     time.Now(),
-					Signature:     "not-hex",
-				}
-				encoded, _ := json.Marshal(state)
-				return base64.StdEncoding.EncodeToString(encoded)
-			},
-			expectedError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			stateStr := tt.setupState()
-			state, err := p.parseState(stateStr)
-
-			if tt.expectedError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, state)
-				if tt.validateState != nil {
-					tt.validateState(t, state)
-				}
+	for name, other := range map[string]string{
+		"no cookie":                 "",
+		"cookie from another login": oauth2.GenerateVerifier(),
+		"truncated secret":          secret[:len(secret)-1],
+		"secret with a suffix":      secret + "A",
+		"secret with different case": func() string {
+			if s := strings.ToUpper(secret); s != secret {
+				return s
 			}
+			return strings.ToLower(secret)
+		}(),
+		"not base64url": strings.Repeat(".", flowSecretLen),
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, err := p.parseState(encoded, other)
+			require.Error(t, err)
+			assert.Nil(t, state)
 		})
 	}
 }
 
-func TestOauthState_RoundTrip(t *testing.T) {
-	p := &GooglePlugin{
-		clientID:     "test-client-id",
-		clientSecret: "test-client-secret",
+func TestParseState_rejectsEveryAlteration(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+	good := p.newOauthState("/dashboard", "client-state", secret)
+	payload, encoded, mac := splitState(t, good)
+
+	_, err := p.parseState(good, secret)
+	require.NoError(t, err, "baseline must verify")
+
+	reencode := func(b []byte) string { return stateEncoding.EncodeToString(b) + "." + mac }
+	replace := func(old, repl string) string {
+		require.Contains(t, string(payload), old)
+		return reencode([]byte(strings.Replace(string(payload), old, repl, 1)))
 	}
-
-	originalCode := "test-code-123"
-	originalRedirect := "/original-redirect"
-
-	// Create and encode state
-	state := p.newOauthState(originalCode, originalRedirect)
-	encoded := state.Encode()
-
-	// Parse it back
-	parsed, err := p.parseState(encoded)
+	macBytes, err := stateEncoding.DecodeString(mac)
 	require.NoError(t, err)
 
-	// Verify all fields match
-	assert.Equal(t, originalRedirect, parsed.OriginalState)
-	assert.Equal(t, originalCode, parsed.RequestUri)
-	assert.WithinDuration(t, state.TimeStamp, parsed.TimeStamp, time.Second)
+	other := p.newOauthState("/elsewhere", "", secret)
+	_, otherEncoded, otherMac := splitState(t, other)
+
+	tests := map[string]string{
+		// Field changes.
+		"redirect changed to another path":   replace(`"/dashboard"`, `"/admin"`),
+		"redirect changed to another origin": replace(`"/dashboard"`, `"https://evil.example/"`),
+		"client state changed":               replace(`"client-state"`, `"other"`),
+		"timestamp moved forward":            replace(`"t":`, `"t":1`),
+
+		// Encodings that the previous format accepted as the same state.
+		"unknown member added":     replace(`{`, `{"x":1,`),
+		"duplicate member added":   replace(`{`, `{"r":"/admin",`),
+		"member name case changed": replace(`"r":`, `"R":`),
+		"whitespace added":         replace(`{`, `{ `),
+		"trailing data":            reencode(append(append([]byte{}, payload...), ' ')),
+
+		// Alternative spellings of the same bytes.
+		"payload with padding":        encoded + "=." + mac,
+		"payload in std alphabet":     base64.StdEncoding.EncodeToString(payload) + "." + mac,
+		"mac with padding":            encoded + "." + mac + "=",
+		"mac in hex":                  encoded + "." + hex.EncodeToString(macBytes),
+		"mac in std base64":           encoded + "." + base64.StdEncoding.EncodeToString(macBytes),
+		"mac with trailing newline":   good + "\n",
+		"leading whitespace":          " " + good,
+		"mac with non-canonical bits": encoded + "." + mac[:len(mac)-1] + nonCanonicalLast(mac),
+
+		// Structure.
+		"mac removed":              encoded,
+		"mac empty":                encoded + ".",
+		"payload empty":            "." + mac,
+		"extra segment":            good + "." + mac,
+		"mac from another state":   encoded + "." + otherMac,
+		"payload from another":     otherEncoded + "." + mac,
+		"mac truncated":            encoded + "." + mac[:len(mac)-2],
+		"only a delimiter":         ".",
+		"garbage":                  "not-a-state",
+		"the flow secret as state": secret,
+	}
+	for name, tampered := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.NotEqual(t, good, tampered)
+			state, err := p.parseState(tampered, secret)
+			require.Error(t, err)
+			assert.Nil(t, state)
+		})
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		_, err := p.parseState("", secret)
+		assert.ErrorContains(t, err, "state parameter is empty")
+	})
+}
+
+// nonCanonicalLast returns a different final base64 character that decodes, in
+// lenient mode, to the same bytes: the last character of a 43-character
+// encoding carries two unused bits.
+func nonCanonicalLast(mac string) string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	i := strings.IndexByte(alphabet, mac[len(mac)-1])
+	return string(alphabet[i|1])
+}
+
+// Even a correctly signed state is rejected when its contents are not exactly
+// what newOauthState writes. Defense in depth: reaching this needs the key.
+func TestParseState_strictPayload(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+	now := time.Now().Unix()
+
+	valid := func(issuedAt int64) string {
+		b, err := json.Marshal(oauthState{RequestUri: "/x", IssuedAt: issuedAt})
+		require.NoError(t, err)
+		return string(b)
+	}
+	_, err := p.parseState(rawState(p, valid(now), secret), secret)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		payload string
+		wantErr string
+	}{
+		"expired":              {valid(now - int64(stateExpiration/time.Second) - 5), "expired"},
+		"long expired":         {valid(0), "expired"},
+		"missing timestamp":    {`{"s":"","r":"/x"}`, "expired"},
+		"issued in the future": {valid(now + 3600), "invalid state"},
+		"unknown member":       {`{"s":"","r":"/x","t":` + itoa(now) + `,"x":1}`, "invalid state"},
+		"not json":             {"hello", "invalid state"},
+		"wrong type":           {`{"s":"","r":1,"t":` + itoa(now) + `}`, "invalid state"},
+		"empty":                {"", "invalid state"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := p.parseState(rawState(p, tt.payload, secret), secret)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+
+	t.Run("just inside the expiry window", func(t *testing.T) {
+		_, err := p.parseState(rawState(p, valid(now-int64(stateExpiration/time.Second)+5), secret), secret)
+		assert.NoError(t, err)
+	})
+}
+
+func itoa(i int64) string {
+	b, _ := json.Marshal(i)
+	return string(b)
 }
 
 func TestOauthState_DifferentSecrets(t *testing.T) {
-	p1 := &GooglePlugin{clientSecret: "secret1"}
-	p2 := &GooglePlugin{clientSecret: "secret2"}
+	p1 := &GooglePlugin{clientID: "test-client-id", clientSecret: "secret-1-of-reasonable-length"}
+	p2 := &GooglePlugin{clientID: "test-client-id", clientSecret: "secret-2-of-reasonable-length"}
+	secret := oauth2.GenerateVerifier()
 
-	// Create state with p1
-	state := p1.newOauthState("code", "redirect")
-	encoded := state.Encode()
-
-	// Try to parse with p2 (different secret)
-	_, err := p2.parseState(encoded)
-	require.Error(t, err, "should reject state signed with different secret")
+	_, err := p2.parseState(p1.newOauthState("/dashboard", "", secret), secret)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid state")
 }
 
 func TestGooglePlugin_stateKey(t *testing.T) {
-	p := &GooglePlugin{clientSecret: "test-client-secret"}
+	p := testPlugin()
 	key := p.stateKey()
 
-	assert.Len(t, key, 32)
-	assert.NotEqual(t, []byte(p.clientSecret), key, "the client secret must not be used directly")
+	assert.Len(t, key, sha256.Size)
+	assert.NotEqual(t, []byte(p.clientSecret), key, "the state key must not be the client secret itself")
 	assert.Equal(t, key, p.stateKey(), "derivation must be deterministic")
 
-	other := &GooglePlugin{clientSecret: "other-client-secret"}
+	other := &GooglePlugin{clientSecret: p.clientSecret + "x"}
 	assert.NotEqual(t, key, other.stateKey())
 }
 
-// A state signed directly with the client secret (the pre-0.7 scheme) must no
-// longer verify.
-func TestGooglePlugin_parseState_rejectsClientSecretSignature(t *testing.T) {
-	p := &GooglePlugin{clientSecret: "test-client-secret"}
+// The client secret must only ever authenticate to Google. A state signed
+// with the secret directly must not verify.
+func TestParseState_rejectsClientSecretSignature(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+	_, encoded, _ := splitState(t, p.newOauthState("/dashboard", "", secret))
 
-	legacy := &oauthState{
-		OriginalState: "/dashboard",
-		RequestUri:    "test-code",
-		TimeStamp:     time.Now(),
-	}
 	h := hmac.New(sha256.New, []byte(p.clientSecret))
-	h.Write([]byte(legacy.Encode()))
-	legacy.Signature = hex.EncodeToString(h.Sum(nil))
+	h.Write([]byte(encoded + "." + secret))
+	forged := encoded + "." + stateEncoding.EncodeToString(h.Sum(nil))
 
-	_, err := p.parseState(legacy.Encode())
+	_, err := p.parseState(forged, secret)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid signature")
-
-	// Control: the same state signed with the derived key verifies.
-	_, err = p.parseState(p.newOauthState("test-code", "/dashboard").Encode())
-	require.NoError(t, err)
 }
 
-func TestGooglePlugin_parseState_rejectsOtherSecret(t *testing.T) {
-	signer := &GooglePlugin{clientSecret: "secret-a"}
-	verifier := &GooglePlugin{clientSecret: "secret-b"}
+// The HKDF label is versioned with the state format. A state in today's format
+// whose MAC was made with the key derived under the previous label must not
+// verify: that is what stops a state signed by one format's code from being
+// accepted by another's. Fails if stateKeyInfo is changed back to v1.
+func TestParseState_rejectsPreviousKeyLabel(t *testing.T) {
+	const previousLabel = "prefab google oauth state v1"
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+	_, encoded, mac := splitState(t, p.newOauthState("/dashboard", "", secret))
 
-	_, err := verifier.parseState(signer.newOauthState("test-code", "/dashboard").Encode())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid signature")
+	sign := func(label string) string {
+		key, err := hkdf.Key(sha256.New, []byte(p.clientSecret), nil, label, sha256.Size)
+		require.NoError(t, err)
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(encoded + "." + secret))
+		return stateEncoding.EncodeToString(h.Sum(nil))
+	}
+
+	// The helper reproduces the real MAC, so the rejection below is down to the
+	// label and nothing else.
+	require.Equal(t, mac, sign(stateKeyInfo))
+	_, err := p.parseState(encoded+"."+sign(stateKeyInfo), secret)
+	require.NoError(t, err)
+
+	_, err = p.parseState(encoded+"."+sign(previousLabel), secret)
+	require.ErrorIs(t, err, errStateInvalid)
+}
+
+// States in the format used before the flow cookie existed carried no browser
+// binding. They must not verify, with or without a cookie.
+func TestParseState_rejectsLegacyFormat(t *testing.T) {
+	p := testPlugin()
+	secret := oauth2.GenerateVerifier()
+
+	type legacyState struct {
+		OriginalState string    `json:"s"`
+		RequestUri    string    `json:"r"`
+		TimeStamp     time.Time `json:"t"`
+		Signature     string    `json:"sig"`
+	}
+	s := legacyState{RequestUri: "/dashboard", TimeStamp: time.Now()}
+	unsigned, err := json.Marshal(s)
+	require.NoError(t, err)
+	for _, key := range [][]byte{p.stateKey(), []byte(p.clientSecret)} {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(base64.StdEncoding.EncodeToString(unsigned)))
+		s.Signature = hex.EncodeToString(h.Sum(nil))
+		signed, err := json.Marshal(s)
+		require.NoError(t, err)
+		legacy := base64.StdEncoding.EncodeToString(signed)
+
+		_, err = p.parseState(legacy, secret)
+		require.Error(t, err)
+		_, err = p.parseState(legacy, "")
+		require.Error(t, err)
+	}
+}
+
+func TestValidFlowSecret(t *testing.T) {
+	assert.True(t, validFlowSecret(oauth2.GenerateVerifier()))
+	assert.True(t, validFlowSecret(strings.Repeat("a", 41)+"-_"))
+	for _, bad := range []string{
+		"",
+		"short",
+		strings.Repeat("a", 42),
+		strings.Repeat("a", 44),
+		strings.Repeat("a", 42) + ".",
+		strings.Repeat("a", 42) + "=",
+		strings.Repeat("a", 42) + "+",
+		strings.Repeat("a", 42) + "/",
+		strings.Repeat("a", 42) + " ",
+		strings.Repeat("a", 42) + "\x00",
+		strings.Repeat("a", 41) + "é",
+	} {
+		assert.False(t, validFlowSecret(bad), "%q", bad)
+	}
+}
+
+func TestFlowCookie(t *testing.T) {
+	secret := oauth2.GenerateVerifier()
+
+	t.Run("secure deployment", func(t *testing.T) {
+		ctx := serverutil.WithCookieMode(t.Context(), serverutil.CookieModeSecure)
+		c := newFlowCookie(ctx, secret)
+		require.NoError(t, c.Valid())
+		assert.Equal(t, "__Host-pf-google-oauth", c.Name)
+		assert.Equal(t, secret, c.Value)
+		assert.True(t, c.Secure)
+		assert.True(t, c.HttpOnly)
+		assert.Equal(t, "/", c.Path, "__Host- requires Path=/")
+		assert.Empty(t, c.Domain, "__Host- forbids Domain")
+		assert.Equal(t, http.SameSiteLaxMode, c.SameSite, "must survive the redirect back from Google")
+		assert.Equal(t, 300, c.MaxAge)
+
+		gone := expiredFlowCookie(ctx)
+		require.NoError(t, gone.Valid())
+		assert.Equal(t, c.Name, gone.Name)
+		assert.Equal(t, c.Path, gone.Path)
+		assert.Equal(t, c.Domain, gone.Domain)
+		assert.Empty(t, gone.Value)
+		assert.Negative(t, gone.MaxAge)
+		assert.True(t, gone.Secure, "a __Host- cookie can only be overwritten by a Secure one")
+	})
+
+	t.Run("local development", func(t *testing.T) {
+		ctx := serverutil.WithAddress(t.Context(), "http://localhost:8000")
+		c := newFlowCookie(ctx, secret)
+		assert.Equal(t, "pf-google-oauth", c.Name)
+		assert.False(t, c.Secure)
+		assert.True(t, c.HttpOnly)
+	})
 }

@@ -142,6 +142,44 @@ Both cookies are `SameSite=Lax`.
   arrives from another site, causing a new token to be issued on that
   navigation and invalidating the one held by the user's other tabs.
 
+### Google login
+
+The server-side Google flow adds a third, short-lived cookie:
+`__Host-pf-google-oauth` (`pf-google-oauth` on http://localhost), `HttpOnly`,
+`SameSite=Lax`, 5 minutes. It holds a random secret that ties the login to the
+browser that started it:
+
+- the OAuth `state` only verifies together with the cookie, so a callback URL
+  taken from one browser is rejected in another (login CSRF / session fixation);
+- the secret is the PKCE `code_verifier`, so the authorization code can only be
+  redeemed by that browser;
+- the cookie is cleared when the code is exchanged, so the state cannot be used
+  again. Prefab stores nothing server-side: someone holding a copy of both the
+  state and the cookie could present them again within the 5 minutes, but would
+  also need an unused authorization code issued for that same PKCE challenge,
+  which Google only hands to the browser being redirected.
+
+The request that starts the login (`/api/auth/login` with `provider: google`)
+must be able to store the cookie: with `fetch`, pass `credentials: 'include'`.
+The `redirect_uri` is validated when the login starts and cannot be changed
+afterwards.
+
+Only the most recently started login per browser can complete, because
+starting one replaces the cookie. Starting a login is a plain `GET`, so another
+site can cancel a visitor's login in progress by navigating their browser to
+the login URL; the visitor sees "invalid oauth state" and has to start again.
+This is a nuisance only: the replacement login is bound to the same browser
+and still requires signing in at Google, so it cannot sign the visitor in as
+someone else.
+
+A Google `idtoken` sent over HTTP is only accepted in a `POST`, which is CSRF
+protected. `GET`, `HEAD` and requests whose method is ambiguous (for example a
+`Grpc-Metadata-Pf-Http-Method` header) are rejected. Native GRPC callers, which
+are not browsers and carry no HTTP method, may send one.
+
+The redirect to Google is logged without its query string, so the `state` and
+PKCE challenge do not end up in logs.
+
 ### Caching
 
 Every response from the auth service (`/api/auth/login`, `/api/auth/logout`,

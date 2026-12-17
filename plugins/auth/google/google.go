@@ -57,6 +57,37 @@
 // 8. The server redirects the user to the destination specified in the original request.
 // 9. Subsequent API requests are authenticated via the cookie.
 //
+// ### Browser binding
+//
+// Step 1 sets a short-lived (5 minute) HttpOnly cookie, named
+// `__Host-pf-google-oauth` on HTTPS deployments and `pf-google-oauth` on
+// http://localhost, holding a random secret. The `state` sent to Google is
+// authenticated together with that secret, and the secret is the PKCE code
+// verifier for the code exchange. Steps 4 and 5 therefore only succeed in the
+// browser that performed step 1, which prevents login CSRF: an attacker cannot
+// have a victim's browser complete a login the attacker started. The cookie is
+// cleared when the code is exchanged, so a state cannot be used twice.
+//
+// Consequences for clients:
+//
+//   - The request in step 1 must be able to store cookies. When it is made with
+//     `fetch`, use `credentials: 'include'` (or `same-origin`).
+//   - Only the most recently started login in a browser can complete. Starting
+//     a second one (another tab, a double click) replaces the cookie.
+//     Starting a login is a plain GET, so any other site can do this to a
+//     visitor by navigating their browser to the login URL: the login they had
+//     in progress then fails with "invalid oauth state" and they have to start
+//     again. That is a nuisance (denial of service) only. The replacement
+//     login is bound to the same browser and still ends at Google's own
+//     sign-in page, so it cannot sign the visitor in as somebody else.
+//   - `redirect_uri` is validated when the login starts (see
+//     auth.ValidateRedirectURI) and is fixed from then on.
+//
+// An `idtoken` (client side authentication) sent over HTTP is only accepted in
+// a POST request, which is CSRF protected; GET, HEAD and requests whose method
+// is ambiguous are rejected. Native GRPC callers, which are not browsers, may
+// send one as before.
+//
 // ## Configuring Google OAuth App
 //
 // Follow the official steps here: https://support.google.com/cloud/answer/6158849
@@ -86,6 +117,7 @@ import (
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/idtoken"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 )
 
 const (
@@ -177,6 +209,8 @@ func Plugin(opts ...GoogleOption) *GooglePlugin {
 	p := &GooglePlugin{
 		clientID:     prefab.Config.String("auth.google.id"),
 		clientSecret: prefab.Config.String("auth.google.secret"),
+		endpoint:     google.Endpoint,
+		userInfoURL:  userInfoEndpoint,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -191,6 +225,11 @@ type GooglePlugin struct {
 	offlineAccess bool
 	extraScopes   []string
 	tokenHandler  TokenHandler
+
+	// Google's endpoints. Fields rather than constants so that tests can point
+	// the plugin at a fake.
+	endpoint    oauth2.Endpoint
+	userInfoURL string
 }
 
 // From prefab.Plugin.
@@ -245,8 +284,15 @@ func (p *GooglePlugin) handleLogin(ctx context.Context, req *auth.LoginRequest) 
 	case req.Creds["code"] != "":
 		// Exchanges an authorization code for an access token, and sets up the
 		// identity cookies. Also returns the OAuth token for the application.
-		userInfo, oauthToken, err = p.handleAuthorizationCode(ctx, req.Creds["code"], req.Creds["state"])
+		userInfo, oauthToken, err = p.handleAuthorizationCode(ctx, req.Creds["code"], req.Creds["state"], req.RedirectUri)
 	case req.Creds["idtoken"] != "":
+		// An ID token is a bearer credential with nothing tying it to this
+		// browser. Accepted on a GET, a link containing the attacker's own token
+		// would sign whoever follows it in to the attacker's account, because
+		// GET requests are exempt from CSRF checks. POST is CSRF protected.
+		if !idTokenTransportAllowed(ctx) {
+			return nil, errors.NewC("google: an `idtoken` must be sent in a POST request", codes.InvalidArgument)
+		}
 		// Verifies the id token and uses the claims to set up the identity cookies.
 		// Note: ID token flow does not provide OAuth tokens for API access.
 		userInfo, err = p.handleIDToken(ctx, req.Creds["idtoken"])
@@ -263,10 +309,53 @@ func (p *GooglePlugin) handleLogin(ctx context.Context, req *auth.LoginRequest) 
 	return p.authenticateUserInfo(ctx, userInfo, oauthToken, req)
 }
 
+// idTokenTransportAllowed reports whether the request in ctx may carry an ID
+// token. It is an allow-list:
+//
+//   - a request that came through the gateway must have been an HTTP POST.
+//     The gateway records the method exactly once, so anything other than a
+//     single "POST" value (GET, HEAD, a method override, or a second value
+//     smuggled in with a Grpc-Metadata-Pf-Http-Method header) is refused;
+//   - a native GRPC call carries no HTTP method at all and is allowed. A
+//     browser cannot be made to issue one by following a link or submitting a
+//     form, which is the attack the POST rule exists for, and the CSRF
+//     interceptor treats such calls as non-browser clients for the same reason.
+//
+// The metadata is read directly rather than through serverutil.HTTPMethod so
+// that a duplicated value cannot be mistaken for "no method".
+func idTokenTransportAllowed(ctx context.Context) bool {
+	md, _ := metadata.FromIncomingContext(ctx)
+	methods := md.Get(serverutil.MetadataHTTPPrefix + "method")
+	switch len(methods) {
+	case 0:
+		return true
+	case 1:
+		return methods[0] == http.MethodPost
+	default:
+		return false
+	}
+}
+
 // Trigger a redirect to google login. This will result in an authorization code
 // being sent back to the callback endpoint.
+//
+// The login is tied to the browser that makes this request by a short-lived
+// HttpOnly cookie holding a random flow secret. The state parameter only
+// verifies together with that cookie, and the secret is also the PKCE code
+// verifier, so the authorization code Google hands back can only be redeemed
+// by this browser. Without that binding an attacker could start a login with
+// their own Google account and have a victim's browser complete it (login
+// CSRF), leaving the victim signed in as the attacker.
+//
+// dest has already been checked by auth.ValidateRedirectURI.
 func (p *GooglePlugin) redirectToGoogle(ctx context.Context, dest string, state string) (*auth.LoginResponse, error) {
-	wrappedState := p.newOauthState(dest, state)
+	flowSecret := oauth2.GenerateVerifier()
+
+	// Without the cookie the login can never complete, so fail now. This also
+	// covers contexts that cannot set headers at all.
+	if err := serverutil.SendCookie(ctx, newFlowCookie(ctx, flowSecret)); err != nil {
+		return nil, errors.Wrap(err, 0).Append("google: failed to set login cookie").WithCode(codes.Internal)
+	}
 
 	// Build scope string with default scopes plus any extra scopes.
 	var scopesSb strings.Builder
@@ -282,7 +371,9 @@ func (p *GooglePlugin) redirectToGoogle(ctx context.Context, dest string, state 
 	q.Add("scope", scopes)
 	q.Add("response_type", "code")
 	q.Add("redirect_uri", oauthCallback(ctx))
-	q.Add("state", wrappedState.Encode())
+	q.Add("state", p.newOauthState(dest, state, flowSecret))
+	q.Add("code_challenge", oauth2.S256ChallengeFromVerifier(flowSecret))
+	q.Add("code_challenge_method", "S256")
 
 	if p.offlineAccess {
 		q.Add("access_type", "offline")
@@ -294,14 +385,16 @@ func (p *GooglePlugin) redirectToGoogle(ctx context.Context, dest string, state 
 		q.Add("prompt", "select_account")
 	}
 
-	u := url.URL{
-		Scheme:   "https",
-		Host:     "accounts.google.com",
-		Path:     "/o/oauth2/v2/auth",
-		RawQuery: q.Encode(),
+	u, err := url.Parse(p.endpoint.AuthURL)
+	if err != nil {
+		return nil, errors.Wrap(err, 0).WithCode(codes.Internal)
 	}
+	u.RawQuery = q.Encode()
 
-	logging.Infof(ctx, "google: redirecting to: %s", u.String())
+	// The URL is not logged here, and AuthService.Login logs it without its
+	// query: the state and code_challenge are of no use without the cookie, but
+	// there is no reason to keep them either.
+	logging.Info(ctx, "google: redirecting to authorization endpoint")
 
 	return &auth.LoginResponse{
 		Issued:      false,
@@ -313,6 +406,10 @@ func (p *GooglePlugin) redirectToGoogle(ctx context.Context, dest string, state 
 // handler to forward onto our standard GRPC-backed handler. This creates an
 // extra hop, and could be handled internally, but for now this is simpler and
 // keeps the code clean.
+//
+// The only redirect this handler issues is to the fixed local path
+// /api/auth/login. The post-login destination travels as that request's
+// redirect_uri, where AuthService.Login validates it again.
 func (p *GooglePlugin) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -320,21 +417,37 @@ func (p *GooglePlugin) handleGoogleCallback(w http.ResponseWriter, r *http.Reque
 	// onwards, so neither may be cached.
 	serverutil.SetNoStore(w)
 
-	code := r.URL.Query().Get("code")
-	rawState := r.URL.Query().Get("state")
+	query := r.URL.Query()
+	code := query.Get("code")
+	rawState := query.Get("state")
 
-	s, err := p.parseState(rawState)
+	// The state must verify against the cookie of the browser making this
+	// request. A callback URL that an attacker obtained from their own login and
+	// planted in a victim's browser stops here. The cookie is left alone on
+	// failure, so a bogus callback does not cancel a login the browser has in
+	// progress. (Another site can still cancel one by navigating the browser to
+	// the login start, which replaces the cookie; see the package comment.)
+	s, err := p.parseState(rawState, flowSecretFromContext(ctx))
 	if err != nil {
 		// TODO: Standardize pattern for HTTP handler error handler. Introduce a
 		// handler interface which returns an error.
-		logging.Errorf(ctx, "google: failed to parse state: %s", err)
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte("google: invalid oauth state"))
+		logging.Errorf(ctx, "google: rejected callback: %s", err)
+		http.Error(w, "google: invalid oauth state", http.StatusBadRequest)
+		return
+	}
+
+	// Google reports a refused or failed authorization with `error` and no
+	// code. The login is over: drop the cookie so the state cannot be used
+	// again. The error text is attacker-influenced, so it is logged, not echoed.
+	if code == "" {
+		http.SetCookie(w, expiredFlowCookie(ctx))
+		logging.Infow(ctx, "google: authorization was not granted", "error", query.Get("error"))
+		http.Error(w, "google: sign in was cancelled or failed", http.StatusBadRequest)
 		return
 	}
 
 	q := url.Values{}
-	q.Add("provider", "google")
+	q.Add("provider", ProviderName)
 	q.Add("redirect_uri", s.RequestUri)
 	q.Add("creds[code]", code)
 	q.Add("creds[state]", rawState)
@@ -344,22 +457,42 @@ func (p *GooglePlugin) handleGoogleCallback(w http.ResponseWriter, r *http.Reque
 	u.RawQuery = q.Encode()
 
 	logging.Info(ctx, "Google Login: forwarding callback to GRPC handler")
-	w.Header().Add("location", u.String())
+	w.Header().Set("Location", u.String())
 	w.WriteHeader(http.StatusFound)
 }
 
 // Handle an OAuth2 authorization code retrieved from Google.
 //
-// This endpoint can either be called by a client who received the `code`
-// directly from Google, or it can be called via the HTTP callback handler
-// following the auth flow being triggered by `redirectToGoogle`.
+// This is reached via the HTTP callback handler following the auth flow being
+// triggered by `redirectToGoogle`. A client may also call the login endpoint
+// with the `code` and `state` itself, but only for a login that was started by
+// `redirectToGoogle` in the same browser, and with the same redirect_uri.
+//
+// Either way the request must come from the browser that started the login:
+// the state is verified against the flow cookie, which is then cleared so the
+// state cannot be used a second time, and the cookie's secret is sent to
+// Google as the PKCE code verifier.
 //
 // Returns the user info and OAuth token. The OAuth token includes a refresh
 // token if offline access was requested via WithOfflineAccess().
-func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawState string) (*UserInfo, *OAuthToken, error) {
-	_, err := p.parseState(rawState)
+func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawState, redirectUri string) (*UserInfo, *OAuthToken, error) {
+	flowSecret := flowSecretFromContext(ctx)
+	state, err := p.parseState(rawState, flowSecret)
 	if err != nil {
 		return nil, nil, errors.Codef(codes.InvalidArgument, "google: failed to parse state: %s", err)
+	}
+
+	// The destination was fixed, and validated, when the login started. The
+	// callback handler forwards exactly that value; anything else is a request
+	// that was assembled by hand.
+	if redirectUri != state.RequestUri {
+		return nil, nil, errors.NewC("google: redirect_uri does not match the one the login was started with", codes.InvalidArgument)
+	}
+
+	// Consume the flow before talking to Google. Whatever happens next, this
+	// state will not verify again in this browser.
+	if err := serverutil.SendCookie(ctx, expiredFlowCookie(ctx)); err != nil {
+		return nil, nil, errors.Wrap(err, 0).Append("google: failed to clear login cookie").WithCode(codes.Internal)
 	}
 
 	// Build scopes list including any extra scopes.
@@ -372,14 +505,14 @@ func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawSta
 	var conf = &oauth2.Config{
 		ClientID:     p.clientID,
 		ClientSecret: p.clientSecret,
-		Endpoint:     google.Endpoint,
+		Endpoint:     p.endpoint,
 		RedirectURL:  oauthCallback(ctx),
 		Scopes:       scopes,
 	}
 
 	// Exchange authorization code for an access token.
 	logging.Infow(ctx, "google: starting token exchange", "redirect_url", conf.RedirectURL)
-	token, err := conf.Exchange(ctx, code)
+	token, err := conf.Exchange(ctx, code, oauth2.VerifierOption(flowSecret))
 	if err != nil {
 		return nil, nil, errors.Codef(codes.Internal, "google: token exchange failed: %s", err)
 	}
@@ -396,7 +529,7 @@ func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawSta
 	// Use the access token to fetch the user's profile.
 	logging.Info(ctx, "google: fetching user profile")
 	client := conf.Client(ctx, token)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, userInfoEndpoint, nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, p.userInfoURL, nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, errors.Codef(codes.Internal, "google: failed to fetch user profile: %s", err)
