@@ -1,7 +1,10 @@
 package google
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -204,4 +207,48 @@ func TestOauthState_DifferentSecrets(t *testing.T) {
 	// Try to parse with p2 (different secret)
 	_, err := p2.parseState(encoded)
 	require.Error(t, err, "should reject state signed with different secret")
+}
+
+func TestGooglePlugin_stateKey(t *testing.T) {
+	p := &GooglePlugin{clientSecret: "test-client-secret"}
+	key := p.stateKey()
+
+	assert.Len(t, key, 32)
+	assert.NotEqual(t, []byte(p.clientSecret), key, "the client secret must not be used directly")
+	assert.Equal(t, key, p.stateKey(), "derivation must be deterministic")
+
+	other := &GooglePlugin{clientSecret: "other-client-secret"}
+	assert.NotEqual(t, key, other.stateKey())
+}
+
+// A state signed directly with the client secret (the pre-0.7 scheme) must no
+// longer verify.
+func TestGooglePlugin_parseState_rejectsClientSecretSignature(t *testing.T) {
+	p := &GooglePlugin{clientSecret: "test-client-secret"}
+
+	legacy := &oauthState{
+		OriginalState: "/dashboard",
+		RequestUri:    "test-code",
+		TimeStamp:     time.Now(),
+	}
+	h := hmac.New(sha256.New, []byte(p.clientSecret))
+	h.Write([]byte(legacy.Encode()))
+	legacy.Signature = hex.EncodeToString(h.Sum(nil))
+
+	_, err := p.parseState(legacy.Encode())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid signature")
+
+	// Control: the same state signed with the derived key verifies.
+	_, err = p.parseState(p.newOauthState("test-code", "/dashboard").Encode())
+	require.NoError(t, err)
+}
+
+func TestGooglePlugin_parseState_rejectsOtherSecret(t *testing.T) {
+	signer := &GooglePlugin{clientSecret: "secret-a"}
+	verifier := &GooglePlugin{clientSecret: "secret-b"}
+
+	_, err := verifier.parseState(signer.newOauthState("test-code", "/dashboard").Encode())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid signature")
 }
