@@ -103,6 +103,7 @@ type builder struct {
 	maxMsgSizeBytes int
 	csrfSigningKey  []byte
 	securityHeaders *SecurityHeaders
+	secureCookies   *bool // nil: decide from address and TLS, see WithSecureCookies.
 
 	plugins *Registry
 
@@ -132,6 +133,10 @@ func (b *builder) build() *Server {
 
 		// Map request fields to metadata.
 		runtime.WithMetadata(serverutil.HttpMetadataAnnotator),
+
+		// Record X-Forwarded-Proto and other signs of a proxy, so cookies can be
+		// made Secure behind one.
+		runtime.WithMetadata(serverutil.ForwardedProtoAnnotator),
 
 		// Forward custom HTTP status codes for GRPC responses.
 		runtime.WithForwardResponseOption(statusCodeForwarder),
@@ -163,6 +168,10 @@ func (b *builder) build() *Server {
 		logging.Warn(ctx, config.FormatValidationWarnings(warnings))
 	}
 
+	// Decide once whether cookies are Secure, and tell every request. First in
+	// the list so that plugin injectors can rely on it.
+	b.configInjectors = append([]ConfigInjector{cookieModeInjector(b.resolveCookieMode(ctx))}, b.configInjectors...)
+
 	s := &Server{
 		baseContext: ctx,
 		host:        b.host,
@@ -180,7 +189,7 @@ func (b *builder) build() *Server {
 		fn(s)
 	}
 
-	s.httpMux.Handle("/api/", securityMiddleware(conditionalResponse(http.Handler(gateway)), b.securityHeaders))
+	s.httpMux.Handle("/api/", securityMiddleware(noStoreResponses(conditionalResponse(http.Handler(gateway))), b.securityHeaders))
 	for _, h := range b.handlers {
 		var handler http.Handler
 		if h.jsonHandler != nil {

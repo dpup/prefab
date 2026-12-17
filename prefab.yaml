@@ -29,6 +29,12 @@ server:
 
   # Security headers to set on all responses.
   security:
+    # Cookies are Secure (and use the __Host- name prefix) when `address` is an
+    # https URL or the server terminates TLS, and also (with a startup warning)
+    # for any http `address` that is not localhost. Set this to true behind a
+    # TLS-terminating proxy when `address` is not https, and to false only for
+    # a deployment that is really served over plain http.
+    # secureCookies: true
     xFrameOptions: DENY
     hstsExpiration: 0
     hstsIncludeSubdomains: false

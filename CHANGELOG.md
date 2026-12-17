@@ -70,6 +70,10 @@ finished. More breaking changes will be added to this list before it ships.
   for accounts on the current hash parameters. Accounts still on bcrypt, or on
   other parameters, take a different amount of time until they are rehashed
   (#51).
+- **Breaking: session and CSRF cookies use the `__Host-` prefix on HTTPS deployments.** The identity cookie is now `__Host-pf-id` and the CSRF cookie `__Host-pf-ct` whenever they are `Secure`. Browsers only accept such a cookie from the exact host, over HTTPS, with `Path=/` and no `Domain`, so a sibling subdomain or a plain-http page can no longer plant a session or CSRF token ("cookie tossing"). A secure deployment ignores cookies with the old names, so every user signs in once more after upgrading. The plain names `pf-id` and `pf-ct` remain in use only where cookies are not `Secure` (http://localhost).
+- **Breaking: the `Secure` cookie attribute no longer depends on `address` starting with `https`.** Cookies are `Secure` when `address` is an https URL, when the server terminates TLS itself, or when `server.security.secureCookies` is true. They are not `Secure` only for an http `address` on a loopback host or when `server.security.secureCookies` is false. In any other configuration (an http `address` for a non-loopback host, no TLS, no explicit setting) cookies are `Secure` and a startup warning says so, instead of silently issuing session cookies that travel over plain http; a deployment really served over plain http must set `server.security.secureCookies: false` or browsers will not store its cookies. On a loopback `address`, requests carrying `X-Forwarded-Proto: https` still get `Secure` cookies, and prefab logs a warning when requests to such a server appear to come through a proxy without that header (those cookies are not `Secure`: set `address`).
+- **Auth responses are sent with `Cache-Control: no-store` and `Pragma: no-cache`.** This covers everything under `/api/auth/` and `/api/meta/` (login, logout, identity, assume, the CSRF token endpoint) and the Google callback, including redirects, handler errors and requests rejected before a handler runs (CSRF failures, malformed bodies, unknown paths or methods). Previously responses carrying an identity token, a session cookie or the signed-in user's details could be stored by a shared cache.
+- **Gateway responses that set a cookie are never cacheable.** Any `/api/...` response with a `Set-Cookie` header is forced to `Cache-Control: no-store`, replacing whatever `Cache-Control` the handler set.
 
 ### Added
 
@@ -78,6 +82,9 @@ finished. More breaking changes will be added to this list before it ships.
   `pwdauth.PasswordUpdater` interfaces, and
   `pwdauth.ErrMismatchedHashAndPassword`.
 - `pwdauth/pwdauthtest.PlaintextHasher` for tests and examples.
+- `server.security.secureCookies` config key (`PF__SERVER__SECURITY__SECURE_COOKIES`) and `prefab.WithSecureCookies(bool)` to state explicitly whether cookies are `Secure`: `true` behind a TLS-terminating proxy whose `address` is not https, `false` only for deployments really served over plain http.
+- `auth.IdentityCookieName(ctx)`, `prefab.CSRFCookieName(ctx)` and `serverutil.CookieName(ctx, name)` return the cookie name in use for a request. `serverutil.SecureCookies(ctx)` reports whether cookies for the request must be `Secure`; `serverutil.WithCookieMode` sets it in tests, and `serverutil.CookieModeInjector` is what the server uses per request (it also scopes the once-only warnings to one server).
+- `serverutil.SendNoStore(ctx)` (GRPC handlers) and `serverutil.SetNoStore(w)` (HTTP handlers) mark a response as uncacheable.
 
 ### Changed
 
@@ -95,6 +102,11 @@ finished. More breaking changes will be added to this list before it ships.
   than a concrete bcrypt type. Code that hashes new passwords with
   `DefaultHasher.Generate` now produces Argon2id hashes; use
   `pwdauth.BcryptHasher{}` to keep producing bcrypt.
+- `auth.IdentityTokenCookieName` (`"pf-id"`) is now the base name of the identity cookie, not necessarily the name on the wire. Use `auth.IdentityCookieName(ctx)`.
+
+### Documentation
+
+- `docs/security.md` has a new "Cookies" section: names, when cookies are `Secure`, the `__Host-` prefix, the `SameSite` choices and caching. README, `docs/configuration.md` and the prefab-dev skill are updated to match.
 
 ## [0.6.2] - 2026-12-17
 

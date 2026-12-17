@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/dpup/prefab/errors"
@@ -50,6 +49,7 @@ func (s *impl) AddLoginHandler(provider string, h LoginHandler) {
 }
 
 func (s *impl) Login(ctx context.Context, in *LoginRequest) (*LoginResponse, error) {
+	noStore(ctx)
 	logging.Track(ctx, "auth.provider", in.Provider)
 	logging.Track(ctx, "auth.issueToken", in.IssueToken)
 	logging.Track(ctx, "auth.redirectUri", in.RedirectUri)
@@ -91,6 +91,7 @@ func (s *impl) Login(ctx context.Context, in *LoginRequest) (*LoginResponse, err
 }
 
 func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, error) {
+	noStore(ctx)
 	id, err := identityFromCookie(ctx)
 	if err != nil {
 		// TODO: Should double logout be idempotent?
@@ -103,18 +104,9 @@ func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, 
 	}
 
 	address := serverutil.AddressFromContext(ctx)
-	isSecure := strings.HasPrefix(address, "https")
 
 	// Try to clear the cookie.
-	if err := serverutil.SendCookie(ctx, &http.Cookie{
-		Name:     IdentityTokenCookieName,
-		Value:    "[invalidated]",
-		Path:     "/",
-		Secure:   isSecure,
-		HttpOnly: true,
-		Expires:  time.Now().Add(-24 * time.Hour),
-		SameSite: http.SameSiteLaxMode,
-	}); err != nil {
+	if err := clearIdentityCookie(ctx); err != nil {
 		return nil, err
 	}
 
@@ -145,6 +137,7 @@ func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, 
 }
 
 func (s *impl) Identity(ctx context.Context, in *IdentityRequest) (*IdentityResponse, error) {
+	noStore(ctx)
 	i, err := IdentityFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -163,6 +156,7 @@ func (s *impl) Identity(ctx context.Context, in *IdentityRequest) (*IdentityResp
 }
 
 func (s *impl) AssumeIdentity(ctx context.Context, in *AssumeIdentityRequest) (*AssumeIdentityResponse, error) {
+	noStore(ctx)
 	adminIdentity, err := s.validateDelegationRequest(ctx, in)
 	if err != nil {
 		return nil, err

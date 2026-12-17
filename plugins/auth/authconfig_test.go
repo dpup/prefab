@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -83,7 +84,7 @@ func TestSendIdentityCookie(t *testing.T) {
 
 		// Parse and verify cookie properties
 		cookieStr := setCookieHeaders[0]
-		assert.Contains(t, cookieStr, "pf-id=test-token")
+		assert.True(t, strings.HasPrefix(cookieStr, "pf-id=test-token;"), cookieStr)
 		assert.Contains(t, cookieStr, "Path=/")
 		assert.Contains(t, cookieStr, "HttpOnly")
 		assert.NotContains(t, cookieStr, "Secure") // HTTP address should not set Secure
@@ -105,9 +106,14 @@ func TestSendIdentityCookie(t *testing.T) {
 		require.Len(t, setCookieHeaders, 1)
 
 		cookieStr := setCookieHeaders[0]
-		assert.Contains(t, cookieStr, "pf-id=test-token")
+		// Secure cookies carry the __Host- prefix, which in turn requires
+		// Path=/ and no Domain.
+		assert.True(t, strings.HasPrefix(cookieStr, "__Host-pf-id=test-token;"), cookieStr)
 		assert.Contains(t, cookieStr, "Secure") // HTTPS address should set Secure
 		assert.Contains(t, cookieStr, "HttpOnly")
+		assert.Contains(t, cookieStr, "Path=/;")
+		assert.Contains(t, cookieStr, "SameSite=Lax")
+		assert.NotContains(t, cookieStr, "Domain")
 	})
 
 	t.Run("CookieExpiration", func(t *testing.T) {
