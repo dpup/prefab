@@ -133,6 +133,29 @@ Hand-written role describers must guard the empty subject themselves
 callers, OAuth client-credentials tokens) or an empty owner/scope ID. Grant
 machine identities roles explicitly, e.g. `StaticRole` on `identity.Provider`.
 
+## Identity Delegation
+
+With `auth.WithDelegationEnabled(true)`, the authz plugin decides who may call
+`AssumeIdentity`: the caller needs `auth.DelegationAction` on the synthetic
+resource `auth.DelegationResource` (no object fetcher required, the describer
+gets a `nil` object).
+
+```go
+authz.WithPolicy(authz.Allow, roleSupport, authz.Action(auth.DelegationAction)),
+authz.WithRoleDescriberFn(auth.DelegationResource, describeStaffRoles),
+```
+
+Delegation needs this explicit grant: a wildcard `Allow role "*"` policy does
+**not** grant `auth.assume_identity`, and the `"*"` role describer is not used
+for it (Deny policies still apply). `auth.WithAdminChecker` overrides authz. With
+neither, `AssumeIdentity` returns `FailedPrecondition`.
+
+Only a first-party session can delegate: the caller's identity must come from an
+identity token (bearer JWT or cookie). OAuth access tokens, API keys and
+identities from any other extractor get `PermissionDenied`. Add further
+conditions with `auth.WithDelegationGuard(func(ctx context.Context) error)`
+(or `AuthPlugin.AddDelegationGuard` from a plugin's `Init`); any error denies.
+
 ## Complete Example
 
 ```go

@@ -90,6 +90,15 @@ func WithRedirectAllowlist(origins ...string) AuthOption {
 	}
 }
 
+// WithDelegationGuard adds a guard that every AssumeIdentity call must pass.
+// See DelegationGuard. Guards run in addition to, never instead of, the
+// built-in checks and the admin checker; any error denies the request.
+func WithDelegationGuard(guard DelegationGuard) AuthOption {
+	return func(p *AuthPlugin) {
+		p.AddDelegationGuard(guard)
+	}
+}
+
 // WithIdentityValidator configures a custom validation function that checks if a
 // target identity exists and is valid before allowing delegation. This allows
 // applications to prevent delegation to non-existent or suspended users.
@@ -100,9 +109,10 @@ func WithIdentityValidator(validator IdentityValidator) AuthOption {
 }
 
 // WithAdminChecker configures a custom function to check if an identity has
-// admin privileges for delegation. This is used as a fallback when the authz
-// plugin is not available. If neither authz plugin nor admin checker is
-// configured, all delegation requests will fail.
+// admin privileges for delegation. When set it is used instead of the authz
+// plugin. Without it, the authz plugin (if registered) decides: the caller
+// must be allowed DelegationAction on DelegationResource. If neither authz
+// plugin nor admin checker is configured, all delegation requests will fail.
 func WithAdminChecker(checker AdminChecker) AuthOption {
 	return func(p *AuthPlugin) {
 		p.adminChecker = checker
@@ -176,7 +186,7 @@ type AuthPlugin struct {
 	adminChecker         AdminChecker
 	identityValidator    IdentityValidator
 	redirectAllowlist    []string
-	authorizer           Authorizer // Interface to avoid import cycle
+	delegationGuards     []DelegationGuard
 }
 
 // From prefab.Plugin.
@@ -202,7 +212,9 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	}
 
 	ap.initBlocklist(ctx, r)
-	ap.initDelegation(ctx, r)
+	if err := ap.initDelegation(ctx, r); err != nil {
+		return err
+	}
 	ap.warnOnWeakConfig()
 
 	// Inject delegation config into authService
@@ -212,6 +224,9 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	ap.authService.adminChecker = ap.adminChecker
 	ap.authService.identityValidator = ap.identityValidator
 	ap.authService.redirectAllowlist = ap.redirectAllowlist
+	// Plugins that depend on auth register guards from their own Init, which
+	// runs after this one, so the service reads the list at request time.
+	ap.authService.delegationGuards = func() []DelegationGuard { return ap.delegationGuards }
 
 	return nil
 }
@@ -248,40 +263,52 @@ func (ap *AuthPlugin) initBlocklist(ctx context.Context, r *prefab.Registry) {
 	}
 }
 
-func (ap *AuthPlugin) initDelegation(ctx context.Context, r *prefab.Registry) {
+func (ap *AuthPlugin) initDelegation(ctx context.Context, r *prefab.Registry) error {
 	if !ap.delegationEnabled {
-		return
+		return nil
+	}
+
+	// A custom admin checker takes precedence over the authz plugin.
+	if ap.adminChecker != nil {
+		return nil
 	}
 
 	// Use string key to avoid import cycle - authz plugin registers as "authz"
-	if authzPlugin := r.Get("authz"); authzPlugin != nil {
-		// Type assert to Authorizer interface
-		if authorizer, ok := authzPlugin.(Authorizer); ok {
-			ap.authorizer = authorizer
-			logging.Info(ctx, "auth: authz plugin available for delegation authorization")
-		} else {
-			logging.Warn(ctx, "auth: authz plugin does not implement Authorizer interface")
-		}
+	authzPlugin := r.Get("authz")
+	if authzPlugin == nil {
+		// AssumeIdentity will fail with FailedPrecondition.
+		logging.Warn(ctx, "auth: delegation is enabled but there is no authz plugin and no admin checker "+
+			"(auth.WithAdminChecker); every AssumeIdentity call will be rejected")
+		return nil
 	}
 
-	// If no custom adminChecker was provided but we have an authorizer,
-	// create an adminChecker that wraps the authorizer
-	if ap.adminChecker == nil && ap.authorizer != nil {
-		ap.adminChecker = ap.createAuthorizerWrapper()
+	authorizer, ok := authzPlugin.(Authorizer)
+	if !ok {
+		// Delegation was asked for and cannot be authorized: refuse to start
+		// rather than run with a feature that silently never works.
+		return errors.Codef(codes.FailedPrecondition, "auth: delegation is enabled (auth.delegation.enabled) but the "+
+			"registered authz plugin (%T) does not implement auth.Authorizer; configure auth.WithAdminChecker or "+
+			"use a plugin that implements AuthorizeAction", authzPlugin)
 	}
+	ap.adminChecker = authorizerAdminChecker(authorizer)
+	logging.Info(ctx, "auth: authz plugin available for delegation authorization")
+	return nil
 }
 
-func (ap *AuthPlugin) createAuthorizerWrapper() AdminChecker {
-	return func(ctx context.Context, identity Identity) (bool, error) {
-		params := AuthorizeParams{
+// authorizerAdminChecker returns an AdminChecker that asks the authorizer
+// whether the caller may perform DelegationAction. Only a nil error is
+// "allowed": PermissionDenied is a clean denial and anything else (including
+// Unauthenticated and configuration errors) is returned as an error.
+func authorizerAdminChecker(authorizer Authorizer) AdminChecker {
+	return func(ctx context.Context, _ Identity) (bool, error) {
+		err := authorizer.AuthorizeAction(ctx, AuthorizeParams{
 			ObjectKey:     DelegationResource,
 			ObjectID:      nil,
 			Scope:         "",
 			Action:        DelegationAction,
 			DefaultEffect: 0, // Deny
 			Info:          "AssumeIdentity",
-		}
-		err := ap.authorizer.Authorize(ctx, params)
+		})
 		if err != nil {
 			// Check if it's a permission denied error
 			if errors.Code(err) == codes.PermissionDenied {
@@ -319,6 +346,17 @@ func (ap *AuthPlugin) AddLoginHandler(provider string, h LoginHandler) {
 // return ErrNotFound if no identity is observed.
 func (ap *AuthPlugin) AddIdentityExtractor(provider IdentityExtractor) {
 	ap.identityExtractors = append(ap.identityExtractors, provider)
+}
+
+// AddDelegationGuard can be called by other plugins (from Init) to register a
+// check that every AssumeIdentity call must pass. A plugin that adds an
+// identity extractor for credentials that carry less than the user's full
+// authority (scoped tokens, API keys) should register a guard that rejects
+// requests authenticated that way. See DelegationGuard.
+func (ap *AuthPlugin) AddDelegationGuard(guard DelegationGuard) {
+	if guard != nil {
+		ap.delegationGuards = append(ap.delegationGuards, guard)
+	}
 }
 
 // PrependIdentityExtractor inserts an extractor at the front of the chain,

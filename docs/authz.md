@@ -643,7 +643,7 @@ authz.WithPolicy(authz.Deny, roleSuspended, authz.Action("*"))
 
 An RPC whose action has no action-specific policy is still authorized when a wildcard `Allow` policy exists. Otherwise the call fails with an `Internal` configuration error ("no policies configured"), whatever the method's `default_effect`. A wildcard `Deny` alone does not count as configuring an action: `Deny suspended "*"` is a blocklist, and must not turn a mistyped or forgotten action on a `default_effect: allow` method into an open endpoint.
 
-> **Upgrading from 0.6.x:** wildcard policies were documented but never evaluated before v0.7.0. `Deny "*"` policies now take effect, and `Allow "*"` roles now gain access to every annotated action. Review any `"*"` policies you have.
+> **Upgrading from 0.6.x:** wildcard policies were documented but never evaluated before v0.7.0. `Deny "*"` policies now take effect, and `Allow "*"` roles now gain access to every annotated action. Review any `"*"` policies you have. The one exception is [identity delegation](#identity-delegation-assumeidentity): `auth.assume_identity` is never granted by a wildcard `Allow`.
 
 Use wildcards in object fetchers and role describers for default handling:
 
@@ -654,6 +654,31 @@ authz.WithRoleDescriber("*", func(ctx context.Context, identity auth.Identity, o
     return []authz.Role{authz.RoleUser}, nil
 })
 ```
+
+## Identity Delegation (AssumeIdentity)
+
+When the auth plugin runs with delegation enabled (`auth.WithDelegationEnabled(true)` or `auth.delegation.enabled`), the authz plugin decides who may call `AssumeIdentity`. The caller must be allowed the action `auth.DelegationAction` (`"auth.assume_identity"`) on the synthetic resource `auth.DelegationResource` (`"auth:delegation"`):
+
+```go
+authz.Plugin(
+    authz.WithPolicy(authz.Allow, roleSupport, authz.Action(auth.DelegationAction)),
+    authz.WithRoleDescriberFn(auth.DelegationResource,
+        func(ctx context.Context, id auth.Identity, _ any, _ authz.Scope) ([]authz.Role, error) {
+            if isSupportStaff(ctx, id) {
+                return []authz.Role{roleSupport}, nil
+            }
+            return nil, nil
+        }),
+)
+```
+
+- No object fetcher is needed: the resource is synthetic, and the describer receives a `nil` object (unless you register a fetcher for exactly `auth.DelegationResource`).
+- **Delegation must be granted explicitly.** Only an `Allow` policy that names `auth.DelegationAction` grants it, and only a role describer registered for exactly `auth.DelegationResource` is consulted. A wildcard policy (`Allow role "*"`) does **not** grant delegation and the `"*"` describer is not used: "may do anything in their workspace" must not become "may impersonate anyone". `Deny` policies, wildcard or action-specific, still apply, and the default effect is always deny.
+- Everyone else gets `PermissionDenied`. A missing policy or describer is an `Internal` configuration error, never an allow.
+- `auth.WithAdminChecker` takes precedence over authz when both are present. With neither, `AssumeIdentity` returns `FailedPrecondition`.
+- Delegated identities cannot assume further identities, the caller must be a user identity with a subject, provider and session (machine identities cannot delegate), and the target subject and provider must be non-empty.
+- **Only a first-party session can delegate.** The caller's identity must come from an identity token this server issued, sent as a bearer JWT or in the identity cookie. Identities produced by any other identity extractor (OAuth access tokens, API keys, custom extractors) get `PermissionDenied`, whatever the policy or admin checker says: those credentials are usually narrower than a session (scoped, per client), and `AssumeIdentity` would exchange them for an unrestricted identity token.
+- Plugins and applications can add further conditions with `auth.WithDelegationGuard(func(ctx context.Context) error)` or `AuthPlugin.AddDelegationGuard` (from a plugin's `Init`). Every guard must return `nil`; any error denies. Guards can only deny. The OAuth plugin registers one that rejects every request authenticated with an OAuth access token.
 
 ## Builder Pattern
 

@@ -370,22 +370,52 @@ type AuthorizeParams struct {
 // Authorize takes the configuration and verifies that the caller is authorized
 // to perform the action on the object.
 func (ap *AuthzPlugin) Authorize(ctx context.Context, cfg AuthorizeParams) error {
-	if !ap.actionConfigured(cfg.Action) {
-		return errors.Codef(codes.Internal, "authz error: no policies configured for '%s' on %s", cfg.Action, cfg.Info)
+	if err := ap.checkPoliciesExist(cfg); err != nil {
+		return err
 	}
 	fetcher := ap.fetcherForKey(cfg.ObjectKey)
 	if fetcher == nil {
 		return errors.Codef(codes.Internal, "authz error: no object fetcher for key '%s' on %s", cfg.ObjectKey, cfg.Info)
 	}
+	return ap.authorize(ctx, cfg, fetcher)
+}
+
+func (ap *AuthzPlugin) checkPoliciesExist(cfg AuthorizeParams) error {
+	if !ap.actionConfigured(cfg.Action) {
+		return errors.Codef(codes.Internal, "authz error: no policies configured for '%s' on %s", cfg.Action, cfg.Info)
+	}
+	return nil
+}
+
+// authorize runs the authorization decision. A nil fetcher means there is no
+// object to fetch and the role describer is called with a nil object.
+func (ap *AuthzPlugin) authorize(ctx context.Context, cfg AuthorizeParams, fetcher ObjectFetcher) error {
 	describer := ap.describerForKey(cfg.ObjectKey)
+	if requiresExplicitGrant(cfg.Action) {
+		// No "*" fallback: a catch-all describer answers "what is this caller's
+		// role on that object", which says nothing about who may impersonate
+		// arbitrary users. Without an object, a describer that grants a role to
+		// "admins of some workspace" would grant it globally.
+		describer = ap.roleDescribers[cfg.ObjectKey]
+		if describer == nil {
+			return errors.Codef(codes.Internal, "authz error: no role describer registered for exactly '%s' "+
+				"(required for action '%s'; the \"*\" describer is not used) on %s", cfg.ObjectKey, cfg.Action, cfg.Info)
+		}
+		// Only an explicit Allow grants the action.
+		cfg.DefaultEffect = Deny
+	}
 	if describer == nil {
 		return errors.Codef(codes.Internal, "authz error: no role describer for key '%s' on %s", cfg.ObjectKey, cfg.Info)
 	}
 
 	// Fetch the object that the action is being performed on.
-	object, err := fetcher.FetchObject(ctx, cfg.ObjectID)
-	if err != nil {
-		return err
+	var object any
+	if fetcher != nil {
+		var err error
+		object, err = fetcher.FetchObject(ctx, cfg.ObjectID)
+		if err != nil {
+			return err
+		}
 	}
 
 	defaultError := ErrPermissionDenied
@@ -449,9 +479,15 @@ func (ap *AuthzPlugin) Authorize(ctx context.Context, cfg AuthorizeParams) error
 // every action, so treating it as configuration for every action would turn a
 // mistyped or forgotten action on a default_effect=allow method from a
 // configuration error into an open endpoint.
+//
+// Actions that require an explicit grant (see requiresExplicitGrant) are only
+// configured by a policy that names them.
 func (ap *AuthzPlugin) actionConfigured(action Action) bool {
 	if ap.policies[action] != nil {
 		return true
+	}
+	if requiresExplicitGrant(action) {
+		return false
 	}
 	for _, effect := range ap.policies[ActionWildcard] {
 		if effect == Allow {
@@ -459,6 +495,18 @@ func (ap *AuthzPlugin) actionConfigured(action Action) bool {
 		}
 	}
 	return false
+}
+
+// requiresExplicitGrant reports whether the action can only be granted by an
+// Allow policy that names it, with roles from a describer registered for
+// exactly the resource being checked.
+//
+// This is the case for auth.DelegationAction: being allowed to assume any
+// user's identity is strictly more than "may do everything this application
+// defines", so neither `Allow role "*"` nor the "*" role describer grants it.
+// Deny policies, wildcard or not, still apply.
+func requiresExplicitGrant(action Action) bool {
+	return action == Action(auth.DelegationAction)
 }
 
 // handleAllowed processes an allowed authorization decision.
@@ -544,6 +592,10 @@ func buildDenialExplanation(action Action, roles []Role, evaluated []PolicyEvalu
 //   - Policy: blocked-user → Deny write
 //   - Result: Deny (explicit deny wins)
 //
+// One action is excluded from wildcard Allow policies: auth.DelegationAction
+// ("auth.assume_identity") is only granted by an Allow policy that names it.
+// Wildcard Deny policies still apply to it.
+//
 // Returns the final effect and a list of evaluated policies for debugging/auditing.
 func (ap *AuthzPlugin) DetermineEffect(action Action, roles []Role, defaultEffect Effect) (Effect, []PolicyEvaluation) {
 	if len(roles) == 0 {
@@ -559,11 +611,17 @@ func (ap *AuthzPlugin) DetermineEffect(action Action, roles []Role, defaultEffec
 		actions = append(actions, ActionWildcard)
 	}
 
+	explicitOnly := requiresExplicitGrant(action)
+
 	for _, role := range roles {
 		inheritedRoles := ap.RoleHierarchy(role)
 		for _, r := range inheritedRoles {
 			for _, a := range actions {
 				if roleEffect, ok := ap.policies[a][r]; ok {
+					if explicitOnly && a == ActionWildcard && roleEffect == Allow {
+						// A wildcard Allow does not grant this action.
+						continue
+					}
 					effects = append(effects, roleEffect)
 					evaluated = append(evaluated, PolicyEvaluation{Role: r, Effect: roleEffect, Action: a})
 				}

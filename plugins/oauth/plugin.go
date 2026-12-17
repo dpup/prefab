@@ -328,6 +328,15 @@ func (p *OAuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	// OAuth token cannot silently fall back to cookie-based authentication.
 	authPlugin.PrependIdentityExtractor(p.extractIdentityFromOAuthToken)
 
+	// An OAuth access token is scoped to a client; it must never be exchanged
+	// for an unrestricted identity token via AssumeIdentity.
+	authPlugin.AddDelegationGuard(func(ctx context.Context) error {
+		if _, err := p.extractIdentityFromOAuthToken(ctx); !errors.Is(err, auth.ErrNotFound) {
+			return errors.NewC("oauth: access tokens cannot be used to assume identities", codes.PermissionDenied)
+		}
+		return nil
+	})
+
 	if p.usingMemoryTokenStore {
 		log.Println("⚠️  WARNING: OAuth token store is in-memory. Tokens are lost " +
 			"on restart and are not shared across instances. Configure a persistent " +
