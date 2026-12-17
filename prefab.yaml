@@ -73,6 +73,12 @@ email:
 auth:
   # Signing key for identity tokens.
   signingKey: helloworld
+  # Origins that a login or logout `redirect_uri` may point at, in addition to
+  # paths on this server and the server's own address. Needed when the frontend
+  # is served from a different origin than the API.
+  # redirectAllowlist:
+  #   - https://app.example.com
+
   # How long identity tokens should be valid for.
   expiration: 720h
 

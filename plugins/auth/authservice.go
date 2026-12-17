@@ -36,6 +36,10 @@ type impl struct {
 	delegationExpiration time.Duration
 	adminChecker         AdminChecker
 	identityValidator    IdentityValidator
+
+	// Origins, in addition to the server's own address, that redirect_uri may
+	// point at (injected from AuthPlugin).
+	redirectAllowlist []string
 }
 
 func (s *impl) AddLoginHandler(provider string, h LoginHandler) {
@@ -55,7 +59,12 @@ func (s *impl) Login(ctx context.Context, in *LoginRequest) (*LoginResponse, err
 		return nil, errors.NewC("auth: `issue_token` not compatible with `redirect_uri`", codes.InvalidArgument)
 	}
 
-	// TODO: Verify redirect_uri is a path or has a valid host.
+	// The redirect target is client-controlled. Providers append credentials to
+	// it and it ends up in a Location header, so reject anything that is not a
+	// local path or an allowed origin before any provider sees it.
+	if err := ValidateRedirectURI(in.RedirectUri, serverutil.AddressFromContext(ctx), s.redirectAllowlist); err != nil {
+		return nil, err
+	}
 
 	if h, ok := s.handlers[in.Provider]; ok {
 		resp, err := h(ctx, in)
@@ -109,7 +118,14 @@ func (s *impl) Logout(ctx context.Context, in *LogoutRequest) (*LogoutResponse, 
 		return nil, err
 	}
 
+	// A disallowed redirect target must not stop the logout itself: the session
+	// is already invalidated above. Ignore it and fall back to the server
+	// address.
 	r := in.RedirectUri
+	if err := ValidateRedirectURI(r, address, s.redirectAllowlist); err != nil {
+		logging.Infow(ctx, "auth: ignoring disallowed logout redirect_uri", "redirectUri", r)
+		r = ""
+	}
 	if r == "" {
 		r = address
 	}

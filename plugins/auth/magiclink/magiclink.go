@@ -33,7 +33,7 @@ package magiclink
 
 import (
 	"context"
-	"strings"
+	"net/url"
 	"time"
 
 	"github.com/dpup/prefab"
@@ -162,15 +162,9 @@ func (p *MagicLinkPlugin) handleEmail(ctx context.Context, email string, redirec
 		return nil, err
 	}
 
-	var url string
-	switch {
-	case strings.Contains(redirectUri, "?"):
-		url = redirectUri + "&token=" + token
-	case redirectUri != "":
-		url = redirectUri + "?token=" + token
-	default:
-		address := serverutil.AddressFromContext(ctx)
-		url = address + "/api/auth/login?provider=magiclink&creds[token]=" + token
+	link, err := magicLinkURL(serverutil.AddressFromContext(ctx), redirectUri, token)
+	if err != nil {
+		return nil, err
 	}
 
 	subject, err := p.renderer.Render(ctx, "auth_magiclink_subject", nil)
@@ -178,7 +172,7 @@ func (p *MagicLinkPlugin) handleEmail(ctx context.Context, email string, redirec
 		return nil, err
 	}
 	body, err := p.renderer.Render(ctx, "auth_magiclink", map[string]interface{}{
-		"MagicLink":  url,
+		"MagicLink":  link,
 		"Expiration": p.tokenExpiration,
 	})
 	if err != nil {
@@ -196,6 +190,33 @@ func (p *MagicLinkPlugin) handleEmail(ctx context.Context, email string, redirec
 	return &auth.LoginResponse{
 		Issued: false,
 	}, nil
+}
+
+// magicLinkURL builds the link that is emailed to the user.
+//
+// With no redirectUri the link points at the login endpoint, which exchanges
+// the token directly. Otherwise the token is added to the redirect target as a
+// `token` query parameter. The target has already been validated by the auth
+// service; it is resolved against address so the emailed link is always
+// absolute, and the token is added to the query properly so that it cannot end
+// up inside a fragment.
+func magicLinkURL(address, redirectUri, token string) (string, error) {
+	if redirectUri == "" {
+		return address + "/api/auth/login?provider=magiclink&creds[token]=" + token, nil
+	}
+	base, err := url.Parse(address)
+	if err != nil {
+		return "", errors.Codef(codes.Internal, "magiclink: invalid server address: %v", err)
+	}
+	target, err := url.Parse(redirectUri)
+	if err != nil {
+		return "", errors.NewC("magiclink: invalid redirect_uri", codes.InvalidArgument)
+	}
+	u := base.ResolveReference(target)
+	q := u.Query()
+	q.Set("token", token)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 func (p *MagicLinkPlugin) handleToken(ctx context.Context, token string, issueToken bool, redirectUri string) (*auth.LoginResponse, error) {
