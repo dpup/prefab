@@ -19,6 +19,10 @@ Configuration is **process-global** and loaded eagerly. Sources are applied in t
 5. **Additional config files** - Loaded via `LoadConfigFile()` before creating server
 6. **Functional options** - Options like `WithPort(8080)` applied during server construction
 
+Sources 4 and 5 are loaded after the environment and therefore override it. Call
+`LoadConfigEnv()` after them if environment variables should win; see
+[Keeping the environment above your own config files](#keeping-the-environment-above-your-own-config-files).
+
 **Important**: Call `LoadConfigDefaults()` and `LoadConfigFile()` **before** creating the server:
 
 ```go
@@ -140,6 +144,81 @@ myapp:
 - Code: `ConfigInt("myapp.maxRetries")`
 
 This way the YAML structure matches the environment variable structure.
+
+### Lists
+
+An environment variable holds one string. For a key that is registered with
+the type `[]string`, Prefab splits the value on commas, trims spaces around
+each item and drops empty items:
+
+```bash
+export PF__SERVER__SECURITY__CORS_ORIGINS="https://app.example.com,https://admin.example.com"
+export PF__SERVER__INCOMING_HEADERS="x-tenant, x-request-id"
+export PF__AUTH__REDIRECT_ALLOWLIST="https://app.example.com"
+```
+
+```go
+prefab.ConfigStrings("server.security.corsOrigins")
+// []string{"https://app.example.com", "https://admin.example.com"}
+```
+
+- The environment value replaces the whole list from `prefab.yaml`; lists are
+  not merged. An empty value (`PF__SERVER__SECURITY__CORS_ORIGINS=""`) gives an
+  empty list.
+- Only keys registered as `[]string` are split. Every other value, including
+  secrets and keys that are not registered, is kept as one string, so a comma
+  in `PF__AUTH__SIGNING_KEY` is safe.
+- An item cannot contain a comma. Use a YAML file for such values.
+- List keys built into Prefab and its plugins: `server.incomingHeaders`,
+  `server.security.corsOrigins`, `server.security.corsAllowMethods`,
+  `server.security.corsAllowHeaders`, `server.security.corsExposeHeaders`,
+  `auth.redirectAllowlist`, `templates.dirs`, `upload.validTypes`.
+
+To get the same behavior for your own list settings, register the key with its
+type in an `init()` function (or otherwise before the first read):
+
+```go
+func init() {
+    prefab.RegisterConfigKey(prefab.ConfigKeyInfo{
+        Key:         "myapp.allowedHosts",
+        Description: "Hosts the app may call",
+        Type:        "[]string",
+    })
+}
+
+// PF__MYAPP__ALLOWED_HOSTS="a.example.com,b.example.com"
+hosts := prefab.ConfigStrings("myapp.allowedHosts")
+```
+
+Without the registration `ConfigStrings` returns an empty list for a value that
+came from the environment, because the value is a single string. The type is
+matched without regard to case, and a deprecated alias of a list key
+(`prefab.RegisterDeprecatedKey`) is split like the key it replaces.
+
+One edge case: if a source loaded after the environment sets a list key to a
+*string* that is character-for-character the same as the environment value,
+Prefab cannot tell the two apart and splits it. Write lists as YAML lists in
+files.
+
+### Keeping the environment above your own config files
+
+The environment is read once, when the program starts. Anything loaded
+afterwards with `prefab.LoadConfigFile` or `prefab.LoadConfigDefaults`
+overrides it. If environment variables should override your application's
+config file, load the environment again with `prefab.LoadConfigEnv`:
+
+```go
+prefab.LoadConfigFile("./app.yaml")
+prefab.LoadConfigEnv() // PF__ variables now override app.yaml
+s := prefab.New()
+```
+
+Use `prefab.LoadConfigEnv` rather than loading koanf's `env.Provider` into
+`prefab.Config` yourself. The plain provider stores every value as a single
+string, so list keys such as `server.security.corsOrigins` read as empty lists
+afterwards. Prefab repairs that when the server is built (`prefab.New`) and
+whenever a config key is registered, but code that reads the list in between
+(a plugin constructor, for example) sees an empty list.
 
 ### Example
 

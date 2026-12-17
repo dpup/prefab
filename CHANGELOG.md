@@ -151,6 +151,14 @@ finished. More breaking changes will be added to this list before it ships.
 - `prefab.HSTSDisabled`, `prefab.DefaultHSTSExpiration`,
   `prefab.XFramesOptionsDefault`, `prefab.ErrBadXFrameOptions`,
   `prefab.ErrHSTSPreloadSubdomains`, `prefab.ErrHSTSExpirationTooShort`.
+- `prefab.LoadConfigEnv()` reloads `PF__` environment variables on top of the
+  current configuration, so that an application can keep the environment
+  above files loaded with `LoadConfigFile`.
+- List-valued config keys can be set from environment variables. For keys
+  registered with type `[]string` (for example `server.security.corsOrigins`,
+  `server.incomingHeaders`, `auth.redirectAllowlist`) the value is split on
+  commas: `PF__AUTH__REDIRECT_ALLOWLIST="https://a.example.com,https://b.example.com"`.
+  Values of other keys are never split.
 
 ### Changed
 
@@ -195,6 +203,8 @@ finished. More breaking changes will be added to this list before it ships.
   `xFramesOptions` had any effect.
 - `SecurityHeaders.Apply` returned an HSTS preload error only on the first
   call and then served responses without the header.
+- Setting a list key from a `PF__` environment variable silently produced an
+  empty list (and discarded the list from `prefab.yaml`).
 
 ### Documentation
 
@@ -211,6 +221,9 @@ finished. More breaking changes will be added to this list before it ships.
   exchange only applies to TLS 1.3 connections. Corrected config key and field
   names (`corsAllowMethods`, `corsAllowHeaders`, `XFramesOptions`,
   `HSTSExpiration`).
+- docs/configuration.md: lists in environment variables, how to register an
+  application's own list keys, and how to keep the environment above
+  application config files with `LoadConfigEnv`.
 
 ## [0.6.2] - 2026-12-17
 

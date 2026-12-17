@@ -53,6 +53,10 @@ func New(opts ...ServerOption) *Server {
 	// init() functions have completed and registered their config keys.
 	config.EnsureDefaultsLoaded(Config)
 
+	// Split list values that came from the environment, in case the
+	// application reloaded the environment itself. See LoadConfigEnv.
+	applyEnvLists()
+
 	// Validate configuration before building the server
 	if errors := ValidateConfig(); len(errors) > 0 {
 		panic(FormatValidationErrors(errors))
