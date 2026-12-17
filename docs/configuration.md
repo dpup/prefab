@@ -169,6 +169,21 @@ s := prefab.New(
 )
 ```
 
+`prefab.WithListener(ln)` serves on a `net.Listener` that you have already
+opened, instead of binding `server.host`:`server.port` (both are then ignored
+and taken from the listener). The gateway's loopback connection and SSE
+streams dial the listener's address, so use a TCP or Unix socket listener. It
+is meant for socket activation and for tests, which can bind `127.0.0.1:0` and
+keep the port from the moment it is allocated:
+
+```go
+ln, err := net.Listen("tcp", "127.0.0.1:0")
+if err != nil {
+    return err
+}
+s := prefab.New(prefab.WithListener(ln)) // the server closes ln when Start returns
+```
+
 Functional options override all other configuration sources and are useful for:
 - Programmatic configuration
 - Testing scenarios

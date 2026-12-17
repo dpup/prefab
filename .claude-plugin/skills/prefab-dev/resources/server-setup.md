@@ -36,6 +36,7 @@ func main() {
 Common server options:
 
 - `prefab.WithPort(port)` - Set the server port
+- `prefab.WithListener(ln)` - Serve on a `net.Listener` you opened (tests, socket activation); host and port are then taken from it
 - `prefab.WithHTTPHandler(path, handler)` - Add custom HTTP handler
 - `prefab.WithStaticFiles(prefix, dir)` - Serve static files
 - `prefab.WithPlugin(plugin)` - Add a plugin
@@ -58,6 +59,28 @@ s.RegisterService(
 The server handles shutdown signals automatically. `s.Start()` blocks until:
 - SIGINT or SIGTERM is received
 - An unrecoverable error occurs
+
+## Serving on Your Own Listener
+
+`prefab.WithListener` makes the server serve on a listener that is already
+open instead of binding `server.host`:`server.port`. The gateway's loopback
+connection and SSE streams dial the listener's address, so it must be a TCP or
+Unix socket listener (not an in-memory one). Use it in tests to bind port 0
+without a window in which another process can take the port:
+
+```go
+ln, err := net.Listen("tcp", "127.0.0.1:0")
+if err != nil {
+    t.Fatal(err)
+}
+s := prefab.New(prefab.WithListener(ln))
+errc := make(chan error, 1)
+go func() { errc <- s.Start() }() // Start only returns early on failure
+// Connections to ln.Addr() queue until the server accepts them; poll an HTTP
+// endpoint for readiness and fail the test if errc yields an error.
+```
+
+The server closes the listener when `Start` returns.
 
 ## Multiple Services
 

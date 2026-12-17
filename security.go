@@ -21,6 +21,9 @@ const (
 	XFramesOptionsSameOrigin XFramesOptions = "SAMEORIGIN"
 )
 
+// HSTS preload lists require a max-age of at least one year.
+const minHSTSPreloadExpiration = time.Hour * 24 * 365
+
 var (
 	// HSTS requires a minimum expiration of 1 year for preload.
 	ErrBadHSTSExpiration = errors.NewC("prefab: HSTS preload requires expiration of at least 1 year", codes.FailedPrecondition)
@@ -68,6 +71,26 @@ type SecurityHeaders struct {
 	allowedOrigins   map[string]bool
 	corsWildcard     bool       // CORSOrigins contains "*": emit a literal ACAO: *.
 	mu               sync.Mutex // Protects precomputed fields.
+}
+
+// Validate reports configuration that prefab refuses to serve, such as a
+// wildcard CORS origin combined with credentials (ErrCORSWildcardCredentials) or
+// HSTS preload with a short expiration (ErrBadHSTSExpiration). prefab.New calls
+// it and panics on error, so that a bad policy stops the server from starting
+// instead of failing every request.
+func (s *SecurityHeaders) Validate() error {
+	if s == nil {
+		return nil
+	}
+	if s.HSTSPreload && s.HSTSExpiration > 0 && s.HSTSExpiration < minHSTSPreloadExpiration {
+		return errors.Mark(ErrBadHSTSExpiration, 0)
+	}
+	for _, origin := range s.CORSOrigins {
+		if origin == "*" && s.CORSAllowCredentials {
+			return errors.Mark(ErrCORSWildcardCredentials, 0)
+		}
+	}
+	return nil
 }
 
 // Apply the security headers to the given response.
@@ -153,7 +176,7 @@ func (s *SecurityHeaders) computeHSTSHeaders() error {
 		h += "; includeSubDomains"
 	}
 	if s.HSTSPreload {
-		if s.HSTSExpiration < time.Hour*24*365 {
+		if s.HSTSExpiration < minHSTSPreloadExpiration {
 			return errors.Mark(ErrBadHSTSExpiration, 0)
 		}
 		h += "; preload"
