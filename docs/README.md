@@ -68,7 +68,7 @@ func main() {
 
 ## What You'll Need
 
-1. Go 1.25 or later
+1. Go 1.26 or later
 2. Protocol Buffers compiler (protoc)
 3. gRPC Gateway protoc plugins
 

@@ -240,7 +240,7 @@ find proto -name '*.proto' | entr -r make run
 ### Docker Build
 
 ```dockerfile
-FROM golang:1.21 AS builder
+FROM golang:1.26 AS builder
 WORKDIR /app
 COPY go.* ./
 RUN go mod download

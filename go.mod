@@ -1,6 +1,6 @@
 module github.com/dpup/prefab
 
-go 1.25.8
+go 1.26.12
 
 tool (
 	github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway
