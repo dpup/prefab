@@ -81,19 +81,47 @@ service MyService {
 
 ## Interceptors
 
-Add gRPC interceptors:
+Add gRPC interceptors as a unary/stream pair, so that streaming methods (and
+the SSE endpoints backed by them) are covered too:
 
 ```go
 s := prefab.New(
-    prefab.WithGRPCInterceptor(loggingInterceptor),
-    prefab.WithGRPCInterceptor(metricsInterceptor),
+    prefab.WithGRPCInterceptors(auditUnary, auditStream),
 )
 
-func loggingInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+func auditUnary(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
     log.Printf("Method: %s", info.FullMethod)
     return handler(ctx, req)
 }
+
+func auditStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+    log.Printf("Method: %s", info.FullMethod)
+    return handler(srv, ss) // ss.Context() carries identity, config and the logger
+}
 ```
+
+Other forms:
+
+```go
+prefab.WithGRPCStreamInterceptor(streamOnlyInterceptor)
+// Deliberately unary-only: say so explicitly.
+prefab.WithGRPCInterceptors(etagInterceptor, prefab.StreamPassthrough)
+// Unary only. Does NOT run for streaming RPCs; if streaming methods exist the
+// server logs a startup warning naming the interceptor (and its plugin) and
+// the streaming methods it does not cover.
+prefab.WithGRPCInterceptor(unaryOnlyInterceptor)
+```
+
+A panic in a handler or interceptor is recovered: the client receives
+`Internal` "internal server error" (gRPC, Gateway and SSE alike) and the panic
+value and stack are written to the server log only.
+
+A method registered from a hand-written `grpc.ServiceDesc` (no proto
+descriptor) has no method options: CSRF runs in `auto` mode and authz treats
+it as unannotated.
+
+The built-in chain (config/identity injection, logging and panic recovery,
+CSRF) runs for unary and streaming RPCs alike, before these.
 
 ## HTTP Middleware
 

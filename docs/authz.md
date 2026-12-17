@@ -655,6 +655,25 @@ authz.WithRoleDescriber("*", func(ctx context.Context, identity auth.Identity, o
 })
 ```
 
+## Streaming RPCs
+
+Annotations are enforced on streaming methods exactly as on unary ones. The stream handler does not start until the caller has been authorized:
+
+| Method | When it is authorized |
+|---|---|
+| Request type has no `(prefab.authz.id)` / `(prefab.authz.scope)` field | When the stream is opened, before any message |
+| Server-streaming, request has an id/scope field | On the request message, before the handler receives it |
+| Client-streaming or bidirectional, request has an id/scope field | On the **first** message, which the authz plugin receives before starting the handler; then on **every later message** before the handler receives it |
+
+For client-streaming and bidirectional methods:
+
+- The handler is not started until the client has sent a first message and it has been authorized. A handler that wants to send before receiving anything must use a request type without id/scope fields.
+- If the client closes the stream without sending a message, the call fails with `InvalidArgument`: there is nothing to authorize.
+- A later message that names the same object and scope as the previous one is not re-evaluated. A message that names a different object or scope is authorized in its own right; if it is denied, the handler's `Recv` returns the error and the message is not delivered.
+- **Header then chunks.** A message after the first that leaves the id field unset and the scope empty names no object of its own. It is treated as continuing the object that was last authorized on the stream and is delivered without a new decision. This supports uploads where the first message names the object and later messages carry only data. The first message never gets this treatment, and a later message that sets either field is authorized as above. Your handler must give such a message the same meaning: it belongs to the last object named on the stream, never to "no object" or "all objects".
+
+Server-Sent Events endpoints are backed by streaming methods and forward the caller's credentials, so the same annotations protect them.
+
 ## Identity Delegation (AssumeIdentity)
 
 When the auth plugin runs with delegation enabled (`auth.WithDelegationEnabled(true)` or `auth.delegation.enabled`), the authz plugin decides who may call `AssumeIdentity`. The caller must be allowed the action `auth.DelegationAction` (`"auth.assume_identity"`) on the synthetic resource `auth.DelegationResource` (`"auth:delegation"`):

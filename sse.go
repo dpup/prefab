@@ -10,8 +10,10 @@ import (
 
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/logging"
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -139,12 +141,6 @@ func createSSEHandler[T proto.Message](pattern *pathPattern, starter SSEStreamSt
 			}
 		}
 
-		// Set SSE headers
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
-
 		// Check if the ResponseWriter supports flushing
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -160,17 +156,58 @@ func createSSEHandler[T proto.Message](pattern *pathPattern, starter SSEStreamSt
 		// Use the shared gRPC client connection
 		cc := s.sseClientConn
 
-		// Start the gRPC stream
+		// Start the gRPC stream. The request context already carries, as outgoing
+		// gRPC metadata, exactly what the gateway forwards for an /api/ request
+		// (see httpContextMiddleware, which annotates it with the gateway's own
+		// header matcher and metadata annotators). A stream started with ctx is
+		// therefore authenticated and authorized as the caller of the SSE
+		// endpoint.
 		stream, err := starter(ctx, params, cc)
 		if err != nil {
 			logging.Errorw(ctx, "sse: failed to start stream", "error", err)
-			http.Error(w, fmt.Sprintf("Failed to start stream: %v", err), http.StatusInternalServerError)
+			status, msg := sseErrorResponse(err)
+			http.Error(w, msg, status)
 			return
 		}
 
 		logging.Infow(ctx, "sse: client connected", "path", r.URL.Path, "params", params)
 		streamMessages(ctx, stream, r, w, flusher)
 	})
+}
+
+// sseErrorResponse maps an error from the gRPC stream to the HTTP status and
+// the text that may be shown to the client of an SSE endpoint.
+//
+// Only user-presentable text is returned. An error that crossed the internal
+// gRPC connection carries the status the server produced, whose message is the
+// error's user-presentable message, the same text the gateway returns for a
+// unary call. For server-side failure codes, and for errors that are not gRPC
+// statuses at all (for example a connection error naming an internal address),
+// a generic message is returned instead; the detail is in the server log. The
+// text is a single line so it cannot inject SSE fields.
+func sseErrorResponse(err error) (int, string) {
+	code := codes.Unknown
+	msg := ""
+	var perr *errors.Error
+	if errors.As(err, &perr) {
+		code = perr.Code()
+		msg = perr.UserPresentableMessage()
+	} else if st, ok := status.FromError(err); ok {
+		code = st.Code()
+		msg = st.Message()
+	}
+	httpStatus := runtime.HTTPStatusFromCode(code)
+
+	switch code {
+	case codes.OK, codes.Unknown, codes.Internal, codes.Unavailable, codes.DataLoss,
+		codes.DeadlineExceeded, codes.Canceled, codes.Unimplemented:
+		msg = ""
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if msg == "" {
+		msg = http.StatusText(httpStatus)
+	}
+	return httpStatus, msg
 }
 
 func streamMessages[T proto.Message](ctx context.Context, stream ClientStream[T], r *http.Request, w http.ResponseWriter, flusher http.Flusher) {
@@ -180,17 +217,43 @@ func streamMessages[T proto.Message](ctx context.Context, stream ClientStream[T]
 		UseProtoNames:   false,
 	}
 
+	// The SSE response is committed when the first message arrives. Until then
+	// an error from the stream (typically the caller being rejected by an
+	// interceptor) is reported as a regular HTTP error with a matching status.
+	started := false
+	start := func() {
+		if started {
+			return
+		}
+		started = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
+	}
+
 	for {
 		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			// Stream completed normally
 			logging.Infow(ctx, "sse: stream completed", "path", r.URL.Path)
+			if !started {
+				// An empty stream is still a valid (empty) event stream.
+				start()
+				w.WriteHeader(http.StatusOK)
+				flusher.Flush()
+			}
 			return
 		}
 		if err != nil {
 			logging.Errorw(ctx, "sse: stream error", "error", err)
+			status, text := sseErrorResponse(err)
+			if !started {
+				http.Error(w, text, status)
+				return
+			}
 			// Send error as SSE comment (not visible to EventSource API but visible in raw stream)
-			fmt.Fprintf(w, ": error: %s\n\n", err.Error())
+			fmt.Fprintf(w, ": error: %s\n\n", text)
 			flusher.Flush()
 			return
 		}
@@ -203,6 +266,7 @@ func streamMessages[T proto.Message](ctx context.Context, stream ClientStream[T]
 		}
 
 		// Write SSE event
+		start()
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 			logging.Errorw(ctx, "sse: failed to write event", "error", err)
 			return
@@ -238,6 +302,25 @@ func streamMessages[T proto.Message](ctx context.Context, stream ClientStream[T]
 //	)
 //
 // All stream management (reading, cancellation, error handling, SSE formatting) is handled automatically.
+//
+// Identity and authorization: ctx carries, as outgoing gRPC metadata, what the
+// gateway forwards for an /api/ request (identity cookie, Authorization header
+// and the allow-listed headers). A stream started with ctx therefore runs as
+// the caller of the SSE endpoint, and goes through the same stream interceptors
+// as any streaming RPC, including authz enforcement of method annotations.
+// Start the stream with ctx; a stream started with another context is
+// anonymous.
+//
+// Errors: if the stream fails before the first event (for example the caller
+// is not authorized) the client receives a regular HTTP error with a matching
+// status. Later errors are sent as an SSE comment. In both cases only
+// user-presentable text is sent; details are logged.
+//
+// CSRF: SSE endpoints only accept GET and EventSource cannot set headers, so
+// in the default "auto" CSRF mode SSE streams are not CSRF-checked. Streaming
+// methods exposed over SSE should therefore be read-only. For a stream with
+// side effects set csrf_mode "on" on the method and pass the double-submit
+// token as the csrf-token query parameter.
 //
 // Multiple SSE endpoints share a single gRPC client connection for efficiency.
 func WithSSEStream[T proto.Message](path string, starter SSEStreamStarter[T]) ServerOption {

@@ -190,7 +190,9 @@ func (p *myPlugin) Deps() []string {
 // Optional: Add server options
 func (p *myPlugin) ServerOptions() []prefab.ServerOption {
     return []prefab.ServerOption{
-        prefab.WithGRPCInterceptor(p.interceptor),
+        // Register both halves so the plugin also covers streaming RPCs.
+        // WithGRPCInterceptor alone only covers unary calls.
+        prefab.WithGRPCInterceptors(p.interceptor, p.streamInterceptor),
     }
 }
 

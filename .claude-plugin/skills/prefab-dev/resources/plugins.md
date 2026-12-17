@@ -22,7 +22,9 @@ func (p *myPlugin) Deps() []string {
 // Add server options
 func (p *myPlugin) ServerOptions() []prefab.ServerOption {
     return []prefab.ServerOption{
-        prefab.WithGRPCInterceptor(p.interceptor),
+        // Unary and stream halves together; WithGRPCInterceptor alone would
+        // leave streaming RPCs uncovered.
+        prefab.WithGRPCInterceptors(p.interceptor, p.streamInterceptor),
     }
 }
 
@@ -101,7 +103,10 @@ func (p *metricsPlugin) Name() string {
 
 func (p *metricsPlugin) ServerOptions() []prefab.ServerOption {
     return []prefab.ServerOption{
-        prefab.WithGRPCInterceptor(p.interceptor),
+        // Always register the unary and stream halves together. A unary
+        // interceptor alone does not run for streaming RPCs or SSE endpoints,
+        // and the server warns at startup, naming the plugin and the methods.
+        prefab.WithGRPCInterceptors(p.interceptor, p.streamInterceptor),
         prefab.WithHTTPHandler("/metrics", p.metricsHandler),
     }
 }
@@ -109,6 +114,11 @@ func (p *metricsPlugin) ServerOptions() []prefab.ServerOption {
 func (p *metricsPlugin) interceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
     atomic.AddInt64(&p.requestCount, 1)
     return handler(ctx, req)
+}
+
+func (p *metricsPlugin) streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+    atomic.AddInt64(&p.requestCount, 1)
+    return handler(srv, ss)
 }
 
 func (p *metricsPlugin) metricsHandler(w http.ResponseWriter, r *http.Request) {

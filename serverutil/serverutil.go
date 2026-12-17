@@ -72,12 +72,39 @@ func ParseCookies(headers ...string) map[string]*http.Cookie {
 // Example:
 //
 //	ok, value, err := MethodOption(info, SomeProto.E_Option)
+//
+// A method without a registered proto descriptor (a service registered from a
+// hand-written grpc.ServiceDesc) has no options: the result is (nil, false).
+// It used to panic, on every call to such a method. Callers must treat "no
+// option" as their most restrictive default.
 func MethodOption(info *grpc.UnaryServerInfo, ext protoreflect.ExtensionType) (any, bool) {
-	name := strings.ReplaceAll(info.FullMethod, "/", ".")
+	return MethodOptionByName(info.FullMethod, ext)
+}
+
+// MethodDescriptor returns the proto descriptor for a GRPC method, given its
+// full method name as it appears in grpc.UnaryServerInfo or
+// grpc.StreamServerInfo ("/package.Service/Method"). It returns false when no
+// descriptor is registered for the method, which is the case for services that
+// were registered from a hand-written grpc.ServiceDesc rather than generated
+// code. Such methods cannot carry proto options.
+func MethodDescriptor(fullMethod string) (protoreflect.MethodDescriptor, bool) {
+	name := strings.ReplaceAll(fullMethod, "/", ".")
 	name = strings.TrimPrefix(name, ".")
-	methodDesc, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
+	desc, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
 	if err != nil {
-		panic("unexpected error accessing method descriptor for " + name + ": " + err.Error())
+		return nil, false
+	}
+	methodDesc, ok := desc.(protoreflect.MethodDescriptor)
+	return methodDesc, ok
+}
+
+// MethodOptionByName queries the value of a proto option for a GRPC method
+// given its full method name. It works for both unary and streaming methods.
+// A method without a registered descriptor has no options.
+func MethodOptionByName(fullMethod string, ext protoreflect.ExtensionType) (any, bool) {
+	methodDesc, ok := MethodDescriptor(fullMethod)
+	if !ok {
+		return nil, false
 	}
 	opts, _ := methodDesc.Options().(*descriptorpb.MethodOptions)
 	if proto.HasExtension(opts, ext) {

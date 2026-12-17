@@ -261,9 +261,32 @@ Implement rate limiting for sensitive endpoints:
 ```go
 // Use a rate limiting middleware or interceptor
 s := prefab.New(
-    prefab.WithGRPCInterceptor(rateLimitInterceptor),
+    // Register the stream half too, or streaming RPCs are not limited.
+    prefab.WithGRPCInterceptors(rateLimitInterceptor, rateLimitStreamInterceptor),
 )
 ```
+
+## Streaming RPCs and SSE
+
+Streaming RPCs run through the same chain as unary RPCs (config/identity
+injection, logging, CSRF, plugin interceptors), and the authz plugin enforces
+annotations on them. SSE endpoints forward the caller's cookie and
+`Authorization` header to the streaming method, so the stream runs as the
+caller; rejected callers get an HTTP error status instead of an event stream.
+SSE is `GET`-only and not CSRF-checked in `auto` mode: keep streaming methods
+behind SSE read-only, or set `csrf_mode = "on"` and pass `?csrf-token=`.
+
+`auto` mode skips CSRF verification only when `pf-http-method` metadata is
+absent (native gRPC) or is exactly one of `GET`/`HEAD`/`OPTIONS`; duplicated,
+empty or unrecognised values are verified, for unary and streaming methods.
+
+Panics in handlers are recovered and reach clients only as `Internal`
+"internal server error" (gRPC, Gateway, SSE); the detail is in the server log.
+
+On client-streaming/bidi methods with an `(prefab.authz.id)` field, the first
+message must name the object; later messages with no id and no scope continue
+the last authorized object ("header then chunks"), anything else is authorized
+before delivery.
 
 ## Logging Security
 

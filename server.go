@@ -101,6 +101,10 @@ type Server struct {
 
 	// Shared gRPC client connection for SSE endpoints (reused across all SSE streams).
 	sseClientConn *grpc.ClientConn
+
+	// Unary interceptors registered without a stream counterpart, described
+	// for the startup warning.
+	unaryOnly []string
 }
 
 // GRPCServer returns the GRPC Service Registrar for use with service
@@ -240,6 +244,7 @@ func (s *Server) Start() error {
 	if err := s.plugins.Init(ctx); err != nil {
 		return err
 	}
+	s.warnOnUnprotectedStreams()
 
 	addr := fmt.Sprintf("%s:%d", s.host, s.port)
 	s.httpServer = s.newHTTPServer(ctx, addr)
