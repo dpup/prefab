@@ -336,7 +336,7 @@ func TestValidateConfig(t *testing.T) {
 			"server.port":                    8080,
 			"server.host":                    "localhost",
 			"server.maxMsgSizeBytes":         1024,
-			"server.security.hstsExpiration": "30d",
+			"server.security.hstsExpiration": "720h",
 			"server.security.corsMaxAge":     "1h",
 			"auth.expiration":                "24h",
 		}, "."), nil)

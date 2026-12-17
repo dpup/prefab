@@ -26,7 +26,12 @@ type GatewayHandlerFunc func(ctx context.Context, mux *runtime.ServeMux, conn *g
 
 const (
 	shutdownGracePeriod = time.Second * 2
-	readHeaderTimeout   = 10 * time.Second
+
+	// Defaults for the HTTP server limits. There is deliberately no default
+	// read or write timeout: see WithReadTimeout and WithWriteTimeout.
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultIdleTimeout       = 120 * time.Second
+	defaultMaxHeaderBytes    = 1 << 20 // 1 MiB
 )
 
 // Server wraps a HTTP server, a GRPC server, and a GRPC Gateway.
@@ -62,6 +67,16 @@ type Server struct {
 
 	// Location of key file, if TLS to be used.
 	keyFile string
+
+	// Minimum TLS version, if TLS to be used.
+	tlsMinVersion uint16
+
+	// Limits applied to the HTTP server.
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+	maxHeaderBytes    int
 
 	// Context that is propagated to gateway handlers.
 	baseContext context.Context
@@ -191,6 +206,27 @@ func (s *Server) RegisterService(
 	return nil
 }
 
+// newHTTPServer builds the http.Server that carries plain HTTP, the Gateway
+// and gRPC (HTTP/2, or h2c without TLS).
+//
+// ReadTimeout and WriteTimeout are zero unless configured: they are hard
+// per-request deadlines that would cut off gRPC streams, SSE and uploads. The
+// header timeout, idle timeout and header size limit bound what a client can
+// hold open without sending a request.
+func (s *Server) newHTTPServer(ctx context.Context, addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: s.readHeaderTimeout,
+		ReadTimeout:       s.readTimeout,
+		WriteTimeout:      s.writeTimeout,
+		IdleTimeout:       s.idleTimeout,
+		MaxHeaderBytes:    s.maxHeaderBytes,
+		BaseContext: func(listener net.Listener) context.Context {
+			return ctx
+		},
+	}
+}
+
 // Start serving requests. Blocks until Shutdown is called.
 func (s *Server) Start() error {
 	ctx := context.WithValue(s.baseContext, ctxKey{}, s)
@@ -206,13 +242,7 @@ func (s *Server) Start() error {
 	}
 
 	addr := fmt.Sprintf("%s:%d", s.host, s.port)
-	s.httpServer = &http.Server{
-		Addr:              addr,
-		ReadHeaderTimeout: readHeaderTimeout,
-		BaseContext: func(listener net.Listener) context.Context {
-			return ctx
-		},
-	}
+	s.httpServer = s.newHTTPServer(ctx, addr)
 
 	var done = make(chan struct{})
 	var err error
@@ -254,7 +284,7 @@ func (s *Server) Start() error {
 
 	if s.certFile != "" {
 		s.httpServer.Handler = handler
-		s.httpServer.TLSConfig = safeTLSConfig()
+		s.httpServer.TLSConfig = tlsConfigWithMinVersion(s.tlsMinVersion)
 		logging.Infof(s.baseContext, "🚀  Listening for traffic on https://%s\n", addr)
 		err = s.httpServer.ServeTLS(ln, s.certFile, s.keyFile)
 	} else {

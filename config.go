@@ -258,7 +258,43 @@ func registerServerAndTLSConfigKeys() {
 			Type:        "string",
 		},
 
+		// HTTP server limits
+		ConfigKeyInfo{
+			Key:         "server.readHeaderTimeout",
+			Description: "Time allowed for a client to send request headers (0 disables)",
+			Type:        "duration",
+			Default:     defaultReadHeaderTimeout.String(),
+		},
+		ConfigKeyInfo{
+			Key:         "server.readTimeout",
+			Description: "Hard limit for reading a whole request; 0 (default) means none. Non-zero cuts off uploads and client streams",
+			Type:        "duration",
+		},
+		ConfigKeyInfo{
+			Key:         "server.writeTimeout",
+			Description: "Hard limit for writing a response; 0 (default) means none. Non-zero cuts off SSE and gRPC streams",
+			Type:        "duration",
+		},
+		ConfigKeyInfo{
+			Key:         "server.idleTimeout",
+			Description: "Time an idle keep-alive connection is kept open (0 disables)",
+			Type:        "duration",
+			Default:     defaultIdleTimeout.String(),
+		},
+		ConfigKeyInfo{
+			Key:         "server.maxHeaderBytes",
+			Description: "Maximum size of request headers in bytes (whole number, at least 4096)",
+			Type:        "int",
+			Default:     defaultMaxHeaderBytes,
+		},
+
 		// TLS configuration
+		ConfigKeyInfo{
+			Key:         "server.tls.minVersion",
+			Description: `Minimum TLS version: "1.2" or "1.3"`,
+			Type:        "string",
+			Default:     "1.2",
+		},
 		ConfigKeyInfo{
 			Key:         "server.tls.certFile",
 			Description: "Path to TLS certificate file",
@@ -274,27 +310,51 @@ func registerServerAndTLSConfigKeys() {
 
 // registerSecurityConfigKeys registers security headers and CORS configuration keys.
 func registerSecurityConfigKeys() {
+	// Old spelling, still read when the new key is not set.
+	config.RegisterDeprecatedKey("server.security.xFramesOptions", "server.security.xFrameOptions")
+
 	config.RegisterConfigKeys(
 		// Security headers configuration
 		ConfigKeyInfo{
-			Key:         "server.security.xFramesOptions",
-			Description: "X-Frame-Options header value",
+			Key:         "server.security.xFrameOptions",
+			Description: "X-Frame-Options header: DENY, SAMEORIGIN (default) or NONE to send no header",
 			Type:        "string",
 		},
 		ConfigKeyInfo{
 			Key:         "server.security.hstsExpiration",
-			Description: "HSTS max-age duration",
+			Description: "HSTS max-age, a duration with a unit (8760h). Unset: 1 year when the server terminates TLS, otherwise off. 0 turns HSTS off",
 			Type:        "duration",
 		},
 		ConfigKeyInfo{
 			Key:         "server.security.hstsIncludeSubdomains",
-			Description: "Include subdomains in HSTS",
+			Description: "Add includeSubDomains to HSTS (off by default; required for hstsPreload)",
 			Type:        "bool",
 		},
 		ConfigKeyInfo{
 			Key:         "server.security.hstsPreload",
 			Description: "Enable HSTS preload",
 			Type:        "bool",
+		},
+
+		ConfigKeyInfo{
+			Key:         "server.security.contentSecurityPolicy",
+			Description: "Content-Security-Policy header value (not sent when empty)",
+			Type:        "string",
+		},
+		ConfigKeyInfo{
+			Key:         "server.security.crossOriginOpenerPolicy",
+			Description: "Cross-Origin-Opener-Policy header value (not sent when empty)",
+			Type:        "string",
+		},
+		ConfigKeyInfo{
+			Key:         "server.security.crossOriginResourcePolicy",
+			Description: "Cross-Origin-Resource-Policy header value (not sent when empty)",
+			Type:        "string",
+		},
+		ConfigKeyInfo{
+			Key:         "server.security.permissionsPolicy",
+			Description: "Permissions-Policy header value (not sent when empty)",
+			Type:        "string",
 		},
 
 		// CORS configuration

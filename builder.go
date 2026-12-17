@@ -11,7 +11,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/internal/config"
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/serverutil"
@@ -19,6 +21,7 @@ import (
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
@@ -56,27 +59,27 @@ func New(opts ...ServerOption) *Server {
 	}
 
 	b := &builder{
-		host:            Config.String("server.host"),
-		port:            Config.Int("server.port"),
-		incomingHeaders: Config.Strings("server.incomingHeaders"),
-		certFile:        Config.String("server.tls.certFile"),
-		keyFile:         Config.String("server.tls.keyFile"),
-		maxMsgSizeBytes: Config.Int("server.maxMsgSizeBytes"),
-		csrfSigningKey:  resolveCSRFSigningKey(),
-		securityHeaders: &SecurityHeaders{
-			XFramesOptions:        XFramesOptions(Config.String("server.security.xFramesOptions")),
-			HSTSExpiration:        Config.Duration("server.security.hstsExpiration"),
-			HSTSIncludeSubdomains: Config.Bool("server.security.hstsIncludeSubdomains"),
-			HSTSPreload:           Config.Bool("server.security.hstsPreload"),
-			CORSOrigins:           Config.Strings("server.security.corsOrigins"),
-			CORSAllowMethods:      Config.Strings("server.security.corsAllowMethods"),
-			CORSAllowHeaders:      Config.Strings("server.security.corsAllowHeaders"),
-			CORSExposeHeaders:     Config.Strings("server.security.corsExposeHeaders"),
-			CORSAllowCredentials:  Config.Bool("server.security.corsAllowCredentials"),
-			CORSMaxAge:            Config.Duration("server.security.corsMaxAge"),
-		},
+		host:              Config.String("server.host"),
+		port:              Config.Int("server.port"),
+		incomingHeaders:   Config.Strings("server.incomingHeaders"),
+		certFile:          Config.String("server.tls.certFile"),
+		keyFile:           Config.String("server.tls.keyFile"),
+		maxMsgSizeBytes:   Config.Int("server.maxMsgSizeBytes"),
+		readHeaderTimeout: configDurationOr("server.readHeaderTimeout", defaultReadHeaderTimeout),
+		readTimeout:       Config.Duration("server.readTimeout"),
+		writeTimeout:      Config.Duration("server.writeTimeout"),
+		idleTimeout:       configDurationOr("server.idleTimeout", defaultIdleTimeout),
+		maxHeaderBytes:    configIntOr("server.maxHeaderBytes", defaultMaxHeaderBytes),
+		csrfSigningKey:    resolveCSRFSigningKey(),
+		securityHeaders:   securityHeadersFromConfig(),
 
 		plugins: &Registry{},
+	}
+	// A bad server.tls.minVersion only matters if TLS ends up enabled and no
+	// option replaces it, so the error is kept until the options have run.
+	b.tlsMinVersion, b.tlsMinVersionErr = parseTLSMinVersion(Config.String("server.tls.minVersion"))
+	if b.tlsMinVersionErr != nil {
+		b.tlsMinVersion = tls.VersionTLS12
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -96,6 +99,13 @@ func New(opts ...ServerOption) *Server {
 		panic("prefab: invalid incoming header allow-list (server.incomingHeaders, WithIncomingHeaders, " +
 			"server.security.corsAllowHeaders): " + err.Error())
 	}
+	if err := b.validateHTTPServerOptions(); err != nil {
+		panic("prefab: invalid server options: " + err.Error())
+	}
+	if b.securityHeaders != nil {
+		// HSTS defaults on when this server terminates TLS itself.
+		b.securityHeaders.terminatesTLS = b.isSecure()
+	}
 	if err := b.securityHeaders.Validate(); err != nil {
 		panic("prefab: invalid security headers (server.security.*, WithSecurityHeaders): " + err.Error())
 	}
@@ -112,8 +122,19 @@ type builder struct {
 	incomingHeaders []string
 	certFile        string
 	keyFile         string
-	maxMsgSizeBytes int
-	csrfSigningKey  []byte
+	tlsMinVersion   uint16
+	// Error from parsing server.tls.minVersion; cleared by WithTLSMinVersion.
+	tlsMinVersionErr error
+	maxMsgSizeBytes  int
+	csrfSigningKey   []byte
+
+	// Limits for the HTTP server, see WithReadHeaderTimeout and friends.
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+	maxHeaderBytes    int
+
 	securityHeaders *SecurityHeaders
 	secureCookies   *bool // nil: decide from address and TLS, see WithSecureCookies.
 
@@ -207,6 +228,14 @@ func (b *builder) build() *Server {
 		endpoint:    endpoint,
 		certFile:    b.certFile,
 		keyFile:     b.keyFile,
+
+		tlsMinVersion:     b.tlsMinVersion,
+		readHeaderTimeout: b.readHeaderTimeout,
+		readTimeout:       b.readTimeout,
+		writeTimeout:      b.writeTimeout,
+		idleTimeout:       b.idleTimeout,
+		maxHeaderBytes:    b.maxHeaderBytes,
+
 		httpMux:     http.NewServeMux(),
 		grpcServer:  grpc.NewServer(b.buildGRPCOpts()...),
 		gatewayOpts: gatewayOpts,
@@ -248,7 +277,7 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 		b.interceptors...)
 	opts := []grpc.ServerOption{grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(interceptors...))}
 	if b.isSecure() {
-		opts = append(opts, grpc.Creds(serverTLSFromFile(b.certFile, b.keyFile)))
+		opts = append(opts, grpc.Creds(serverTLSFromFile(b.certFile, b.keyFile, b.tlsMinVersion)))
 	}
 	if b.maxMsgSizeBytes > 0 {
 		opts = append(opts, grpc.MaxRecvMsgSize(b.maxMsgSizeBytes))
@@ -259,7 +288,7 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 func (b *builder) buildGatewayOpts() []grpc.DialOption {
 	opts := []grpc.DialOption{}
 	if b.isSecure() {
-		opts = append(opts, grpc.WithTransportCredentials(clientTLSFromFile(b.certFile)))
+		opts = append(opts, grpc.WithTransportCredentials(clientTLSFromFile(b.certFile, b.tlsMinVersion)))
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
@@ -368,6 +397,94 @@ func WithTLS(certFile, keyFile string) ServerOption {
 	}
 }
 
+// WithTLSMinVersion sets the minimum TLS version the server accepts:
+// tls.VersionTLS12 (the default) or tls.VersionTLS13. Zero keeps the default
+// (`server.tls.minVersion`, or TLS 1.2). Any other version is rejected at
+// startup when TLS is enabled. The value is neither used nor checked unless
+// TLS is enabled (WithTLS or `server.tls.*`).
+//
+// Go negotiates the hybrid post-quantum key exchange X25519MLKEM768 only on
+// TLS 1.3 connections. With the default minimum, a client that only offers
+// TLS 1.2 still connects, with a classical key exchange. Require TLS 1.3 if
+// every client supports it.
+//
+// Config key: `server.tls.minVersion` ("1.2" or "1.3").
+func WithTLSMinVersion(version uint16) ServerOption {
+	return func(b *builder) {
+		if version == 0 {
+			return
+		}
+		b.tlsMinVersion = version
+		b.tlsMinVersionErr = nil
+	}
+}
+
+// WithReadHeaderTimeout sets how long the HTTP server waits for a client to
+// send the request headers. Default 10s. Zero disables the timeout, which
+// leaves the server open to slow-header (Slowloris) connections.
+//
+// Config key: `server.readHeaderTimeout`.
+func WithReadHeaderTimeout(d time.Duration) ServerOption {
+	return func(b *builder) {
+		b.readHeaderTimeout = d
+	}
+}
+
+// WithReadTimeout sets the maximum time for reading an entire request,
+// including the body. Default 0 (no limit).
+//
+// The same HTTP server carries gRPC streams, SSE and uploads, and the limit is
+// a hard deadline counted from the start of the request (per stream on
+// HTTP/2). A non-zero value cuts off client-streaming RPCs and uploads that
+// take longer. Only set it if no endpoint needs a longer request, or put a
+// reverse proxy with per-route limits in front of the server.
+//
+// Config key: `server.readTimeout`.
+func WithReadTimeout(d time.Duration) ServerOption {
+	return func(b *builder) {
+		b.readTimeout = d
+	}
+}
+
+// WithWriteTimeout sets the maximum time for writing a response. Default 0 (no
+// limit).
+//
+// The limit is a hard deadline counted from the end of the request headers,
+// not an idle timeout. A non-zero value terminates SSE streams (WithSSEStream),
+// server-streaming gRPC calls and large downloads once it elapses, however
+// active they are. Only set it if every response finishes within the limit.
+//
+// Config key: `server.writeTimeout`.
+func WithWriteTimeout(d time.Duration) ServerOption {
+	return func(b *builder) {
+		b.writeTimeout = d
+	}
+}
+
+// WithIdleTimeout sets how long an idle keep-alive connection (HTTP/1.1), or
+// an HTTP/2 connection with no open streams, is kept before the server closes
+// it. Default 120s. Open streams, including SSE and gRPC streams, keep a
+// connection alive. Zero means no limit.
+//
+// Config key: `server.idleTimeout`.
+func WithIdleTimeout(d time.Duration) ServerOption {
+	return func(b *builder) {
+		b.idleTimeout = d
+	}
+}
+
+// WithMaxHeaderBytes sets the maximum size of request headers the HTTP server
+// reads, including the request line. Default 1 MiB. Values under 4096 are
+// rejected at startup: the gateway's own loopback gRPC requests go through the
+// same HTTP server and need room for their headers.
+//
+// Config key: `server.maxHeaderBytes`.
+func WithMaxHeaderBytes(n int) ServerOption {
+	return func(b *builder) {
+		b.maxHeaderBytes = n
+	}
+}
+
 // WithMaxRecvMsgSize sets the maximum GRPC message size. Default is 4Mb.
 //
 // Config key: `server.maxMsgSizeBytes`.
@@ -457,13 +574,19 @@ func resolveCSRFSigningKey() []byte {
 }
 
 // WithSecurityHeaders sets the security headers that should be set on HTTP
-// responses.
+// responses. It replaces the headers built from configuration as a whole; the
+// zero value of each field gives the same default as an unset config key. See
+// SecurityHeaders.
 //
 // Config keys:
-// - `server.security.xFramesOptions`
+// - `server.security.xFrameOptions`
 // - `server.security.hstsExpiration`
 // - `server.security.hstsIncludeSubdomains`
 // - `server.security.hstsPreload`
+// - `server.security.contentSecurityPolicy`
+// - `server.security.crossOriginOpenerPolicy`
+// - `server.security.crossOriginResourcePolicy`
+// - `server.security.permissionsPolicy`
 // - `server.security.corsOrigins`
 // - `server.security.corsAllowMethods`
 // - `server.security.corsAllowHeaders`
@@ -596,18 +719,18 @@ func WithRequestConfig(injector ConfigInjector) ServerOption {
 
 // Creates credentials from a cert and key file.
 // Based on credentials.NewServerTLSFromFile.
-func serverTLSFromFile(cert, key string) credentials.TransportCredentials {
+func serverTLSFromFile(cert, key string, minVersion uint16) credentials.TransportCredentials {
 	c, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
 		panic(err)
 	}
-	tlsConfig := safeTLSConfig()
+	tlsConfig := tlsConfigWithMinVersion(minVersion)
 	tlsConfig.Certificates = []tls.Certificate{c}
 	return credentials.NewTLS(tlsConfig)
 }
 
 // Based on credentials.NewClientTLSFromFile.
-func clientTLSFromFile(cert string) credentials.TransportCredentials {
+func clientTLSFromFile(cert string, minVersion uint16) credentials.TransportCredentials {
 	b, err := os.ReadFile(cert)
 	if err != nil {
 		panic(err)
@@ -616,13 +739,14 @@ func clientTLSFromFile(cert string) credentials.TransportCredentials {
 	if !cp.AppendCertsFromPEM(b) {
 		panic("Failed to append credentials")
 	}
-	tlsConfig := safeTLSConfig()
+	tlsConfig := tlsConfigWithMinVersion(minVersion)
 	tlsConfig.RootCAs = cp
 	return credentials.NewTLS(tlsConfig)
 }
 
 // safeTLSConfig returns the base TLS config for servers and clients: TLS 1.2
-// minimum and HTTP/2.
+// minimum and HTTP/2. Use tlsConfigWithMinVersion to apply the configured
+// minimum version.
 //
 // CurvePreferences is deliberately left nil so that Go's default key exchange
 // groups apply. Since Go 1.24 those include the hybrid post-quantum group
@@ -636,6 +760,145 @@ func safeTLSConfig() *tls.Config {
 		MinVersion: tls.VersionTLS12,
 		MaxVersion: tls.VersionTLS13,
 	}
+}
+
+// tlsConfigWithMinVersion returns safeTLSConfig with the configured minimum
+// protocol version. Versions below TLS 1.2 are never used: anything other than
+// TLS 1.3 yields the TLS 1.2 baseline. Like safeTLSConfig it leaves
+// CurvePreferences and CipherSuites nil.
+func tlsConfigWithMinVersion(minVersion uint16) *tls.Config {
+	cfg := safeTLSConfig()
+	if minVersion == tls.VersionTLS13 {
+		cfg.MinVersion = tls.VersionTLS13
+	}
+	return cfg
+}
+
+// parseTLSMinVersion maps the `server.tls.minVersion` config value to a
+// crypto/tls version constant.
+func parseTLSMinVersion(v string) (uint16, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "1.2", "tls1.2":
+		return tls.VersionTLS12, nil
+	case "1.3", "tls1.3":
+		return tls.VersionTLS13, nil
+	}
+	return 0, errors.Codef(codes.FailedPrecondition, `must be "1.2" or "1.3" (older TLS versions are not supported), got: %q`, v)
+}
+
+// configIsSet reports whether a config key has a usable value. A key that is
+// present but null or blank (`idleTimeout:` with nothing after it in YAML, or
+// an empty environment variable) counts as unset, so that an unfinished line
+// in a config file gets the default instead of quietly meaning "off". Turning
+// a protection off takes an explicit value such as `0` or `NONE`.
+func configIsSet(key string) bool {
+	switch v := Config.Get(key).(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(v) != ""
+	default:
+		return true
+	}
+}
+
+// configDurationOr and configIntOr return the default when the key is not set
+// (see configIsSet), so that the protective limits do not depend on the
+// registry defaults having been loaded into Config. An explicit zero is
+// returned as is.
+func configDurationOr(key string, def time.Duration) time.Duration {
+	if !configIsSet(key) {
+		return def
+	}
+	return Config.Duration(key)
+}
+
+func configIntOr(key string, def int) int {
+	if !configIsSet(key) {
+		return def
+	}
+	return Config.Int(key)
+}
+
+// securityHeadersFromConfig builds the security headers from `server.security.*`.
+// Keys that are null or blank are treated as unset (configIsSet).
+func securityHeadersFromConfig() *SecurityHeaders {
+	// The documented key is xFrameOptions; xFramesOptions is the old spelling.
+	// ValidateConfig rejects the two being set to different values.
+	xfo := ""
+	if configIsSet("server.security.xFramesOptions") {
+		xfo = Config.String("server.security.xFramesOptions")
+	}
+	if configIsSet("server.security.xFrameOptions") {
+		xfo = Config.String("server.security.xFrameOptions")
+	}
+
+	// An explicit zero turns HSTS off; leaving the key unset lets the default
+	// apply when the server terminates TLS. ValidateConfig has already
+	// rejected negative, sub-second and unparsable values.
+	hsts := time.Duration(0)
+	if configIsSet("server.security.hstsExpiration") {
+		if hsts = Config.Duration("server.security.hstsExpiration"); hsts <= 0 {
+			hsts = HSTSDisabled
+		}
+	}
+
+	return &SecurityHeaders{
+		XFramesOptions:            XFramesOptions(strings.TrimSpace(xfo)),
+		HSTSExpiration:            hsts,
+		HSTSIncludeSubdomains:     Config.Bool("server.security.hstsIncludeSubdomains"),
+		HSTSPreload:               Config.Bool("server.security.hstsPreload"),
+		ContentSecurityPolicy:     Config.String("server.security.contentSecurityPolicy"),
+		CrossOriginOpenerPolicy:   Config.String("server.security.crossOriginOpenerPolicy"),
+		CrossOriginResourcePolicy: Config.String("server.security.crossOriginResourcePolicy"),
+		PermissionsPolicy:         Config.String("server.security.permissionsPolicy"),
+		CORSOrigins:               Config.Strings("server.security.corsOrigins"),
+		CORSAllowMethods:          Config.Strings("server.security.corsAllowMethods"),
+		CORSAllowHeaders:          Config.Strings("server.security.corsAllowHeaders"),
+		CORSExposeHeaders:         Config.Strings("server.security.corsExposeHeaders"),
+		CORSAllowCredentials:      Config.Bool("server.security.corsAllowCredentials"),
+		CORSMaxAge:                Config.Duration("server.security.corsMaxAge"),
+	}
+}
+
+// minMaxHeaderBytes is the smallest accepted request header limit. The
+// gateway calls the gRPC server through the same HTTP server, and those
+// loopback requests carry forwarded headers of their own.
+const minMaxHeaderBytes = 4096
+
+// validateHTTPServerOptions checks the values that can be set through options
+// as well as config, after all options have been applied. Checks run in a
+// fixed order so that the same configuration always reports the same error.
+func (b *builder) validateHTTPServerOptions() error {
+	for _, t := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"server.readHeaderTimeout (WithReadHeaderTimeout)", b.readHeaderTimeout},
+		{"server.readTimeout (WithReadTimeout)", b.readTimeout},
+		{"server.writeTimeout (WithWriteTimeout)", b.writeTimeout},
+		{"server.idleTimeout (WithIdleTimeout)", b.idleTimeout},
+	} {
+		if t.d < 0 {
+			return errors.Codef(codes.FailedPrecondition, "%s must not be negative, got: %s", t.name, t.d)
+		}
+	}
+	if b.maxHeaderBytes < minMaxHeaderBytes {
+		return errors.Codef(codes.FailedPrecondition,
+			"server.maxHeaderBytes (WithMaxHeaderBytes) must be at least %d bytes, got: %d", minMaxHeaderBytes, b.maxHeaderBytes)
+	}
+	// The TLS version is only meaningful, and only checked, when TLS is on.
+	if b.certFile == "" && b.keyFile == "" {
+		return nil
+	}
+	if b.tlsMinVersionErr != nil {
+		return errors.Codef(codes.FailedPrecondition, "server.tls.minVersion %s", b.tlsMinVersionErr.Error())
+	}
+	if b.tlsMinVersion != tls.VersionTLS12 && b.tlsMinVersion != tls.VersionTLS13 {
+		return errors.Codef(codes.FailedPrecondition,
+			"server.tls.minVersion (WithTLSMinVersion) must be tls.VersionTLS12 or tls.VersionTLS13, got: %#x", b.tlsMinVersion)
+	}
+	return nil
 }
 
 // Taken from example code here:

@@ -102,6 +102,23 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** `prefab.New` panics when a wildcard CORS origin is combined
   with `corsAllowCredentials`, or HSTS preload with an expiration under one
   year. Previously every request failed with a 500.
+- **Breaking:** `X-Frame-Options: SAMEORIGIN` is sent by default. Set
+  `server.security.xFrameOptions: NONE` (or `prefab.XFramesOptionsNone`) to
+  send no header.
+- **Breaking:** When the server terminates TLS itself and
+  `server.security.hstsExpiration` is not set, it sends
+  `Strict-Transport-Security: max-age=31536000`. Set `hstsExpiration: 0` (or
+  `prefab.HSTSDisabled`) to opt out. `includeSubDomains` is only sent when
+  `hstsIncludeSubdomains` is set.
+- **Breaking:** `server.security.hstsExpiration` and
+  `server.security.corsMaxAge` must be `0` or a duration of at least one
+  second with a unit. A bare number such as `31536000` was read as
+  nanoseconds and sent as `max-age=0`, which removes the HSTS policy from
+  browsers; `1y` or `30d` parsed as zero.
+- **Breaking:** `hstsPreload` without `hstsIncludeSubdomains` stops the server
+  at startup.
+- The HTTP server now has an idle timeout (120s) and an explicit 1 MiB header
+  limit in addition to the 10s header read timeout.
 
 ### Added
 
@@ -121,6 +138,19 @@ finished. More breaking changes will be added to this list before it ships.
 - A `Grpc-Metadata-<key>` header can be forwarded as bare metadata `<key>` by
   listing its full name in `server.incomingHeaders` / `WithIncomingHeaders`,
   unless the key is reserved.
+- Config keys `server.readHeaderTimeout`, `server.readTimeout`,
+  `server.writeTimeout`, `server.idleTimeout`, `server.maxHeaderBytes` and
+  options `WithReadHeaderTimeout`, `WithReadTimeout`, `WithWriteTimeout`,
+  `WithIdleTimeout`, `WithMaxHeaderBytes`. Read and write timeouts default to
+  none because they would cut off SSE, gRPC streams and uploads.
+- `server.tls.minVersion` (`"1.2"` or `"1.3"`) and `WithTLSMinVersion`.
+- `SecurityHeaders.ContentSecurityPolicy`, `CrossOriginOpenerPolicy`,
+  `CrossOriginResourcePolicy`, `PermissionsPolicy` and the config keys
+  `server.security.contentSecurityPolicy`, `crossOriginOpenerPolicy`,
+  `crossOriginResourcePolicy`, `permissionsPolicy`. Not sent unless set.
+- `prefab.HSTSDisabled`, `prefab.DefaultHSTSExpiration`,
+  `prefab.XFramesOptionsDefault`, `prefab.ErrBadXFrameOptions`,
+  `prefab.ErrHSTSPreloadSubdomains`, `prefab.ErrHSTSExpirationTooShort`.
 
 ### Changed
 
@@ -140,10 +170,31 @@ finished. More breaking changes will be added to this list before it ships.
   `pwdauth.BcryptHasher{}` to keep producing bcrypt.
 - `auth.IdentityTokenCookieName` (`"pf-id"`) is now the base name of the identity cookie, not necessarily the name on the wire. Use `auth.IdentityCookieName(ctx)`.
 - `AuthService.Login` logs the redirect it sends as scheme, host and path only. The query string, which for Google holds the OAuth `state` and PKCE challenge, is no longer written to the log. This applies to every login provider.
+- **Breaking:** `prefab.XFramesOptionsNone` is now `"NONE"` instead of `""`.
+  The zero value of `SecurityHeaders.XFramesOptions` means the default.
+- **Breaking:** An X-Frame-Options value other than `DENY`, `SAMEORIGIN` or
+  `NONE` stops the server at startup, as do `server.security.xFrameOptions`
+  and the deprecated `xFramesOptions` set to different values.
+- **Breaking:** Invalid `server.*Timeout` values (negative, no unit, not a
+  duration), a `server.maxHeaderBytes` that is not a whole number of at least
+  4096, and (when TLS is enabled) an unsupported `server.tls.minVersion` stop
+  the server at startup.
+- A `server.*` key from the list above that is present but null or blank is
+  treated as not set and gets its default.
+
+### Deprecated
+
+- Config key `server.security.xFramesOptions`; use
+  `server.security.xFrameOptions`.
 
 ### Fixed
 
 - A Google callback without an authorization code (the user declined, or Google returned an error) now ends the login with a 400. It was previously treated as a request to start a new login and sent the user back to Google.
+- `server.security.xFrameOptions`, the key used in the documentation and the
+  sample `prefab.yaml`, is now read. Previously only the undocumented spelling
+  `xFramesOptions` had any effect.
+- `SecurityHeaders.Apply` returned an HSTS preload error only on the first
+  call and then served responses without the header.
 
 ### Documentation
 
@@ -154,6 +205,12 @@ finished. More breaking changes will be added to this list before it ships.
   that the auth plugin's `GET` login and logout bindings are not CSRF-checked. Corrected the
   double-submit example (the token goes in the `csrf-token` query parameter)
   and the `corsAllowHeaders` key name.
+- docs/security.md: table of security headers with defaults, recommended
+  values for CSP/COOP/CORP/Permissions-Policy, HTTP server limits with the
+  SSE/stream caveat, TLS minimum version, and that hybrid post-quantum key
+  exchange only applies to TLS 1.3 connections. Corrected config key and field
+  names (`corsAllowMethods`, `corsAllowHeaders`, `XFramesOptions`,
+  `HSTSExpiration`).
 
 ## [0.6.2] - 2026-12-17
 

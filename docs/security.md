@@ -335,23 +335,40 @@ headers handlers can see; it does not make their values trustworthy.
 
 ## Security Headers
 
-Prefab can be configured to set security headers:
+Prefab sets response headers on Gateway responses and on every handler
+registered with the server (static files, `WithHTTPHandler`, ...).
+
+| Header | Default | Config key (`server.security.`) |
+|--------|---------|---------------------------------|
+| `X-Content-Type-Options` | `nosniff` (always) | |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` (always) | |
+| `X-Frame-Options` | `SAMEORIGIN` | `xFrameOptions`: `DENY`, `SAMEORIGIN` or `NONE` |
+| `Strict-Transport-Security` | `max-age=31536000` when the server terminates TLS itself, otherwise not sent. `includeSubDomains` only when you set `hstsIncludeSubdomains: true` | `hstsExpiration`, `hstsIncludeSubdomains`, `hstsPreload` |
+| `Content-Security-Policy` | not sent | `contentSecurityPolicy` |
+| `Cross-Origin-Opener-Policy` | not sent | `crossOriginOpenerPolicy` |
+| `Cross-Origin-Resource-Policy` | not sent | `crossOriginResourcePolicy` |
+| `Permissions-Policy` | not sent | `permissionsPolicy` |
 
 ```yaml
 server:
   security:
-    # Prevent iframe embedding
     xFrameOptions: DENY
-    
+
     # HTTP Strict Transport Security
-    hstsExpiration: 31536000s
+    hstsExpiration: 8760h          # one year
     hstsIncludeSubdomains: true
-    hstsPreload: true
-    
+    hstsPreload: true              # requires at least one year
+
+    # Not sent unless set. See the recommendations below.
+    contentSecurityPolicy: "default-src 'self'; frame-ancestors 'none'"
+    crossOriginOpenerPolicy: same-origin
+    crossOriginResourcePolicy: same-origin
+    permissionsPolicy: "camera=(), microphone=(), geolocation=()"
+
     # Cross-Origin Resource Sharing
     corsOrigins:
       - https://app.example.com
-    corsAllowedMethods:
+    corsAllowMethods:
       - GET
       - POST
     corsAllowHeaders:
@@ -360,20 +377,126 @@ server:
     corsMaxAge: 72h
 ```
 
-You can also configure these headers programmatically:
+Or programmatically. `WithSecurityHeaders` replaces the configured headers as a
+whole; a field left at its zero value gets the same default as an unset config
+key.
 
 ```go
 s := prefab.New(
-    prefab.WithSecurityHeaders(prefab.SecurityHeaders{
-        XFrameOptions:       "DENY",
-        HStsExpiration:      31536000 * time.Second,
-        HStsIncludeSubdomains: true,
-        HStsPreload:         true,
-        CORSOrigins:         []string{"https://app.example.com"},
-        // other options...
+    prefab.WithSecurityHeaders(&prefab.SecurityHeaders{
+        XFramesOptions:        prefab.XFramesOptionsDeny,
+        HSTSExpiration:        365 * 24 * time.Hour,
+        HSTSIncludeSubdomains: true,
+        ContentSecurityPolicy: "default-src 'self'; frame-ancestors 'none'",
+        CORSOrigins:           []string{"https://app.example.com"},
     }),
 )
 ```
+
+An invalid policy stops the server at startup:
+
+- an `xFrameOptions` value other than `DENY`, `SAMEORIGIN` or `NONE`, or the
+  old and new spellings of the key set to different values;
+- `hstsPreload` without `hstsIncludeSubdomains`, or with an expiration under
+  one year;
+- an `hstsExpiration` or `corsMaxAge` that is not `0` or a duration of at least
+  one second with a unit. `hstsExpiration: 31536000` (no unit) is read as 31
+  milliseconds and `1y` is not a Go duration; neither is accepted. Write
+  `8760h`;
+- a wildcard CORS origin with credentials, or control characters in a header
+  value.
+
+A key that is present but empty (`hstsExpiration:` with nothing after it, an
+empty string, or an empty environment variable) is treated as not set, so the
+default applies. Turning a header off takes an explicit value:
+`xFrameOptions: NONE`, `hstsExpiration: 0`.
+
+### X-Frame-Options
+
+The default `SAMEORIGIN` lets your own pages frame each other and stops other
+sites from framing them (clickjacking). Use `DENY` if nothing should be framed.
+If other sites are meant to embed your pages, set `xFrameOptions: NONE`
+(`prefab.XFramesOptionsNone`) and name the allowed sites with
+`contentSecurityPolicy: "frame-ancestors https://partner.example"`.
+
+`server.security.xFramesOptions` is the old spelling of the key. It still works
+and logs a deprecation warning. If both spellings are set they must agree,
+otherwise the server refuses to start. Values are case-insensitive and
+surrounding whitespace is ignored, in configuration and in code.
+
+### HSTS
+
+When prefab terminates TLS itself (`server.tls.certFile`/`keyFile` or
+`WithTLS`) and `hstsExpiration` is not set, it sends
+`Strict-Transport-Security: max-age=31536000`. Browsers that see it refuse
+plain HTTP for that host for a year.
+
+`includeSubDomains` is never added on its own, in configuration or in a
+`SecurityHeaders` struct. It extends the policy to every subdomain of the
+host, including ones this server knows nothing about, and cannot be undone
+quickly. Turn it on with `hstsIncludeSubdomains: true` once every subdomain
+is served over HTTPS.
+
+| Goal | Configuration |
+|------|---------------|
+| Different max-age | `hstsExpiration: 720h` |
+| Cover subdomains | `hstsIncludeSubdomains: true` |
+| Preload list | `hstsPreload: true` with `hstsIncludeSubdomains: true` and at least one year (the default, or `hstsExpiration: 8760h`). Anything less is a startup error. |
+| No HSTS | `hstsExpiration: 0`, or `HSTSExpiration: prefab.HSTSDisabled` |
+| Behind a TLS-terminating proxy or load balancer | not sent by default; set `hstsExpiration` (or send the header from the proxy) |
+
+`hstsExpiration` is a duration with a unit and is sent in whole seconds. The
+smallest accepted value is `1s`; `max-age=0` would tell browsers to forget the
+policy, so prefab never sends it.
+
+### Headers that are off by default
+
+These depend on the application, and a wrong value breaks a frontend, so
+prefab sends them only when configured. Recommended starting points:
+
+| Header | Recommended value | What it can break |
+|--------|-------------------|-------------------|
+| `contentSecurityPolicy` | JSON-only API: `default-src 'none'; frame-ancestors 'none'`. Server that also serves a frontend: start from `default-src 'self'; frame-ancestors 'none'` and add the sources the frontend needs. | Inline scripts and styles, third-party scripts, fonts and analytics that the policy does not list. |
+| `crossOriginOpenerPolicy` | `same-origin` | Popup flows that use `window.opener` across origins (some OAuth and payment popups). Use `same-origin-allow-popups` for those. |
+| `crossOriginResourcePolicy` | `same-origin`, or `same-site` when a sibling subdomain loads your resources | Other sites embedding your images, scripts or downloads. |
+| `permissionsPolicy` | `camera=(), microphone=(), geolocation=()` plus any other feature you do not use | Features you disable. |
+
+The policy applies to every response from the server. If the API and a
+frontend need different policies, serve them from different hosts or set the
+header in the frontend's own handler.
+
+Not implemented: prefab does not mask CSRF tokens per response, so the usual
+BREACH considerations apply to gzip-compressed responses that contain both a
+secret and attacker-controlled input.
+
+## HTTP Server Limits
+
+One HTTP server carries plain HTTP, the Gateway, SSE and gRPC (HTTP/2, or h2c
+without TLS).
+
+| Config key | Option | Default | Meaning |
+|------------|--------|---------|---------|
+| `server.readHeaderTimeout` | `WithReadHeaderTimeout` | `10s` | Time allowed to send the request headers. Protects against slow-header (Slowloris) connections. |
+| `server.idleTimeout` | `WithIdleTimeout` | `120s` | How long an idle keep-alive connection, or an HTTP/2 connection with no open streams, is kept. |
+| `server.maxHeaderBytes` | `WithMaxHeaderBytes` | `1048576` | Maximum size of the request headers, in bytes as a whole number (`1MB` is rejected). At least `4096`: the Gateway's own loopback requests pass through the same limit. |
+| `server.readTimeout` | `WithReadTimeout` | `0` (none) | Hard limit for reading a whole request, body included. |
+| `server.writeTimeout` | `WithWriteTimeout` | `0` (none) | Hard limit for writing a response. |
+| `server.maxMsgSizeBytes` | `WithMaxRecvMsgSize` | 4 MiB | Maximum gRPC message size. |
+
+Durations need a unit (`10s`, `2m`); `0` turns a timeout off. A bare number, a
+negative value or an unknown unit (`1d`) is rejected at startup. A key that is
+present but empty is treated as not set and gets the default. Configuration
+is validated before options are applied, so an invalid config value stops the
+server even if an option would have replaced it.
+
+**Read and write timeouts are off by default on purpose.** They are absolute
+deadlines per request (per stream on HTTP/2), not idle timeouts. A
+`writeTimeout` of `30s` ends every SSE stream (`WithSSEStream`),
+server-streaming gRPC call and large download after 30 seconds, however active
+it is; a `readTimeout` does the same to uploads and client-streaming calls.
+Set them only if every endpoint on the server finishes within the limit.
+Otherwise bound slow request bodies per handler (`http.MaxBytesReader`,
+`http.NewResponseController(w).SetReadDeadline`) or at a reverse proxy.
 
 ## Authentication Security
 
@@ -427,11 +550,38 @@ When using authentication plugins, follow these security practices:
 
 ## TLS Configuration
 
-Prefab's built-in TLS config sets only the protocol versions (TLS 1.2 minimum)
-and ALPN, and otherwise inherits Go's defaults. Since Go 1.24 those defaults
-include the hybrid post-quantum key exchange `X25519MLKEM768`, so servers and
-clients built on prefab negotiate it automatically.
+Prefab's built-in TLS config sets only the protocol versions and ALPN, and
+otherwise inherits Go's defaults.
 
+```yaml
+server:
+  tls:
+    certFile: ./certs/cert.pem
+    keyFile: ./certs/key.pem
+    minVersion: "1.3"   # "1.2" (default) or "1.3"
+```
+
+```go
+prefab.New(
+    prefab.WithTLS("./certs/cert.pem", "./certs/key.pem"),
+    prefab.WithTLSMinVersion(tls.VersionTLS13),
+)
+```
+
+The minimum version is TLS 1.2 by default. Versions below 1.2 cannot be
+enabled; with TLS on, the server refuses to start. The setting is not checked
+when TLS is off, and `WithTLSMinVersion(0)` keeps the default.
+
+**Post-quantum key exchange.** Since Go 1.24 the default key exchange groups
+include the hybrid post-quantum group `X25519MLKEM768`, so servers and clients
+built on prefab negotiate it automatically, but **only on TLS 1.3
+connections**. A client that negotiates TLS 1.2 gets a classical key exchange,
+which is exposed to "harvest now, decrypt later". Set `minVersion: "1.3"` when
+all of your clients support TLS 1.3 to rule that out. Certificates (RSA/ECDSA)
+remain classical either way.
+
+Prefab does not expose `CurvePreferences` or `CipherSuites`: leaving them unset
+is what keeps Go's maintained defaults, including the hybrid group, in effect.
 If your application builds its own `tls.Config` (for outbound clients, or a
 custom listener), do not set `CurvePreferences` unless you have to: setting it
 without including `tls.X25519MLKEM768` silently disables the hybrid key

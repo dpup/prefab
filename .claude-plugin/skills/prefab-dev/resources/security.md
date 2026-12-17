@@ -128,29 +128,57 @@ auth:
 
 ## Security Headers
 
-Configure security headers in YAML:
+Defaults, with nothing configured:
+
+- `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: strict-origin-when-cross-origin` (always).
+- `X-Frame-Options: SAMEORIGIN`. Set `xFrameOptions: DENY`, or `NONE` to send
+  no header.
+- `Strict-Transport-Security: max-age=31536000` when the server terminates TLS
+  itself. Set `hstsExpiration: 0` to turn it off. Behind a TLS-terminating
+  proxy nothing is sent unless `hstsExpiration` is set. `includeSubDomains` is
+  opt-in (`hstsIncludeSubdomains: true`), in config and in the struct;
+  `hstsPreload` requires it and at least one year, or the server refuses to
+  start.
+- `hstsExpiration` and `corsMaxAge` are durations with a unit (`8760h`), at
+  least `1s`. `31536000` and `1y` are startup errors.
+- No `Content-Security-Policy`, `Cross-Origin-Opener-Policy`,
+  `Cross-Origin-Resource-Policy` or `Permissions-Policy`. They are
+  application-specific; set them explicitly.
+
+Configure in YAML:
 
 ```yaml
 server:
   security:
     xFrameOptions: DENY
-    hstsExpiration: 31536000s
+    hstsExpiration: 8760h
     hstsIncludeSubdomains: true
+    contentSecurityPolicy: "default-src 'self'; frame-ancestors 'none'"
+    crossOriginOpenerPolicy: same-origin
+    crossOriginResourcePolicy: same-origin
+    permissionsPolicy: "camera=(), microphone=(), geolocation=()"
     corsOrigins:
       - https://app.example.com
 ```
 
-Or via functional options:
+Or via functional options (replaces the configured headers as a whole; zero
+values get the defaults above):
 
 ```go
 s := prefab.New(
-    prefab.WithSecurityHeaders(prefab.SecurityHeaders{
-        XFrameOptions:        "DENY",
-        HStsExpiration:       31536000 * time.Second,
-        HStsIncludeSubdomains: true,
+    prefab.WithSecurityHeaders(&prefab.SecurityHeaders{
+        XFramesOptions:        prefab.XFramesOptionsDeny,
+        HSTSExpiration:        365 * 24 * time.Hour,
+        HSTSIncludeSubdomains: true,
+        ContentSecurityPolicy: "default-src 'none'; frame-ancestors 'none'",
     }),
 )
 ```
+
+Use `prefab.XFramesOptionsNone` and `prefab.HSTSDisabled` to switch a default
+off. In config, an empty or null key means "not set" (the default applies);
+switching off takes `xFrameOptions: NONE` or `hstsExpiration: 0`.
 
 ## CORS Configuration
 
@@ -160,15 +188,34 @@ server:
     corsOrigins:
       - https://app.example.com
       - https://admin.example.com
-    corsMethods:
+    corsAllowMethods:
       - GET
       - POST
       - PUT
       - DELETE
-    corsHeaders:
+    corsAllowHeaders:
       - Authorization
       - Content-Type
+      - X-Csrf-Protection
 ```
+
+## HTTP Server Limits
+
+```yaml
+server:
+  readHeaderTimeout: 10s   # default
+  idleTimeout: 120s        # default
+  maxHeaderBytes: 1048576  # default; whole bytes, at least 4096
+  readTimeout: 0           # default: none
+  writeTimeout: 0          # default: none
+```
+
+Options: `WithReadHeaderTimeout`, `WithIdleTimeout`, `WithMaxHeaderBytes`,
+`WithReadTimeout`, `WithWriteTimeout`.
+
+Do not set `readTimeout`/`writeTimeout` on a server that uses SSE
+(`WithSSEStream`), gRPC streaming, uploads or large downloads: they are hard
+per-request deadlines and cut those off.
 
 ## Input Validation
 
@@ -238,6 +285,8 @@ err := errors.New("authentication failed").
 
 Always use HTTPS in production. Prefab can be deployed behind a reverse proxy (nginx, Caddy, cloud load balancer) that handles TLS termination.
 
-Prefab's own TLS config inherits Go's default key exchange, which includes the hybrid post-quantum group `X25519MLKEM768` (Go 1.24+). If you build a custom `tls.Config`, leave `CurvePreferences` unset, or include `tls.X25519MLKEM768` in it, so the hybrid key exchange stays enabled.
+To have Prefab terminate TLS, set `server.tls.certFile` and `server.tls.keyFile` (or `prefab.WithTLS`). The minimum version is TLS 1.2; set `server.tls.minVersion: "1.3"` (or `prefab.WithTLSMinVersion(tls.VersionTLS13)`) to require TLS 1.3. Versions below 1.2 are rejected at startup.
+
+Prefab's own TLS config inherits Go's default key exchange, which includes the hybrid post-quantum group `X25519MLKEM768` (Go 1.24+). It is only negotiated on TLS 1.3 connections, so require TLS 1.3 if all clients support it. If you build a custom `tls.Config`, leave `CurvePreferences` unset, or include `tls.X25519MLKEM768` in it, so the hybrid key exchange stays enabled.
 
 For complete documentation, see [/docs/security.md](/docs/security.md).

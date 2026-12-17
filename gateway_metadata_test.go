@@ -2,12 +2,15 @@ package prefab
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -173,9 +176,10 @@ func registerGWTestGateway(ctx context.Context, mux *runtime.ServeMux, endpoint 
 }
 
 type gwTestEnv struct {
-	t    *testing.T
-	base string // http://host:port
-	addr string // host:port
+	t      *testing.T
+	base   string // http://host:port, or https://host:port with WithTLS
+	addr   string // host:port
+	server *Server
 }
 
 // startGWTestServer starts a real prefab server on a loopback port. The test
@@ -209,8 +213,18 @@ func startGWTestServer(t *testing.T, opts ...ServerOption) *gwTestEnv {
 	// Ready means an HTTP request went through the gateway and the loopback
 	// gRPC connection, not merely that the port accepts connections (it does
 	// from the moment the listener is opened).
-	e := &gwTestEnv{t: t, base: "http://" + addr, addr: addr}
+	e := &gwTestEnv{t: t, base: "http://" + addr, addr: addr, server: s}
 	client := &http.Client{Timeout: 2 * time.Second}
+	if s.certFile != "" {
+		e.base = "https://" + addr
+		pemBytes, err := os.ReadFile(s.certFile)
+		require.NoError(t, err)
+		pool := x509.NewCertPool()
+		require.True(t, pool.AppendCertsFromPEM(pemBytes))
+		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
+		t.Cleanup(tr.CloseIdleConnections)
+		client.Transport = tr
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		select {
@@ -617,8 +631,16 @@ func TestNew_RejectsUnsafeSecurityHeadersAtStartup(t *testing.T) {
 			err:     ErrCORSWildcardCredentials,
 		},
 		"hsts preload with short expiration": {
-			headers: &SecurityHeaders{HSTSExpiration: time.Hour, HSTSPreload: true},
+			headers: &SecurityHeaders{HSTSExpiration: time.Hour, HSTSIncludeSubdomains: true, HSTSPreload: true},
 			err:     ErrBadHSTSExpiration,
+		},
+		"hsts preload without includeSubDomains": {
+			headers: &SecurityHeaders{HSTSExpiration: DefaultHSTSExpiration, HSTSPreload: true},
+			err:     ErrHSTSPreloadSubdomains,
+		},
+		"hsts expiration under a second": {
+			headers: &SecurityHeaders{HSTSExpiration: 31536000}, // Nanoseconds, not seconds.
+			err:     ErrHSTSExpirationTooShort,
 		},
 	}
 	for name, tt := range tests {

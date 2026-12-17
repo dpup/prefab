@@ -65,9 +65,9 @@ export PF__MYAPP__MAX_RETRIES=5
 ```go
 s := prefab.New(
     prefab.WithPort(8080),
-    prefab.WithSecurityHeaders(prefab.SecurityHeaders{
-        XFrameOptions: "DENY",
-        HStsExpiration: 31536000 * time.Second,
+    prefab.WithSecurityHeaders(&prefab.SecurityHeaders{
+        XFramesOptions: prefab.XFramesOptionsDeny,
+        HSTSExpiration: 365 * 24 * time.Hour,
     }),
 )
 
