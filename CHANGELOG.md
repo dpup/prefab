@@ -79,6 +79,29 @@ finished. More breaking changes will be added to this list before it ships.
 - **Google OAuth state has a single valid encoding.** The MAC now covers the state payload exactly as transmitted and is compared as text. Before, it was computed over a re-encoding of the parsed JSON, so states with extra or duplicate members, different key casing, whitespace or alternative base64 were accepted as equivalent. State parameters issued by earlier versions do not verify.
 - **The post-login destination of a Google login is fixed when the login starts.** The `redirect_uri` presented with the authorization code must equal the one validated at the start of the login, in addition to passing `auth.ValidateRedirectURI` again.
 - **Breaking: over HTTP, a Google `idtoken` is only accepted in a `POST`.** `GET /api/auth/login?provider=google&creds[idtoken]=...` is rejected, as is any request whose HTTP method is not exactly one `POST` (HEAD, method overrides, a `Grpc-Metadata-Pf-Http-Method` header): GET requests are exempt from CSRF checks, so such a link could sign whoever followed it in to the token owner's account. Native GRPC callers are unaffected.
+- **Breaking:** The gateway no longer forwards `Grpc-Metadata-*` request headers
+  as gRPC metadata. A client could use them to add a second `pf-http-method`
+  value and skip CSRF verification in `auto` mode, to satisfy the CSRF header
+  check without sending `X-CSRF-Protection`, and to inject `pf-header-*`,
+  `authorization`, `grpcgateway-cookie` or `x-forwarded-for` metadata past the
+  `WithIncomingHeaders` allow-list.
+- CSRF `auto` mode fails closed: verification is skipped only when
+  `pf-http-method` is absent (native gRPC client) or is a single safe method.
+  Duplicated, empty or unrecognized values are verified.
+- **Breaking:** The gateway ignores the `X-HTTP-Method-Override` header. A
+  form-encoded `POST` with `X-HTTP-Method-Override: GET` was treated as a `GET`
+  and skipped CSRF verification in `auto` mode.
+- Requests are handed to the gRPC server only when their media type is
+  `application/grpc` or `application/grpc+<codec>`. A Content-Type that merely
+  contained `application/grpc` (for example in a parameter) used to be routed
+  there.
+- `x-forwarded-proto`, `forwarded` and `x-real-ip` are reserved metadata keys
+  and cannot be forwarded from `Grpc-Metadata-*` headers.
+- **Breaking:** The `X-CSRF-Protection` header must have the value `1`.
+  Previously any non-empty value passed.
+- **Breaking:** `prefab.New` panics when a wildcard CORS origin is combined
+  with `corsAllowCredentials`, or HSTS preload with an expiration under one
+  year. Previously every request failed with a 500.
 
 ### Added
 
@@ -90,6 +113,14 @@ finished. More breaking changes will be added to this list before it ships.
 - `server.security.secureCookies` config key (`PF__SERVER__SECURITY__SECURE_COOKIES`) and `prefab.WithSecureCookies(bool)` to state explicitly whether cookies are `Secure`: `true` behind a TLS-terminating proxy whose `address` is not https, `false` only for deployments really served over plain http.
 - `auth.IdentityCookieName(ctx)`, `prefab.CSRFCookieName(ctx)` and `serverutil.CookieName(ctx, name)` return the cookie name in use for a request. `serverutil.SecureCookies(ctx)` reports whether cookies for the request must be `Secure`; `serverutil.WithCookieMode` sets it in tests, and `serverutil.CookieModeInjector` is what the server uses per request (it also scopes the once-only warnings to one server).
 - `serverutil.SendNoStore(ctx)` (GRPC handlers) and `serverutil.SetNoStore(w)` (HTTP handlers) mark a response as uncacheable.
+- `serverutil.HTTPMethods`, `serverutil.HTTPHeaderValues`,
+  `serverutil.IsReservedMetadataKey`, `serverutil.ValidateIncomingHeaders`.
+- `SecurityHeaders.Validate`.
+- `prefab.WithListener` serves on a caller-supplied `net.Listener`; the
+  gateway and SSE loopback connections use its address.
+- A `Grpc-Metadata-<key>` header can be forwarded as bare metadata `<key>` by
+  listing its full name in `server.incomingHeaders` / `WithIncomingHeaders`,
+  unless the key is reserved.
 
 ### Changed
 
@@ -117,6 +148,12 @@ finished. More breaking changes will be added to this list before it ships.
 ### Documentation
 
 - `docs/security.md` has a new "Cookies" section: names, when cookies are `Secure`, the `__Host-` prefix, the `SameSite` choices and caching. README, `docs/configuration.md` and the prefab-dev skill are updated to match.
+- docs/security.md: how the CSRF header shortcut depends on `corsAllowHeaders`
+  and `corsOrigins`, how `auto` mode decides, the trust model for native gRPC
+  clients, which HTTP headers become gRPC metadata, and the known limitation
+  that the auth plugin's `GET` login and logout bindings are not CSRF-checked. Corrected the
+  double-submit example (the token goes in the `csrf-token` query parameter)
+  and the `corsAllowHeaders` key name.
 
 ## [0.6.2] - 2026-12-17
 

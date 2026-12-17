@@ -25,23 +25,25 @@ CSRF mode values:
 
 Prefab implements CSRF protection in two ways:
 
-1. **X-CSRF-Protection header**: For XHR/fetch requests, set the header:
+1. **X-CSRF-Protection header**: For XHR/fetch requests, set the header to `1`:
    ```javascript
    fetch("/api/resources", {
      method: "POST",
      headers: {
        "Content-Type": "application/json",
-       "X-CSRF-Protection": 1,
+       "X-CSRF-Protection": "1",
      },
      credentials: "include",
      body: JSON.stringify(data),
    });
    ```
+   The value must be exactly `1`. Any other value is treated as if the header
+   were missing.
 
-2. **Double-submit cookie**: For form submissions and full-page navigation, use:
+2. **Double-submit cookie**: For form submissions and full-page navigation,
+   pass the token in the `csrf-token` query parameter:
    ```html
-   <form action="/api/resources" method="post">
-     <input type="hidden" name="csrf-token" value="${token}">
+   <form action="/api/resources?csrf-token=${token}" method="post">
      <!-- form fields -->
      <button type="submit">Submit</button>
    </form>
@@ -194,6 +196,143 @@ any other gateway (`/api/...`) response that sets a cookie is forced to
 own responses, call `serverutil.SendNoStore(ctx)` from a GRPC handler or
 `serverutil.SetNoStore(w)` from an HTTP handler.
 
+### The CSRF header and CORS
+
+The header check works because a page on another site cannot add a custom
+header to a request unless the server approves it in a CORS preflight. Your
+CORS configuration therefore decides who may use the shortcut:
+
+- **Same-origin frontends** need no CORS configuration. Leave
+  `x-csrf-protection` out of `corsAllowHeaders`.
+- **Frontends on another origin** must list the header in
+  `server.security.corsAllowHeaders`. Every origin in
+  `server.security.corsOrigins` can then pass CSRF checks with the header alone,
+  using the visitor's cookies if `corsAllowCredentials` is set. Only list
+  origins you would trust with a logged-in user's session.
+- **Wildcard origin (`corsOrigins: ["*"]`)** cannot be combined with
+  `corsAllowCredentials`; the server refuses to start
+  (`ErrCORSWildcardCredentials`). Browsers will not attach cookies to a
+  wildcard-CORS request, so listing `x-csrf-protection` alongside `*` does not
+  expose cookie-authenticated users. It does let any website call the API
+  without cookies, so do not use a wildcard for a server that trusts callers
+  by network location.
+
+Clients that authenticate with an `Authorization` header are not at risk from
+CSRF, but in `auto` mode they still have to send `X-CSRF-Protection: 1` on
+non-safe methods when they call through the Gateway.
+
+```yaml
+server:
+  security:
+    corsOrigins:
+      - https://app.example.com   # trusted: may act for logged-in users
+    corsAllowHeaders:
+      - content-type
+      - x-csrf-protection
+    corsAllowCredentials: true
+```
+
+### How `auto` mode decides
+
+The Gateway records the HTTP method of each request in gRPC metadata
+(`pf-http-method`), and the CSRF interceptor acts on it:
+
+| Request | `auto` mode |
+|---------|-------------|
+| Through the Gateway, `GET`, `HEAD` or `OPTIONS` | not checked |
+| Through the Gateway, any other method | checked |
+| Native gRPC client (no `pf-http-method` metadata) | not checked |
+| `pf-http-method` present more than once, empty or unrecognized | checked |
+
+Trust model:
+
+- An HTTP client cannot set, replace or duplicate `pf-http-method`; it is always
+  the method on the request line. The Gateway does not forward client-chosen
+  metadata keys (see below), and the Gateway's `X-HTTP-Method-Override` header
+  is disabled, so a form-encoded `POST` cannot ask to be treated as a `GET`.
+- The client does choose which method it sends, and so which binding handles
+  the request. Two consequences:
+  - A form-encoded `POST` to a path that only has a `GET` binding is still
+    routed to that RPC (a gRPC Gateway fallback). It is recorded as `POST` and
+    is CSRF-checked.
+  - An RPC with a `GET` binding can be called with `GET`, and `auto` mode does
+    not check `GET`. "Safe method" is a promise the RPC has to keep: an RPC that
+    changes state must not have a `GET` binding, or must set
+    `csrf_mode = "on"`. See the known limitation below.
+- A native gRPC client is not a browser. It chooses all of its own metadata,
+  including `pf-http-method`, `pf-header-*` and `grpcgateway-cookie`, and can
+  only present credentials it already holds, so there is no CSRF to prevent.
+  Treat `serverutil.HTTPMethod` and `serverutil.HTTPHeader` as a description of
+  the request, never as proof that it came through the Gateway.
+- Browsers cannot make native gRPC requests cross-site: `application/grpc` is
+  not a content type a form or a no-CORS `fetch` can send. The server hands a
+  request to the gRPC server only when it is HTTP/2 and its media type is
+  exactly `application/grpc` or `application/grpc+<codec>` (case-insensitive,
+  parameters ignored). A content type that merely contains that text, such as
+  `text/plain; application/grpc`, is served as ordinary HTTP.
+- The interceptor covers unary RPCs. Use `csrf_mode = "on"` for an RPC that
+  must always be checked, whatever the transport.
+
+### Known limitation: `GET` bindings on login and logout
+
+The auth plugin's `AuthService` exposes `Login` and `Logout` on both `GET` and
+`POST` (`/api/auth/login`, `/api/auth/logout`). Both use `auto` mode, so the
+`GET` forms are **not** CSRF-checked:
+
+- **Logout CSRF.** Any page can sign a visitor out by navigating to, or
+  embedding (`<img src=...>`), `GET /api/auth/logout`.
+- **Login CSRF.** Any page can navigate a visitor to
+  `GET /api/auth/login?provider=...&...` with credentials or a token the
+  attacker chose, signing the visitor in to the attacker's account. What the
+  visitor then does (saving a payment method, uploading a document) lands in
+  that account. The parameters travel in the URL, so they also reach access
+  logs and browser history.
+
+The `GET` bindings exist because some login providers complete in a top-level
+navigation (magic links, OAuth callbacks), where a `POST` with a CSRF header is
+not possible. They are unchanged in this release. Until they are narrowed:
+
+- Do not treat "the user is signed in" as proof of who is at the keyboard for
+  sensitive actions; re-check identity (show the account, ask for the password
+  again) before, for example, attaching a payment method.
+- If your application does not need them, block `GET /api/auth/login` and
+  `GET /api/auth/logout` at your proxy and use the `POST` bindings with
+  `X-CSRF-Protection: 1`.
+- In your own services, never put a `GET` binding on an RPC that changes state.
+
+## HTTP Headers and gRPC Metadata
+
+The Gateway forwards a limited set of HTTP request headers to gRPC handlers:
+
+| HTTP header | gRPC metadata key | Read with |
+|-------------|-------------------|-----------|
+| On the allow-list (`server.incomingHeaders`, `WithIncomingHeaders`, plus everything in `corsAllowHeaders`) | `pf-header-<name>` | `serverutil.HTTPHeader(ctx, name)` |
+| Permanent HTTP headers: `Authorization`, `Cookie`, `Origin`, `User-Agent`, `If-None-Match`, ... | `grpcgateway-<name>` (and `authorization`) | `serverutil.HTTPHeader(ctx, name)` |
+| Anything else, including `Grpc-Metadata-*` | not forwarded | |
+
+Unlike a stock gRPC Gateway, prefab does **not** forward `Grpc-Metadata-<key>`
+headers as metadata `<key>`. That pass-through lets the client pick the
+metadata key, which would let it forge the keys above. If a client needs to
+send a specific bare metadata key, allow-list the full header name:
+
+```yaml
+server:
+  incomingHeaders:
+    - x-tenant                     # serverutil.HTTPHeader(ctx, "x-tenant")
+    - grpc-metadata-x-request-id   # metadata key "x-request-id"
+```
+
+Keys reserved by prefab, the Gateway or gRPC (`pf-*`, `grpcgateway-*`,
+`grpc-*`, `authorization`, `cookie`, `csrf-token`, `x-forwarded-for`,
+`x-forwarded-host`, `x-forwarded-proto`, `forwarded`, `x-real-ip`,
+`content-type`, `user-agent`, `host`, `te`, `connection`) cannot be
+allow-listed this way; the server refuses to start. The check ignores case and
+surrounding whitespace; `serverutil.IsReservedMetadataKey` is the single source
+of this list.
+
+Request headers are always chosen by the client. The allow-list controls which
+headers handlers can see; it does not make their values trustworthy.
+
 ## Security Headers
 
 Prefab can be configured to set security headers:
@@ -215,7 +354,7 @@ server:
     corsAllowedMethods:
       - GET
       - POST
-    corsAllowedHeaders:
+    corsAllowHeaders:
       - x-csrf-protection
     corsAllowCredentials: true
     corsMaxAge: 72h

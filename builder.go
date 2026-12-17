@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -89,6 +90,16 @@ func New(opts ...ServerOption) *Server {
 	// Add headers from CORS allow-list to propagate to the gRPC server. (Dupes don't matter)
 	b.incomingHeaders = append(b.incomingHeaders, b.securityHeaders.CORSAllowHeaders...)
 
+	// Fail at startup, rather than on every request, for configuration that
+	// prefab refuses to serve.
+	if err := serverutil.ValidateIncomingHeaders(b.incomingHeaders); err != nil {
+		panic("prefab: invalid incoming header allow-list (server.incomingHeaders, WithIncomingHeaders, " +
+			"server.security.corsAllowHeaders): " + err.Error())
+	}
+	if err := b.securityHeaders.Validate(); err != nil {
+		panic("prefab: invalid security headers (server.security.*, WithSecurityHeaders): " + err.Error())
+	}
+
 	return b.build()
 }
 
@@ -97,6 +108,7 @@ type builder struct {
 	logger          logging.Logger
 	host            string
 	port            int
+	listener        net.Listener
 	incomingHeaders []string
 	certFile        string
 	keyFile         string
@@ -119,8 +131,21 @@ func (b *builder) build() *Server {
 		b.baseContext = context.Background()
 	}
 
+	// An injected listener is the source of truth for where the server lives:
+	// the gateway's loopback endpoint and the SSE client are derived from it.
+	var endpoint string
+	if b.listener != nil {
+		b.host, b.port, endpoint = listenerEndpoint(b.listener)
+	}
+
 	gatewayOpts := b.buildGatewayOpts()
 	gateway := runtime.NewServeMux(
+		// The real HTTP method is recorded in metadata and drives CSRF "auto"
+		// mode. Do not let a client rewrite it: with the override enabled a
+		// form-encoded POST carrying `X-HTTP-Method-Override: GET` is dispatched
+		// as a GET.
+		runtime.WithDisableHTTPMethodOverride(),
+
 		// Override default JSON marshaler so that 0, false, and "" are emitted as
 		// actual values rather than undefined. This allows for better handling of
 		// PB wrapper types that allow for true, false, null.
@@ -147,7 +172,9 @@ func (b *builder) build() *Server {
 		// Support form encoded payloads.
 		runtime.WithMarshalerOption("application/x-www-form-urlencoded", &formDecoder{}),
 
-		// Support for standard headers plus propriety application headers.
+		// Forward permanent HTTP headers plus allow-listed application headers.
+		// Client-chosen metadata keys (Grpc-Metadata-*) are not forwarded; see
+		// serverutil.HeaderMatcher.
 		runtime.WithIncomingHeaderMatcher(serverutil.HeaderMatcher(b.incomingHeaders)),
 
 		// By default standard headers and metadata prefixed with Grpc-Metadata-
@@ -176,6 +203,8 @@ func (b *builder) build() *Server {
 		baseContext: ctx,
 		host:        b.host,
 		port:        b.port,
+		listener:    b.listener,
+		endpoint:    endpoint,
 		certFile:    b.certFile,
 		keyFile:     b.keyFile,
 		httpMux:     http.NewServeMux(),
@@ -234,7 +263,6 @@ func (b *builder) buildGatewayOpts() []grpc.DialOption {
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
-	// TODO: Allow a local connection for testing.
 	return opts
 }
 
@@ -283,10 +311,44 @@ func WithPort(port int) ServerOption {
 	}
 }
 
-// WithIncomingHeaders specifies a safe-list of headers that can be forwarded
-// via gRPC metadata with the `prefab` prefix. Headers that are allowed by
-// the CORS security config are automatically added to this list,
-// see WithSecurityHeaders.
+// WithListener makes the server serve on a listener that the caller has
+// already opened, instead of binding `server.host`:`server.port` in Start. The
+// host and port settings are ignored. The server takes ownership of the
+// listener and closes it when Start returns.
+//
+// The gateway's loopback gRPC connection and the SSE client dial the
+// listener's address (`localhost:<port>` when it is bound to a wildcard
+// address, `unix://<path>` for a Unix socket), so the listener must be
+// reachable through the network stack: an in-memory listener such as bufconn
+// serves requests but the gateway cannot dial it. With WithTLS the certificate
+// must be valid for that address.
+//
+// Typical uses are socket activation and tests, which can bind port 0 and keep
+// the port from the moment it is allocated:
+//
+//	ln, err := net.Listen("tcp", "127.0.0.1:0")
+//	// handle err
+//	s := prefab.New(prefab.WithListener(ln))
+//	go s.Start()
+//	// Requests to ln.Addr() are queued until the server accepts them.
+func WithListener(ln net.Listener) ServerOption {
+	return func(b *builder) {
+		b.listener = ln
+	}
+}
+
+// WithIncomingHeaders specifies a safe-list of HTTP request headers that the
+// Gateway forwards to gRPC handlers, where they are read with
+// serverutil.HTTPHeader. Headers that are allowed by the CORS security config
+// are automatically added to this list, see WithSecurityHeaders.
+//
+// Apart from this list only the permanent HTTP headers (Authorization, Cookie,
+// Origin, User-Agent, ...) are forwarded. The gRPC Gateway's generic
+// `Grpc-Metadata-<key>` pass-through is disabled, because it lets a client pick
+// the metadata key. To forward one such header as bare metadata, list its full
+// name, e.g. "Grpc-Metadata-X-Request-Id" (forwarded as `x-request-id`). Names
+// that map to metadata reserved by prefab, the Gateway or gRPC (`pf-*`,
+// `grpcgateway-*`, `grpc-*`, `authorization`, ...) are rejected at startup.
 //
 // Config key: `server.incomingHeaders`.
 func WithIncomingHeaders(headers ...string) ServerOption {

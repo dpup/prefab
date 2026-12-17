@@ -287,7 +287,7 @@ rpc Get(Request) returns (Response) {
 }
 ```
 
-CSRF Protection comes in two forms, an `X-CSRF-Protection` header, which can be
+CSRF Protection comes in two forms, an `X-CSRF-Protection: 1` header, which can be
 set on XHR requests, or a [signed double-submit cookie](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#signed-double-submit-cookie-recommended),
 which are to be used for form posts and full-page navigations.
 
@@ -311,7 +311,7 @@ fetch("/api/users/154", {
   method: "PATCH",
   headers: {
     "Content-Type": "application/json",
-    "X-CSRF-Protection": 1,
+    "X-CSRF-Protection": "1",
   },
   credentials: "include",
   body: JSON.stringify({
@@ -319,6 +319,12 @@ fetch("/api/users/154", {
   }),
 });
 ```
+
+The header value must be exactly `1`. If your frontend is served from another
+origin, the header has to be listed in `corsAllowHeaders`, which lets every
+origin in `corsOrigins` act for a logged-in user. See
+[docs/security.md](./docs/security.md#the-csrf-header-and-cors) for the details
+and for how `auto` mode treats native gRPC clients.
 
 ### Security Headers
 

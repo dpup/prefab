@@ -652,12 +652,9 @@ func TestGoogleFlow_idTokenRequiresPost(t *testing.T) {
 		{name: "GET with a second, unknown method value", method: http.MethodGet, path: inQuery, headers: map[string]string{smuggle: "x"}},
 		{name: "GET with an empty second method value", method: http.MethodGet, path: inQuery, headers: map[string]string{smuggle: ""}},
 		{name: "HEAD", method: http.MethodHead, path: inQuery},
-		{name: "POST overridden to GET", method: http.MethodPost, path: inQuery, headers: map[string]string{
-			"Content-Type": "application/x-www-form-urlencoded", "X-HTTP-Method-Override": "GET"}},
-		{name: "POST with a duplicated method value", method: http.MethodPost, path: "/api/auth/login", body: jsonBody,
-			headers: json(map[string]string{smuggle: "POST"})},
-		{name: "POST with a conflicting method value", method: http.MethodPost, path: "/api/auth/login", body: jsonBody,
-			headers: json(map[string]string{smuggle: "GET"})},
+		// The gateway drops Grpc-Metadata-* request headers and ignores
+		// X-HTTP-Method-Override, so a POST cannot be given a second or a
+		// different method value over HTTP: those requests are plain POSTs.
 	} {
 		t.Run("rejected: "+tt.name, func(t *testing.T) {
 			r := request(t, tt.method, base+tt.path, tt.headers, tt.body)

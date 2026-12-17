@@ -58,6 +58,60 @@ server:
     secureCookies: true
 ```
 
+CSRF modes: `"auto"` (default; checks non-safe HTTP methods that arrive through
+the Gateway), `"on"` (always), `"off"` (never).
+
+Clients pass the check in one of two ways:
+
+- XHR/fetch: send the header `X-CSRF-Protection: 1`. The value must be exactly
+  `1`.
+- Forms and navigations: pass the token from `/api/meta/config` (or the `pf-ct`
+  cookie) in the `csrf-token` query parameter.
+
+Rules to follow:
+
+- The header check relies on CORS. A same-origin frontend needs no CORS config.
+  A frontend on another origin must list `x-csrf-protection` in
+  `server.security.corsAllowHeaders`; every origin in `corsOrigins` can then
+  act for a logged-in user, so only list origins you fully trust.
+- `corsOrigins: ["*"]` with `corsAllowCredentials: true` is rejected at startup.
+- `pf-http-method` is always the real request method: `Grpc-Metadata-*` and
+  `X-HTTP-Method-Override` cannot change it. `auto` mode does not check `GET`,
+  so never give a state-changing RPC a `GET` binding (or set
+  `csrf_mode = "on"`).
+- Known limitation: the auth plugin's `Login` and `Logout` have `GET` bindings
+  in `auto` mode, so `GET /api/auth/logout` (forced logout) and
+  `GET /api/auth/login?...` (login CSRF with attacker-chosen credentials) are
+  not CSRF-checked. Prefer the `POST` bindings; block the `GET` forms at the
+  proxy if the app does not need them. See docs/security.md.
+- Requests reach the gRPC server only when the media type is exactly
+  `application/grpc` or `application/grpc+<codec>`.
+- Native gRPC clients send no `pf-http-method` metadata and are not checked in
+  `auto` mode. They control all of their own metadata, so never treat
+  `serverutil.HTTPMethod` or `serverutil.HTTPHeader` as proof that a request
+  came through the Gateway.
+
+## HTTP Headers in gRPC Handlers
+
+Only allow-listed headers and the permanent HTTP headers (`Authorization`,
+`Cookie`, `Origin`, ...) reach gRPC handlers. Read them with
+`serverutil.HTTPHeader(ctx, "x-tenant")`.
+
+```go
+s := prefab.New(
+    prefab.WithIncomingHeaders("X-Tenant"),
+)
+```
+
+`Grpc-Metadata-<key>` request headers are **not** forwarded (unlike a stock gRPC
+Gateway), because they would let a client forge internal metadata such as
+`pf-http-method`. To forward one as bare metadata, allow-list its full name
+(`WithIncomingHeaders("Grpc-Metadata-X-Request-Id")` gives metadata key
+`x-request-id`). Reserved keys (`pf-*`, `grpcgateway-*`, `grpc-*`,
+`authorization`, `cookie`, `csrf-token`, `x-forwarded-for`, `x-forwarded-host`,
+`x-forwarded-proto`, `forwarded`, `x-real-ip`, `content-type`, `user-agent`,
+`host`, `te`, `connection`) cannot be allow-listed and fail at startup.
+
 ## Authentication Security
 
 - Use strong signing keys (minimum 256 bits)

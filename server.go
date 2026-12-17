@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -47,6 +48,14 @@ type Server struct {
 
 	// Port to listen on.
 	port int
+
+	// Listener supplied with WithListener. When set, Start serves on it instead
+	// of binding host:port.
+	listener net.Listener
+
+	// Address the gateway and SSE clients dial to reach this server. Only set
+	// when a listener was injected; otherwise derived from host and port.
+	endpoint string
 
 	// Location of certificate file, if TLS to be used.
 	certFile string
@@ -103,11 +112,15 @@ func (s *Server) GatewayArgs() (ctx context.Context, mux *runtime.ServeMux, endp
 	ctx = s.baseContext
 	mux = s.grpcGateway
 	opts = s.gatewayOpts
-	if s.host == "0.0.0.0" {
+	switch {
+	case s.endpoint != "":
+		// Derived from the listener passed to WithListener.
+		endpoint = s.endpoint
+	case s.host == "0.0.0.0":
 		// Special case of 0.0.0.0 is a listen-only IP, and must be changed into
 		// localhost in a containerized environment.
 		endpoint = fmt.Sprintf("localhost:%d", s.port)
-	} else {
+	default:
 		endpoint = fmt.Sprintf("%s:%d", s.host, s.port)
 	}
 	return
@@ -182,6 +195,11 @@ func (s *Server) RegisterService(
 func (s *Server) Start() error {
 	ctx := context.WithValue(s.baseContext, ctxKey{}, s)
 
+	if s.listener != nil {
+		// The server owns an injected listener, including when it fails to start.
+		defer s.listener.Close()
+	}
+
 	// Initialize plugins on start.
 	if err := s.plugins.Init(ctx); err != nil {
 		return err
@@ -211,18 +229,23 @@ func (s *Server) Start() error {
 		close(done)
 	}()
 
-	// TODO: Allow bufconn to be injected to allow tests to avoid the network.
-	var listenCfg net.ListenConfig
-	ln, err := listenCfg.Listen(ctx, "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
+	ln := s.listener
+	if ln == nil {
+		var listenCfg net.ListenConfig
+		ln, err = listenCfg.Listen(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("failed to listen: %w", err)
+		}
+		defer ln.Close()
+	} else {
+		addr = ln.Addr().String()
+		s.httpServer.Addr = addr
 	}
-	defer ln.Close()
 
 	grpcHandler := s.grpcServer
 	httpHandler := gziphandler.GzipHandler(s.httpMux)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 2 && strings.Contains(r.Header.Get("Content-Type"), "application/grpc") {
+		if r.ProtoMajor == 2 && isGRPCContentType(r.Header.Get("Content-Type")) {
 			grpcHandler.ServeHTTP(w, r)
 		} else {
 			httpHandler.ServeHTTP(w, r)
@@ -285,3 +308,36 @@ func (s *Server) Shutdown() error {
 }
 
 type ctxKey struct{}
+
+// isGRPCContentType reports whether a Content-Type header names a gRPC media
+// type: `application/grpc` or `application/grpc+<codec>`. The media type is
+// compared case-insensitively and parameters are ignored (RFC 9110, 8.3.1).
+//
+// A substring match is not enough: `text/plain; application/grpc` and
+// `multipart/form-data; boundary=application/grpc` are content types a browser
+// can send cross-site without a CORS preflight, and they must be served by the
+// HTTP mux, not handed to the gRPC server. `application/grpc-web` is not served
+// by the gRPC server either.
+func isGRPCContentType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	return mediaType == "application/grpc" || strings.HasPrefix(mediaType, "application/grpc+")
+}
+
+// listenerEndpoint returns the host and port to report for a listener, and the
+// gRPC target that the gateway and SSE clients dial to reach it.
+func listenerEndpoint(ln net.Listener) (host string, port int, endpoint string) {
+	switch a := ln.Addr().(type) {
+	case *net.TCPAddr:
+		host = a.IP.String()
+		if a.IP == nil || a.IP.IsUnspecified() {
+			// A wildcard address is listen-only; dial the loopback name instead.
+			return host, a.Port, net.JoinHostPort("localhost", strconv.Itoa(a.Port))
+		}
+		return host, a.Port, net.JoinHostPort(host, strconv.Itoa(a.Port))
+	case *net.UnixAddr:
+		return "", 0, "unix://" + a.Name
+	default:
+		return "", 0, ln.Addr().String()
+	}
+}

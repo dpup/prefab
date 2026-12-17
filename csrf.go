@@ -23,6 +23,9 @@ const (
 	// See https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#employing-custom-request-headers-for-ajaxapi
 	csrfHeader = "x-csrf-protection"
 
+	// Value the CSRF header must carry.
+	csrfHeaderValue = "1"
+
 	// Base name of the cookie used for storing the CSRF token. On the wire the
 	// name is "__Host-pf-ct" whenever the cookie is Secure, see CSRFCookieName.
 	csrfCookie = "pf-ct"
@@ -78,18 +81,30 @@ func SendCSRFToken(ctx context.Context, signingKey []byte) string {
 	return ct
 }
 
-// VerifyCSRF checks the incoming request for a CSRF token. It looks for the
-// token in the query params and cookies, and verifies that they match. If the
-// token is missing or invalid, an error is returned.
+// VerifyCSRF checks the incoming request for CSRF protection. A request
+// passes in one of two ways:
+//
+//  1. The `X-CSRF-Protection: 1` header (the OWASP custom request header
+//     pattern). A cross-site page cannot add a custom header without a CORS
+//     preflight, which only succeeds for origins in CORSOrigins that also list
+//     the header in CORSAllowHeaders. The value must be exactly "1"; any other
+//     value, or several differing values, does not count.
+//  2. The double-submit cookie: a `csrf-token` query parameter that matches the
+//     `pf-ct` cookie and carries a valid signature.
+//
+// If neither holds an error is returned.
 func VerifyCSRF(ctx context.Context, signingKey []byte) error {
-	if h := serverutil.HTTPHeader(ctx, csrfHeader); h != "" {
-		// Simply the presence of the header is enough.
+	header := serverutil.HTTPHeaderValues(ctx, csrfHeader)
+	if csrfHeaderSatisfied(header) {
 		return nil
 	}
 
 	md, _ := metadata.FromIncomingContext(ctx)
 	params := md.Get(csrfParam)
 	if len(params) == 0 || params[0] == "" {
+		if len(header) > 0 {
+			return errors.Codef(codes.FailedPrecondition, "csrf: the x-csrf-protection header must have the value %q", csrfHeaderValue)
+		}
 		return errors.Codef(codes.FailedPrecondition, "csrf: missing token in request (x-csrf-protection)")
 	}
 
@@ -103,6 +118,21 @@ func VerifyCSRF(ctx context.Context, signingKey []byte) error {
 	}
 
 	return verifyCSRFToken(fromCookie, signingKey)
+}
+
+// csrfHeaderSatisfied reports whether the CSRF header was sent with the
+// documented value. Every value must match, so a request that carries the
+// header twice with different values is not accepted.
+func csrfHeaderSatisfied(values []string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	for _, v := range values {
+		if v != csrfHeaderValue {
+			return false
+		}
+	}
+	return true
 }
 
 func csrfTokenFromCookie(ctx context.Context) string {
@@ -192,7 +222,36 @@ func csrfMetadataAnnotator(_ context.Context, r *http.Request) metadata.MD {
 	return metadata.New(md)
 }
 
-// GRPC interceptor that handles CSRF checks.
+// csrfInterceptor is the GRPC interceptor that handles CSRF checks.
+//
+// Trust model for "auto" mode. CSRF is an attack on browsers: a hostile page
+// makes the victim's browser send a request that carries the victim's cookies.
+// Browsers reach RPCs through the Gateway (cross-site pages cannot produce a
+// native `application/grpc` request without a CORS preflight), and the Gateway
+// attaches the real HTTP method as the `pf-http-method` metadata key. Nothing
+// the HTTP client sends can set, replace or duplicate that key:
+// serverutil.HeaderMatcher drops every `Grpc-Metadata-*` header that could name
+// it, and the Gateway's X-HTTP-Method-Override handling is disabled (see
+// builder.build), so the method cannot be rewritten before it is recorded. So
+// for a Gateway request there is exactly one value and it is the method on the
+// request line.
+//
+// The client still chooses which method to send. "auto" mode trusts that an
+// RPC bound to GET is safe to call cross-site; an RPC that changes state must
+// not have a GET binding, or must set csrf_mode to "on". The auth plugin's
+// Login and Logout RPCs have GET bindings and are a known exception, see
+// docs/security.md.
+//
+// A native gRPC caller is not a browser and controls all of its own metadata,
+// including `pf-http-method`, `pf-header-*` and `grpcgateway-cookie`. That is
+// not a CSRF concern: such a caller can only present credentials it already
+// holds. It is therefore allowed through when it sends no `pf-http-method`
+// (the normal case), and whatever it claims is taken at face value: claiming an
+// unsafe method makes the check stricter for that caller only.
+//
+// The decision fails closed. CSRF is skipped only when the key is absent, or
+// has exactly one value which is a safe method. Duplicated, empty or
+// unrecognized values are verified like an unsafe method.
 func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		mode := "auto"
@@ -206,12 +265,7 @@ func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 		}
 
 		if mode == "auto" {
-			if httpMethod := serverutil.HTTPMethod(ctx); httpMethod == "" {
-				// If no HTTP method, assume non-browser client and skip checks.
-				logging.Track(ctx, "server.csrf_mode", "auto-off")
-				return handler(ctx, req)
-			} else if httpMethod == "GET" || httpMethod == "HEAD" || httpMethod == "OPTIONS" {
-				// None mutating requests, generally don't need protection.
+			if !csrfRequiredForMethods(serverutil.HTTPMethods(ctx)) {
 				logging.Track(ctx, "server.csrf_mode", "auto-off")
 				return handler(ctx, req)
 			}
@@ -226,5 +280,26 @@ func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 		}
 
 		return handler(ctx, req)
+	}
+}
+
+// csrfRequiredForMethods decides whether "auto" mode enforces CSRF, given every
+// value of the `pf-http-method` metadata key. See csrfInterceptor.
+func csrfRequiredForMethods(methods []string) bool {
+	switch len(methods) {
+	case 0:
+		// Not a Gateway request: a native gRPC client, which is not subject to
+		// CSRF.
+		return false
+	case 1:
+		switch methods[0] {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			// Non-mutating requests don't need protection.
+			return false
+		}
+		return true
+	default:
+		// The Gateway only ever sends one value.
+		return true
 	}
 }
