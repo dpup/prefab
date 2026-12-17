@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"log"
 	"strings"
 	"sync"
@@ -449,6 +451,41 @@ func (ap *AuthPlugin) ServerOptions() []prefab.ServerOption {
 		prefab.WithRequestConfig(ap.injectBlocklist),
 		prefab.WithRequestConfig(ap.injectIdentityExtractors),
 	}
+}
+
+// UsesSigningKey reports whether key signs the same tokens as the key
+// identity tokens are signed with. It lets a plugin that signs its own tokens
+// refuse to share the identity token key, without the key itself being handed
+// out. It reports false before the auth plugin has been initialized.
+//
+// The comparison is on what HMAC-SHA256 does with a key, not on the bytes:
+// HMAC pads a key shorter than its block size with zero bytes and replaces a
+// longer one by its hash, so K and K followed by a NUL byte, or a 100 byte key
+// and its SHA-256 digest, produce identical signatures and count as the same
+// key here.
+func (ap *AuthPlugin) UsesSigningKey(key []byte) bool {
+	ap.signingKeyMu.RLock()
+	defer ap.signingKeyMu.RUnlock()
+	if len(ap.resolvedSigningKey) == 0 || len(key) == 0 {
+		return false
+	}
+	a, b := hmacSHA256Key(ap.resolvedSigningKey), hmacSHA256Key(key)
+	return hmac.Equal(a[:], b[:])
+}
+
+// hmacSHA256Key returns the block HMAC-SHA256 derives from a key before
+// mixing in the pads (RFC 2104): the key itself, or its digest if it is longer
+// than a block, padded with zero bytes to the block size. Two keys sign
+// identically exactly when these blocks are equal.
+func hmacSHA256Key(key []byte) [sha256.BlockSize]byte {
+	var block [sha256.BlockSize]byte
+	if len(key) > sha256.BlockSize {
+		sum := sha256.Sum256(key)
+		copy(block[:], sum[:])
+	} else {
+		copy(block[:], key)
+	}
+	return block
 }
 
 // AddLoginHandler can be called by other plugins to register login handlers.

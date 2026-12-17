@@ -243,6 +243,10 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** a token is not accepted when its revocation cannot be checked: `auth.IsBlocked` and `auth.ParseIdentityToken` return `auth.ErrNoBlocklist` on a context without a blocklist.
 - **Blocklist entries expire.** Entries are kept until every token for the session has expired (`auth.RevocationExpiry`) and then removed: the in-memory blocklist drops them as it is used, the storage-backed one is purged by a background loop (about hourly, at most 1000 entries per run, stopped at shutdown). Before, every logout added a row that was never removed.
 - The auth plugin refuses to start when the storage plugin cannot initialise the blocklist model, instead of logging the error and running without revocation.
+- **Breaking:** **Magic links are single use.** Redeeming a link records its ID in the auth plugin's blocklist until the link expires, and only the request that records it is logged in. Replayed and concurrent attempts fail with `magiclink.ErrLinkAlreadyUsed`; if the redemption cannot be recorded the login fails. With the default in-memory blocklist the guarantee holds per process and until a restart; use a shared, stored blocklist when running more than one instance.
+- **Breaking:** **Magic links are redeemed by POST only.** The emailed link opens a confirmation page served by the plugin (`/api/auth/magiclink/confirm`), and only submitting its form signs the user in, so mail scanners and link previews that fetch the link do not use it up. The form only works in the browser that was shown the page (a `SameSite=Strict` cookie must match a hidden field), so another site cannot submit a link on a visitor's behalf. `GET /api/auth/login?provider=magiclink&creds[token]=...` is rejected with `magiclink.ErrRedeemWithGET`.
+- **Magic-link and identity tokens cannot be used in place of one another.** Link tokens carry the JWT type `magiclink+jwt` and only that type is accepted as a link; identity token parsing rejects tokens that declare any type other than `JWT`. A link must carry a token ID and an email.
+- **Breaking:** The magiclink plugin refuses to start when `auth.magiclink.signingKey` is the same HMAC key as `auth.signingKey` (the same bytes, or bytes HMAC treats identically, such as the key with trailing NULs).
 
 ### Added
 
@@ -347,6 +351,10 @@ finished. More breaking changes will be added to this list before it ships.
 - `auth.WithAudience`, config key `auth.audience`.
 - `auth.NewMemoryBlocklist`, `auth.Block`, `auth.RevocationExpiry`, `auth.ErrNoBlocklist`, `auth.BlocklistPurger`, `auth.BlocklistExpiryMargin`.
 - The auth plugin implements `prefab.ShutdownPlugin`.
+- `magiclink.ErrLinkAlreadyUsed`, `magiclink.ErrRedeemWithGET`, `magiclink.ConfirmPath`.
+- The magic-link confirmation page sets a short-lived cookie, `__Host-pf-ml-confirm` (`pf-ml-confirm` on plain-http development servers), that its form must be submitted with.
+- `auth.SetIdentityCookie`, the plain `http.Handler` equivalent of `auth.SendIdentityCookie`.
+- `(*auth.AuthPlugin).UsesSigningKey`, for plugins that must not share the identity token signing key.
 
 ### Changed
 
@@ -494,6 +502,8 @@ finished. More breaking changes will be added to this list before it ships.
 - `auth.WithSigningKeyForTest` and `auth.WithIdentityForTest` add an in-memory blocklist to the context when it has none.
 - The "auth is running without a token blocklist" startup warning is replaced by a warning that the in-memory blocklist is in use.
 - The SQLite store sets `busy_timeout` to 5 seconds unless the connection string sets it, so concurrent writers wait instead of failing with `SQLITE_BUSY`.
+- A session created from a magic link has its own session ID; it no longer reuses the link token's ID.
+- After signing in through the default emailed link the browser is redirected to the path of the server `address`; it used to be shown the JSON login response.
 
 ### Deprecated
 

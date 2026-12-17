@@ -358,7 +358,7 @@ func TestWithExpiration(t *testing.T) {
 }
 
 func TestHandleToken_TokenValidation(t *testing.T) {
-	ctx := auth.WithSigningKeyForTest(t.Context())
+	ctx := auth.WithBlockist(auth.WithSigningKeyForTest(t.Context()), auth.NewMemoryBlocklist())
 	signingKey := []byte("test-signing-key")
 
 	p := Plugin(
@@ -423,9 +423,9 @@ func TestMagicLinkURL(t *testing.T) {
 		expected    string
 	}{
 		{
-			name:        "empty redirect uses the login endpoint",
+			name:        "empty redirect uses the confirmation page",
 			redirectUri: "",
-			expected:    "https://api.example.com/api/auth/login?provider=magiclink&creds[token]=ABC123",
+			expected:    "https://api.example.com/api/auth/magiclink/confirm?token=ABC123",
 		},
 		{
 			name:        "local path is made absolute",
@@ -479,9 +479,7 @@ func TestMagicLinkPlugin_parseToken_pinsHS256(t *testing.T) {
 		claims := &Claims{}
 		_, _, err := jwt.NewParser().ParseUnverified(original, claims)
 		require.NoError(t, err)
-		out, err := jwt.NewWithClaims(method, claims).SignedString(key)
-		require.NoError(t, err)
-		return out
+		return signLink(t, method, key, claims)
 	}
 
 	// Control: identical claims re-signed with HS256 are accepted.
@@ -518,18 +516,26 @@ func TestMagicLinkPlugin_parseToken_requiresExpiration(t *testing.T) {
 	require.NoError(t, err)
 
 	// Control: the claims re-signed unchanged are accepted.
-	same, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(signingKey)
-	require.NoError(t, err)
+	same := signLink(t, jwt.SigningMethodHS256, signingKey, claims)
 	_, err = p.parseToken(same)
 	require.NoError(t, err)
 
 	claims.ExpiresAt = nil
-	noExp, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(signingKey)
-	require.NoError(t, err)
+	noExp := signLink(t, jwt.SigningMethodHS256, signingKey, claims)
 
 	_, err = p.parseToken(noExp)
 	require.Error(t, err)
 	require.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+}
+
+// signLink signs claims as a magic-link token (typ "magiclink+jwt").
+func signLink(t *testing.T, method jwt.SigningMethod, key any, claims jwt.Claims) string {
+	t.Helper()
+	token := jwt.NewWithClaims(method, claims)
+	token.Header["typ"] = jwtType
+	out, err := token.SignedString(key)
+	require.NoError(t, err)
+	return out
 }
 
 // testStrongKey is a key that passes prefab.ValidateSigningKey.

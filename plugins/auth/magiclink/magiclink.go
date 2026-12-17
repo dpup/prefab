@@ -14,25 +14,55 @@
 //
 //  1. An initial request to the login endpoint is made with a user's email
 //     address in the creds map.
-//  2. A signed JWT is created and emailed to the user.
-//  3. The user clicks the link, which makes a request back to the login endpoint
-//     with the JWT in the URL
-//  4. If the JWT is valid, a cookie is set with an identity token that can be
-//     used to authenticate the user's identity.
+//  2. A signed JWT is created and emailed to the user in a link.
+//  3. The user clicks the link, which opens a confirmation page served by this
+//     plugin (ConfirmPath) with a "Sign in" button. Opening the page changes
+//     nothing.
+//  4. The button posts the JWT back. If it is valid and has not been used, a
+//     cookie is set with an identity token that can be used to authenticate
+//     the user's identity, and the browser is redirected to the path of the
+//     server address.
 //
 // Variation:
 //   - If the original login request has a `redirect_uri` parameter, then the
 //     magic link is constructed using the redirect URI. Once the user clicks
-//     through to the destination, the application can use the token to exchange
-//     for an identity token by using the login endpoint with an `issue_token`
-//     param.
+//     through to the destination, the application exchanges the token for an
+//     identity by sending it to the login endpoint in a POST (with
+//     `issue_token` to receive the identity token rather than a cookie).
 //
-// TODO: Provide a way to prevent replay of magic links.
+// ### Links are redeemed by POST only
+//
+// Mail scanners, link previews and browser prefetchers fetch the links in a
+// message. A link that logged in whoever fetched it would be spent before
+// the user clicked it. So no GET redeems a link: the confirmation page only
+// redeems when its form is submitted, and the login endpoint refuses a
+// magic-link token that arrives in a GET request (ErrRedeemWithGET). An
+// application that receives the token through `redirect_uri` must do the
+// same: exchange it in a POST, ideally when the user presses a button, and
+// never by navigating to or fetching a URL that contains it.
+//
+// ### Single use
+//
+// A magic link can be redeemed once. Redeeming a link records its token ID in
+// the auth plugin's blocklist (see auth.Blocklist) until the link expires, and
+// only the request that records it is given an identity. A second attempt,
+// including one racing the first, is rejected with ErrLinkAlreadyUsed. If the
+// redemption cannot be recorded the login fails.
+//
+// The guarantee is as strong as the blocklist. The built-in in-memory
+// blocklist makes a link single-use within one process, and forgets when the
+// process restarts: a link that was redeemed and has not expired yet can then
+// be redeemed again, so the link lifetime bounds the exposure. A deployment
+// with several instances needs a shared blocklist (a storage plugin on a
+// shared database, or auth.WithBlocklist) whose Block is atomic, otherwise a
+// link could be redeemed once per instance.
+//
 // TODO: Provide a way to rate-limit and/or block login requests.
 package magiclink
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -60,7 +90,27 @@ const (
 	jwtIssuer   = "prefab"
 	jwtAudience = "magiclink"
 	jwtLeeway   = 5 * time.Second
+
+	// jwtType is the `typ` header of magic-link tokens. Identity tokens carry
+	// "JWT", and each parser only accepts its own type, so one kind of token
+	// can never be taken for the other, whatever keys and claims are in play.
+	jwtType = "magiclink+jwt"
+
+	// redeemedKeyPrefix namespaces the blocklist entries that record redeemed
+	// links, keeping them apart from revoked identity tokens.
+	redeemedKeyPrefix = "magiclink:"
 )
+
+// ErrLinkAlreadyUsed is returned when a magic link is redeemed a second time.
+var ErrLinkAlreadyUsed = errors.NewC("magiclink: this link has already been used, request a new one", codes.InvalidArgument)
+
+// ErrRedeemWithGET is returned when a magic-link token is sent to the login
+// endpoint over HTTP in anything but a POST request. Nothing is redeemed and
+// the link stays usable.
+var ErrRedeemWithGET = errors.NewC("magiclink: a magic link cannot be redeemed with a GET request, "+
+	"because mail scanners and link previews fetch links and would use it up. "+
+	"Send the token in a POST to the login endpoint, or open the emailed link and confirm on the page it shows",
+	codes.InvalidArgument)
 
 func init() {
 	// Register magiclink plugin config keys
@@ -167,6 +217,14 @@ func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	p.renderer = r.Get(templates.PluginName).(*templates.TemplatePlugin)
 
 	ap := r.Get(auth.PluginName).(*auth.AuthPlugin)
+
+	// One key must not sign both kinds of token. The auth plugin is a
+	// dependency, so its key has been resolved by now.
+	if ap.UsesSigningKey(p.signingKey) {
+		return errors.NewC("magiclink: auth.magiclink.signingKey must be different from auth.signingKey. "+
+			"Generate a separate key for each, for example with `openssl rand -hex 32`", codes.FailedPrecondition)
+	}
+
 	ap.AddLoginHandler(ProviderName, p.handleLogin)
 	return nil
 }
@@ -179,9 +237,32 @@ func (p *MagicLinkPlugin) handleLogin(ctx context.Context, req *auth.LoginReques
 		return p.handleEmail(ctx, req.Creds["email"], req.RedirectUri)
 	}
 	if req.Creds["token"] != "" {
+		if !redeemTransportAllowed(ctx) {
+			return nil, errors.Mark(ErrRedeemWithGET, 0)
+		}
 		return p.handleToken(ctx, req.Creds["token"], req.IssueToken, req.RedirectUri)
 	}
 	return nil, errors.NewC("missing credentials, magiclink login requires an `email` or `token`", codes.InvalidArgument)
+}
+
+// redeemTransportAllowed reports whether the request may redeem a link. A GET
+// must not change anything, and a single-use link least of all (see the
+// package comment), so over HTTP only a POST is accepted.
+//
+//   - No method: the call did not come through the Gateway. It is a native
+//     GRPC client, which is not something that follows links in a mail.
+//   - One method: the Gateway recorded it and clients cannot override it.
+//   - More than one: only a native GRPC caller that sets the key itself can
+//     produce this. It is refused rather than guessed at.
+func redeemTransportAllowed(ctx context.Context) bool {
+	switch methods := serverutil.HTTPMethods(ctx); len(methods) {
+	case 0:
+		return true
+	case 1:
+		return methods[0] == http.MethodPost
+	default:
+		return false
+	}
 }
 
 func (p *MagicLinkPlugin) handleEmail(ctx context.Context, address string, redirectUri string) (*auth.LoginResponse, error) {
@@ -237,15 +318,16 @@ func (p *MagicLinkPlugin) handleEmail(ctx context.Context, address string, redir
 
 // magicLinkURL builds the link that is emailed to the user.
 //
-// With no redirectUri the link points at the login endpoint, which exchanges
-// the token directly. Otherwise the token is added to the redirect target as a
+// With no redirectUri the link points at the confirmation page (ConfirmPath),
+// which redeems the token when the user confirms. Otherwise the token is added
+// to the redirect target as a
 // `token` query parameter. The target has already been validated by the auth
 // service; it is resolved against address so the emailed link is always
 // absolute, and the token is added to the query properly so that it cannot end
 // up inside a fragment.
 func magicLinkURL(address, redirectUri, token string) (string, error) {
 	if redirectUri == "" {
-		return address + "/api/auth/login?provider=magiclink&creds[token]=" + token, nil
+		return address + ConfirmPath + "?token=" + url.QueryEscape(token), nil
 	}
 	base, err := url.Parse(address)
 	if err != nil {
@@ -263,18 +345,9 @@ func magicLinkURL(address, redirectUri, token string) (string, error) {
 }
 
 func (p *MagicLinkPlugin) handleToken(ctx context.Context, token string, issueToken bool, redirectUri string) (*auth.LoginResponse, error) {
-	identity, err := p.parseToken(token)
+	idt, err := p.redeem(ctx, token)
 	if err != nil {
 		return nil, err
-	}
-
-	idt, err := auth.IdentityToken(ctx, identity)
-	if err != nil {
-		return nil, err
-	}
-
-	if bus := eventbus.FromContext(ctx); bus != nil {
-		bus.Publish(auth.LoginEvent, auth.NewAuthEvent(identity))
 	}
 
 	if issueToken {
@@ -294,6 +367,43 @@ func (p *MagicLinkPlugin) handleToken(ctx context.Context, token string, issueTo
 	}, nil
 }
 
+// redeem exchanges a magic-link token for an identity token, once. It is the
+// only way a link becomes a login: the login endpoint and the confirmation
+// page both go through it.
+func (p *MagicLinkPlugin) redeem(ctx context.Context, token string) (string, error) {
+	identity, claims, err := p.parseTokenClaims(token)
+	if err != nil {
+		return "", err
+	}
+
+	// Mint the identity token first. It is not handed to anybody unless the
+	// redemption below is recorded, and doing it in this order means that a
+	// server which cannot issue tokens does not use up the link.
+	idt, err := auth.IdentityToken(ctx, identity)
+	if err != nil {
+		return "", err
+	}
+
+	// Redeem the link: record its ID, and carry on only if this request is the
+	// one that recorded it. Block is atomic, so of two requests presenting the
+	// same link at most one gets past this point. If the redemption cannot be
+	// recorded, nobody is logged in.
+	redeemed, err := auth.Block(ctx, redeemedKeyPrefix+claims.ID, claims.ExpiresAt.Add(auth.BlocklistExpiryMargin))
+	if err != nil {
+		return "", errors.Wrap(err, 0).
+			Append("magiclink: could not record that the link was used").
+			WithCode(codes.Internal)
+	}
+	if !redeemed {
+		return "", errors.Mark(ErrLinkAlreadyUsed, 0)
+	}
+
+	if bus := eventbus.FromContext(ctx); bus != nil {
+		bus.Publish(auth.LoginEvent, auth.NewAuthEvent(identity))
+	}
+	return idt, nil
+}
+
 func (p *MagicLinkPlugin) generateToken(email string) (string, error) {
 	claims := &Claims{
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -306,10 +416,17 @@ func (p *MagicLinkPlugin) generateToken(email string) (string, error) {
 		Email: email,
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	token.Header["typ"] = jwtType
 	return token.SignedString(p.signingKey)
 }
 
+// parseToken validates a magic-link token and returns the identity it proves.
 func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) {
+	identity, _, err := p.parseTokenClaims(tokenString)
+	return identity, err
+}
+
+func (p *MagicLinkPlugin) parseTokenClaims(tokenString string) (auth.Identity, *Claims, error) {
 	token, err := jwt.ParseWithClaims(
 		tokenString,
 		&Claims{},
@@ -326,21 +443,36 @@ func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) 
 		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
-		return auth.Identity{}, errors.WrapPrefix(errors.WithCode(err, codes.InvalidArgument), "magiclink: invalid or expired token", 0)
+		return auth.Identity{}, nil, errors.WrapPrefix(errors.WithCode(err, codes.InvalidArgument), "magiclink: invalid or expired token", 0)
 	}
 	if !token.Valid || token.Claims == nil {
-		return auth.Identity{}, errors.NewC("invalid token", codes.InvalidArgument)
+		return auth.Identity{}, nil, errors.NewC("invalid token", codes.InvalidArgument)
+	}
+
+	// Only tokens minted as magic links are magic links. An identity token
+	// (typ "JWT") is refused here even if it was signed with this key and
+	// carries the right issuer and audience.
+	if typ, _ := token.Header["typ"].(string); typ != jwtType {
+		return auth.Identity{}, nil, errors.NewC("invalid token: not a magic link token", codes.InvalidArgument)
 	}
 
 	claims := token.Claims.(*Claims)
+	// The ID is what makes the link single-use and the email is who it logs
+	// in; a link without either is not one this plugin issued.
+	if claims.ID == "" || claims.Email == "" || claims.ExpiresAt == nil {
+		return auth.Identity{}, nil, errors.NewC("invalid token: missing claims", codes.InvalidArgument)
+	}
+
 	return auth.Identity{
-		Provider:      ProviderName,
-		SessionID:     claims.ID,
+		Provider: ProviderName,
+		// A session of its own: the link's ID identifies the link, and is
+		// recorded as used; the session's ID is what logout revokes.
+		SessionID:     uuid.NewString(),
 		AuthTime:      time.Now(),
 		Subject:       claims.Email,
 		Email:         claims.Email,
 		EmailVerified: true,
-	}, nil
+	}, claims, nil
 }
 
 type Claims struct {
