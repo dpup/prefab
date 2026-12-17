@@ -5,7 +5,7 @@ setup and conventions for the project.
 
 ## Prerequisites
 
-- **Go 1.25 or later** (see the `go` directive in [go.mod](./go.mod)).
+- **Go 1.26 or later** (see the `go` directive in [go.mod](./go.mod)).
 - **Protocol Buffers compiler** (`protoc`) — only needed when regenerating code
   from `.proto` files. Generated `*.pb.go` files are committed, so most changes
   do not require it.
@@ -18,7 +18,7 @@ as Go tool dependencies and built by `make tools`.
 
 ```sh
 make test        # staticcheck + go vet + unit tests
-make lint        # golangci-lint
+make lint        # golangci-lint (v2.9.0 or later; older builds cannot load a Go 1.26 module)
 make fix         # golangci-lint --fix
 make gen-proto   # regenerate protobuf code (requires protoc)
 make tools       # build the pinned code-generation tools

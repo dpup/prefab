@@ -5,6 +5,18 @@ All notable changes to this project are documented here. The format is based on
 follow [Semantic Versioning](https://semver.org/) (note: pre-1.0, the public API
 may change between minor versions).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking: the minimum Go version is now 1.26** (`go 1.26.12` in `go.mod`).
+  Go 1.25 is no longer a supported release, and 1.26 enables the
+  `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` hybrid key exchanges by default
+  alongside `X25519MLKEM768`. Modules that depend on prefab must build with Go
+  1.26.12 or later. CI's golangci-lint moves to v2.9.0, the first release built
+  with Go 1.26; contributors need v2.9.0 or later locally, since older builds
+  refuse to load a module that targets Go 1.26 (#51).
+
 ## [0.6.2] - 2026-12-17
 
 ### Security
