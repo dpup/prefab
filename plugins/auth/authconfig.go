@@ -43,6 +43,11 @@ func init() {
 			Default:     "24h",
 		},
 		prefab.ConfigKeyInfo{
+			Key:         "auth.redirectAllowlist",
+			Description: "Origins (e.g. https://app.example.com) that redirect_uri may point at, in addition to local paths and the server address",
+			Type:        "[]string",
+		},
+		prefab.ConfigKeyInfo{
 			Key:         "auth.delegation.enabled",
 			Description: "Enable identity delegation (admin assume user)",
 			Type:        "bool",

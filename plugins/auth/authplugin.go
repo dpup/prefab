@@ -67,6 +67,18 @@ func WithDelegationExpiration(expiration time.Duration) AuthOption {
 	}
 }
 
+// WithRedirectAllowlist sets the origins (for example "https://app.example.com")
+// that a client-supplied redirect_uri may point at during login and logout, in
+// addition to paths on this server and the server's own address. Use this when
+// the frontend is served from a different origin than the API.
+//
+// Config key: `auth.redirectAllowlist`.
+func WithRedirectAllowlist(origins ...string) AuthOption {
+	return func(p *AuthPlugin) {
+		p.redirectAllowlist = origins
+	}
+}
+
 // WithIdentityValidator configures a custom validation function that checks if a
 // target identity exists and is valid before allowing delegation. This allows
 // applications to prevent delegation to non-existent or suspended users.
@@ -106,6 +118,7 @@ func Plugin(opts ...AuthOption) *AuthPlugin {
 			identityFromCookie,
 		},
 		delegationEnabled: prefab.ConfigBool("auth.delegation.enabled"),
+		redirectAllowlist: prefab.ConfigStrings("auth.redirectAllowlist"),
 		requireReason:     true, // Default to true, can be overridden via config or WithDelegationRequireReason
 	}
 
@@ -151,6 +164,7 @@ type AuthPlugin struct {
 	requireReason        bool
 	adminChecker         AdminChecker
 	identityValidator    IdentityValidator
+	redirectAllowlist    []string
 	authorizer           Authorizer // Interface to avoid import cycle
 }
 
@@ -168,6 +182,14 @@ func (ap *AuthPlugin) OptDeps() []string {
 
 // From prefab.InitializablePlugin.
 func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
+	// A malformed allowlist entry can never match, so every login that relies on
+	// it would be rejected at runtime. Fail at startup instead.
+	for _, entry := range ap.redirectAllowlist {
+		if _, err := ParseRedirectOrigin(entry); err != nil {
+			return err
+		}
+	}
+
 	ap.initBlocklist(ctx, r)
 	ap.initDelegation(ctx, r)
 
@@ -177,6 +199,7 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	ap.authService.requireReason = ap.requireReason
 	ap.authService.adminChecker = ap.adminChecker
 	ap.authService.identityValidator = ap.identityValidator
+	ap.authService.redirectAllowlist = ap.redirectAllowlist
 
 	return nil
 }

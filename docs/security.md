@@ -116,3 +116,21 @@ When using authentication plugins, follow these security practices:
    ```
 
 4. **Use HTTPS in production** to protect tokens and cookies.
+
+5. **Allowlist redirect targets on other origins.** The `redirect_uri` accepted
+   by login and logout must be a path on the server (`/dashboard`) or an
+   absolute URL on the server's own `address`. If your frontend is served from
+   a different origin, list it explicitly:
+   ```yaml
+   auth:
+     redirectAllowlist:
+       - https://app.example.com
+   ```
+   or `auth.Plugin(auth.WithRedirectAllowlist("https://app.example.com"))`.
+   Entries are exact `http(s)` origins (scheme, host and port); there are no
+   wildcards, and internationalized hosts must be written in punycode. A
+   malformed entry fails at startup. On login anything else is rejected with
+   `InvalidArgument`, because login providers append credentials to the redirect
+   target (magic-link tokens) and the server sends it in a `Location` header. On
+   logout a disallowed target is ignored and the user is sent to the server
+   address.

@@ -31,6 +31,39 @@ may change between minor versions).
   Backend failures were returned to the client verbatim, including OS error
   text with the absolute path of the storage root. They are now logged and
   replaced with a generic `Internal` error.
+- **Auth: `redirect_uri` is now validated on login and logout.** The value was
+  taken from the client and used unchecked. The magic-link provider appended
+  the login token to it and emailed the result, so an attacker could request a
+  link for a victim's address with `redirect_uri` set to a site they control;
+  the victim received a genuine email whose link delivered a working token to
+  the attacker. The same gap made login and logout open redirects.
+
+  `redirect_uri` must now be a path on the server or an absolute `http(s)` URL
+  whose origin matches the server `address` or an entry in the new
+  `auth.redirectAllowlist` config key (option `auth.WithRedirectAllowlist`).
+  On login, everything else is rejected with `InvalidArgument`
+  (`auth.ErrInvalidRedirect`) before any login provider runs. On logout, a
+  disallowed target is ignored and the user is sent to the server address, so a
+  bad redirect never prevents logging out.
+
+  Origins are compared exactly, after removing a default port. Hosts must be
+  ASCII: internationalized names match only in punycode (`xn--`) form, because
+  Go and browsers normalize non-ASCII hosts differently. Malformed
+  `auth.redirectAllowlist` entries now fail at startup.
+
+  The magic-link provider also builds its emailed link by parsing the redirect
+  target instead of concatenating strings: the link is always absolute, and the
+  token is always a query parameter (previously a target containing a `#`
+  fragment put the token inside the fragment).
+
+  **Action required** if your frontend is on a different origin from the API:
+  add that origin to `auth.redirectAllowlist`.
+
+### Added
+
+- `auth.ValidateRedirectURI`, `auth.ParseRedirectOrigin`,
+  `auth.ErrInvalidRedirect`, `auth.WithRedirectAllowlist` and the
+  `auth.redirectAllowlist` config key.
 
 ## [0.6.1] - 2026-08-06
 

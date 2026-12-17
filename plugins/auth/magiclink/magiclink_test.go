@@ -1,7 +1,6 @@
 package magiclink
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -408,47 +407,56 @@ func TestHandleToken_TokenValidation(t *testing.T) {
 	}
 }
 
-func TestURLConstruction(t *testing.T) {
-	// Test URL construction logic independently
+func TestMagicLinkURL(t *testing.T) {
+	const address = "https://api.example.com"
+
 	tests := []struct {
 		name        string
 		redirectUri string
-		token       string
 		expected    string
 	}{
 		{
-			name:        "redirect with existing query",
-			redirectUri: "/dashboard?foo=bar",
-			token:       "ABC123",
-			expected:    "&token=",
-		},
-		{
-			name:        "redirect without query",
-			redirectUri: "/dashboard",
-			token:       "ABC123",
-			expected:    "?token=",
-		},
-		{
-			name:        "empty redirect",
+			name:        "empty redirect uses the login endpoint",
 			redirectUri: "",
-			token:       "ABC123",
-			expected:    "/api/auth/login?provider=magiclink&creds[token]=",
+			expected:    "https://api.example.com/api/auth/login?provider=magiclink&creds[token]=ABC123",
+		},
+		{
+			name:        "local path is made absolute",
+			redirectUri: "/dashboard",
+			expected:    "https://api.example.com/dashboard?token=ABC123",
+		},
+		{
+			name:        "existing query is preserved",
+			redirectUri: "/dashboard?foo=bar",
+			expected:    "https://api.example.com/dashboard?foo=bar&token=ABC123",
+		},
+		{
+			name:        "token goes in the query, not the fragment",
+			redirectUri: "/dashboard#section",
+			expected:    "https://api.example.com/dashboard?token=ABC123#section",
+		},
+		{
+			name:        "question mark inside a fragment is not a query",
+			redirectUri: "/app#/route?x=1",
+			expected:    "https://api.example.com/app?token=ABC123#/route?x=1",
+		},
+		{
+			name:        "absolute target keeps its origin",
+			redirectUri: "https://app.example.com/welcome?x=1",
+			expected:    "https://app.example.com/welcome?token=ABC123&x=1",
+		},
+		{
+			name:        "a token parameter supplied by the client is replaced",
+			redirectUri: "/dashboard?token=attacker",
+			expected:    "https://api.example.com/dashboard?token=ABC123",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var url string
-			switch {
-			case strings.Contains(tt.redirectUri, "?"):
-				url = tt.redirectUri + "&token=" + tt.token
-			case tt.redirectUri != "":
-				url = tt.redirectUri + "?token=" + tt.token
-			default:
-				url = "http://example.com/api/auth/login?provider=magiclink&creds[token]=" + tt.token
-			}
-
-			assert.Contains(t, url, tt.expected)
+			got, err := magicLinkURL(address, tt.redirectUri, "ABC123")
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
 		})
 	}
 }
