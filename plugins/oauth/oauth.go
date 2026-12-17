@@ -53,6 +53,13 @@ func init() {
 			Description: "OAuth token issuer URL (defaults to the server's address config key)",
 			Type:        "string",
 		},
+		prefab.ConfigKeyInfo{
+			Key: "oauth.legacyRawTokenLookup",
+			Description: "Migration aid: also look up OAuth codes and tokens by raw value, for " +
+				"token stores written before tokens were hashed at rest. Leave off unless migrating",
+			Type:    "bool",
+			Default: "false",
+		},
 	)
 }
 

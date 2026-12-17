@@ -2,12 +2,14 @@ package oauth
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"time"
 
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/logging"
+	"github.com/dpup/prefab/plugins/auth"
+	"google.golang.org/grpc/codes"
 )
 
 // Form field and token_type_hint values used by the OAuth endpoints.
@@ -102,8 +104,22 @@ func (p *OAuthPlugin) tokenHandler() http.Handler {
 		_ = r.ParseForm()
 		if r.FormValue("grant_type") == grantTypeRefreshToken {
 			if err := p.authenticateRefreshGrant(r); err != nil {
-				logger.Warn("refresh token client authentication failed", "error", err)
-				writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Client authentication failed")
+				switch {
+				case errors.Is(err, errRefreshGrantBlocked):
+					logger.Warn("refresh token refused: the grant's session is blocked")
+					writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "The refresh token has been revoked")
+				case errors.Is(err, errTokenStoreUnavailable):
+					logger.Error("refresh token refused: token store lookup failed", "error", err)
+					writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
+						"The authorization server could not verify the refresh token")
+				case errors.Is(err, errBlocklistUnavailable):
+					logger.Error("refresh token refused: blocklist check failed", "error", err)
+					writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
+						"The authorization server could not verify the refresh token")
+				default:
+					logger.Warn("refresh token client authentication failed", "error", err)
+					writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "Client authentication failed")
+				}
 				return
 			}
 		}
@@ -116,16 +132,35 @@ func (p *OAuthPlugin) tokenHandler() http.Handler {
 	})
 }
 
+// errRefreshGrantBlocked and errBlocklistUnavailable are the two ways the
+// blocklist check on a refresh grant fails; see authenticateRefreshGrant.
+var (
+	errRefreshGrantBlocked  = errors.NewC("oauth: the grant's session is blocked", codes.InvalidArgument)
+	errBlocklistUnavailable = errors.NewC("oauth: blocklist check failed", codes.Unavailable)
+)
+
 // authenticateRefreshGrant verifies that the request is authenticated as the
-// same client that owns the supplied refresh token.
+// same client that owns the supplied refresh token, and that the grant has
+// not been blocked.
+//
+// A grant is blocked when the session of its current access token is on the
+// auth plugin's blocklist (see SessionIDForTokenDigest). Without this check
+// blocking an access token would be undone by its own refresh token, which
+// mints a new access token with a new session. A blocked grant is removed
+// from the store. If the blocklist cannot be consulted the refresh is
+// refused and the grant is left in place: failing open would let a revoked
+// grant continue.
 func (p *OAuthPlugin) authenticateRefreshGrant(r *http.Request) error {
 	refresh := r.FormValue("refresh_token")
 	if refresh == "" {
 		return ErrInvalidGrant
 	}
 
-	info, err := p.tokenStore.store.GetByRefresh(r.Context(), refresh)
+	info, key, err := p.tokenStore.lookup(r.Context(), kindRefresh, refresh)
 	if err != nil {
+		if errors.Is(err, errTokenStoreUnavailable) {
+			return err
+		}
 		return ErrInvalidGrant
 	}
 
@@ -136,6 +171,19 @@ func (p *OAuthPlugin) authenticateRefreshGrant(r *http.Request) error {
 
 	if client.ID != info.ClientID {
 		return ErrInvalidClient
+	}
+
+	if info.Access == "" {
+		return nil
+	}
+	blocked, err := auth.IsBlocked(r.Context(), SessionIDForTokenDigest(info.Access))
+	if err != nil {
+		return errors.Wrap(errBlocklistUnavailable, 0).Append(err.Error())
+	}
+	if blocked {
+		_ = p.tokenStore.store.RemoveByRefresh(r.Context(), key)
+		_ = p.tokenStore.store.RemoveByAccess(r.Context(), info.Access)
+		return errors.Mark(errRefreshGrantBlocked, 0)
 	}
 	return nil
 }
@@ -278,31 +326,32 @@ func (p *OAuthPlugin) revokeTokenWithOwnershipCheck(ctx context.Context, token, 
 // the client. Also removes the paired refresh token (RFC 7009 §2.1
 // recommends revoking the full grant).
 func (p *OAuthPlugin) tryRevokeAccessToken(ctx context.Context, token, clientID string) bool {
-	info, err := p.tokenStore.store.GetByAccess(ctx, token)
-	if err != nil || info.ClientID != clientID {
-		return false
-	}
-	if err := p.tokenStore.store.RemoveByAccess(ctx, token); err != nil {
-		return false
-	}
-	if info.Refresh != "" {
-		_ = p.tokenStore.store.RemoveByRefresh(ctx, info.Refresh)
-	}
-	return true
+	return p.tryRevoke(ctx, kindAccess, token, clientID)
 }
 
 // tryRevokeRefreshToken attempts to revoke a refresh token if it belongs to
 // the client. Per RFC 7009 §2.1, revoking a refresh token also invalidates
 // the access tokens issued alongside it.
 func (p *OAuthPlugin) tryRevokeRefreshToken(ctx context.Context, token, clientID string) bool {
-	info, err := p.tokenStore.store.GetByRefresh(ctx, token)
+	return p.tryRevoke(ctx, kindRefresh, token, clientID)
+}
+
+// tryRevoke removes the record found for the presented token and the record
+// of its paired token. The presented token is located by digest; the pair is
+// removed by the storage key held in the record, so the raw value of neither
+// token reaches the store.
+func (p *OAuthPlugin) tryRevoke(ctx context.Context, kind tokenKind, token, clientID string) bool {
+	info, key, err := p.tokenStore.lookup(ctx, kind, token)
 	if err != nil || info.ClientID != clientID {
 		return false
 	}
-	if err := p.tokenStore.store.RemoveByRefresh(ctx, token); err != nil {
+	if err := p.tokenStore.remover(kind)(ctx, key); err != nil {
 		return false
 	}
-	if info.Access != "" {
+	if kind == kindAccess && info.Refresh != "" {
+		_ = p.tokenStore.store.RemoveByRefresh(ctx, info.Refresh)
+	}
+	if kind == kindRefresh && info.Access != "" {
 		_ = p.tokenStore.store.RemoveByAccess(ctx, info.Access)
 	}
 	return true
@@ -339,7 +388,7 @@ func (p *OAuthPlugin) introspectHandler() http.Handler {
 		tokenTypeHint := r.FormValue("token_type_hint")
 
 		// Try to find the token
-		tokenInfo, found := p.findToken(ctx, token, tokenTypeHint)
+		tokenInfo, kind, found := p.findToken(ctx, token, tokenTypeHint)
 
 		if !found {
 			// Token not found - return inactive
@@ -354,7 +403,7 @@ func (p *OAuthPlugin) introspectHandler() http.Handler {
 		}
 
 		// Check if token is expired
-		expiresAt, isAccessToken := p.getTokenExpiry(tokenInfo, token)
+		expiresAt, isAccessToken := p.getTokenExpiry(tokenInfo, kind)
 
 		if time.Now().After(expiresAt) {
 			writeIntrospectionResponse(w, logger, map[string]interface{}{"active": false})
@@ -369,32 +418,27 @@ func (p *OAuthPlugin) introspectHandler() http.Handler {
 	})
 }
 
-// findToken looks up a token by access or refresh token based on the hint.
-func (p *OAuthPlugin) findToken(ctx context.Context, token, tokenTypeHint string) (TokenInfo, bool) {
+// findToken looks up a token by access or refresh token based on the hint,
+// and reports which of the two it turned out to be.
+func (p *OAuthPlugin) findToken(ctx context.Context, token, tokenTypeHint string) (TokenInfo, tokenKind, bool) {
+	kinds := []tokenKind{kindAccess, kindRefresh} // no hint: access first
 	switch tokenTypeHint {
 	case tokenTypeHintRefreshToken:
-		if info, err := p.tokenStore.store.GetByRefresh(ctx, token); err == nil {
-			return info, true
-		}
+		kinds = []tokenKind{kindRefresh}
 	case tokenTypeHintAccessToken:
-		if info, err := p.tokenStore.store.GetByAccess(ctx, token); err == nil {
-			return info, true
-		}
-	default:
-		// No hint: try access token first, then refresh token
-		if info, err := p.tokenStore.store.GetByAccess(ctx, token); err == nil {
-			return info, true
-		}
-		if info, err := p.tokenStore.store.GetByRefresh(ctx, token); err == nil {
-			return info, true
+		kinds = []tokenKind{kindAccess}
+	}
+	for _, kind := range kinds {
+		if info, _, err := p.tokenStore.lookup(ctx, kind, token); err == nil {
+			return info, kind, true
 		}
 	}
-	return TokenInfo{}, false
+	return TokenInfo{}, "", false
 }
 
 // getTokenExpiry returns the expiration time and whether it's an access token.
-func (p *OAuthPlugin) getTokenExpiry(tokenInfo TokenInfo, token string) (time.Time, bool) {
-	if tokenInfo.Access == token {
+func (p *OAuthPlugin) getTokenExpiry(tokenInfo TokenInfo, kind tokenKind) (time.Time, bool) {
+	if kind == kindAccess {
 		return tokenInfo.AccessCreateAt.Add(tokenInfo.AccessExpiresIn), true
 	}
 	return tokenInfo.RefreshCreateAt.Add(tokenInfo.RefreshExpiresIn), false
@@ -472,15 +516,9 @@ func (p *OAuthPlugin) authenticateClient(r *http.Request) (*Client, error) {
 		return client, nil
 	}
 
-	// Refuse to authenticate a confidential client with an empty stored secret;
-	// otherwise subtle.ConstantTimeCompare("", "") returns 1 and any caller
-	// authenticates as the misconfigured client.
-	if client.Secret == "" {
-		return nil, ErrInvalidClient
-	}
-
-	// Use constant-time comparison to prevent timing attacks
-	if subtle.ConstantTimeCompare([]byte(client.Secret), []byte(clientSecret)) != 1 {
+	// verifyClientSecret compares in constant time, understands hashed stored
+	// secrets, and refuses a confidential client with an empty stored secret.
+	if !verifyClientSecret(client.Secret, clientSecret) {
 		return nil, ErrInvalidClient
 	}
 

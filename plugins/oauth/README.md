@@ -40,7 +40,7 @@ Before going to production, make sure you've done the following:
 - [ ] **Keep `oauth.enforcePkce` enabled** (the default). It requires public clients to use `S256` PKCE and rejects the `plain` method (which provides no protection). Only disable it if you have a specific reason and understand the authorization-code interception risk.
 - [ ] **Use a persistent `TokenStore`** (see [Storage](#storage)). The default in-memory store loses all tokens on restart and doesn't scale past a single instance.
 - [ ] **Decide how consent works.** The default treats any authenticated user's request as approval. If you register third-party clients, supply a `WithUserAuthorizationHandler` that interposes an explicit consent step (see [Consent](#consent)).
-- [ ] **Store client secrets securely.** Confidential clients must have a non-empty secret — `WithClient` panics if `Public: false` and `Secret` is empty.
+- [ ] **Store client secrets hashed.** Generate secrets with `oauth.GenerateClientSecret()` and persist only the stored form it returns (see [Client secrets](#client-secrets)). Confidential clients must have a non-empty secret — `WithClient` panics if `Public: false` and `Secret` is empty.
 - [ ] **Require `state` on all authorization requests** from your clients as a CSRF defense (OAuth 2.0 §10.12).
 
 ## OAuth Flows
@@ -149,6 +149,7 @@ oauth.NewBuilder().
     WithEnforcePKCE(true).                          // Require PKCE for public clients
     WithClientStore(customStore).                   // Custom client storage
     WithTokenStore(customStore).                    // Custom token storage
+    WithLegacyRawTokenLookup(false).                // Migration aid, see "Tokens at rest"
     WithUserAuthorizationHandler(consentHandler).   // Custom consent/approval logic
     Build()
 ```
@@ -159,6 +160,7 @@ oauth.NewBuilder().
 |-----|------|---------|-------------|
 | `oauth.enforcePkce` | bool | `true` | Require PKCE (`S256`) for public clients |
 | `oauth.issuer` | string | `address` config | Token issuer URL |
+| `oauth.legacyRawTokenLookup` | bool | `false` | Migration aid: also look up codes and tokens by raw value, for token stores written before v0.7.0. See [Tokens at rest](#tokens-at-rest) |
 
 ## Client Types
 
@@ -182,6 +184,32 @@ oauth.Client{
     Public:       false,
 }
 ```
+
+### Client secrets
+
+`Client.Secret` holds either the secret itself or a hash of it. Store the hash: a copy of the client table (a backup, a replica, an injection bug elsewhere) then no longer contains working credentials.
+
+```go
+secret, stored, err := oauth.GenerateClientSecret()
+if err != nil {
+    return err
+}
+// Show `secret` to the client's owner once. Persist only `stored`.
+err = oauthPlugin.AddClient(oauth.Client{
+    ID:           "partner-app",
+    Secret:       stored, // "sha256:" + base64url(SHA-256(secret))
+    RedirectURIs: []string{"https://partner.example.com/callback"},
+})
+```
+
+- `GenerateClientSecret` returns a 256-bit random secret and its stored form. `HashClientSecret(secret)` produces the stored form for a secret you already have.
+- The plugin recognises the `sha256:` prefix when it verifies a client: it hashes the presented secret and compares in constant time. Presenting the stored value itself does not authenticate.
+- The prefix `sha256:` is reserved: a `Secret` that begins with it is never treated as a plaintext secret.
+  - `sha256:` followed by anything other than a well-formed digest (43 base64url characters) is rejected by `Client.Validate`. `WithClient` panics at startup and the built-in `ClientStore` refuses the client. If a custom `ClientStore` returns such a value, the client never authenticates.
+  - `sha256:` followed by 43 base64url characters is taken to be a digest. A plaintext secret of exactly that shape cannot be told apart from one, so it is not reported: the client simply stops authenticating (`invalid_client`). Issue that client a new secret, or store `"sha256:" + oauth.TokenDigest(secret)` to keep the old one (`HashClientSecret` returns such a value unchanged).
+- A `Secret` without the prefix is compared as the secret itself, so existing `ClientStore` rows keep working. To migrate them, rewrite each row's secret as `oauth.HashClientSecret(row.Secret)`; clients keep using the same secret.
+- Clients declared with `WithClient` are hashed automatically before they are written to the `ClientStore`, so a persistent store never receives their plaintext secret. `GetClient` returns the stored form for them.
+- The hash is a single unsalted SHA-256. That is sound for generated secrets, which cannot be guessed, and weak for short or human-chosen ones, which can. Always generate client secrets.
 
 ### Public Clients
 
@@ -449,6 +477,48 @@ type TokenStore interface {
 }
 ```
 
+#### Tokens at rest
+
+A `TokenStore` never receives an authorization code, access token or refresh token. The plugin replaces each one with `oauth.TokenDigest(value)`, the unpadded base64url SHA-256 digest (43 characters), before it calls the store: in the `Code`, `Access` and `Refresh` fields of the `TokenInfo` passed to `Create`, and in the key passed to every `GetBy…` and `RemoveBy…` method. A read of the token table therefore yields digests, which cannot be presented as tokens. This applies to every store, including the built-in in-memory one.
+
+A plain SHA-256 is the right function here. Codes and tokens are random values with 122 bits of entropy generated by the server, so there is nothing to brute-force and a salt or slow hash would add cost without adding protection, while a deterministic digest can be indexed for lookup.
+
+What a `TokenStore` implementation has to do:
+
+- Store the `Code`, `Access` and `Refresh` values it is given and match lookups against them exactly (case-sensitive, no prefix matching). Do not hash them again.
+- Return records with those three fields exactly as stored, and return an error when nothing matches.
+- Size the columns for 43 characters. Columns that held the earlier 48-character tokens are already large enough.
+
+Nothing else changes: the interface, the other `TokenInfo` fields and the call sequence are the same as before v0.7.0. If your own code queries the store with a token a caller presented, pass `oauth.TokenDigest(token)`.
+
+The identity `SessionID` of an OAuth-authenticated request is derived from the access token's digest (`oauth.SessionIDForTokenDigest`). It is stable for the life of the access token and changes when the token is refreshed.
+
+#### Ending a token or a grant
+
+- **`/oauth/revoke` is the way to end a grant.** The client presents its access or refresh token; both records are removed, so neither token works again. See [Token Revocation](#token-revocation-rfc-7009).
+- **Server side**, remove the grant's records through `GetTokenStore()` (they are keyed by digest), or block the access token's session through the auth plugin's blocklist:
+
+  ```go
+  info, err := oauthPlugin.GetTokenStore().GetByAccess(ctx, oauth.TokenDigest(token))
+  // ...
+  err = auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))
+  ```
+
+  A blocked access token fails with `auth.ErrRevoked` and contributes no scopes. The refresh token issued with it is refused with `invalid_grant` and the grant's records are removed the next time it is presented. If the blocklist cannot be read, both the access token and the refresh are refused (the refresh with `503 temporarily_unavailable`) and nothing is removed. A block applies to one access token: it must be placed on the grant's current access token, not on one that has already been rotated away by a refresh. This needs a blocklist to be configured (`auth.WithBlocklist`, or a registered storage plugin); without one `auth.MaybeBlock` does nothing.
+- **`Logout` does not end OAuth tokens.** The auth plugin's logout endpoint acts on the identity cookie only. Called with an OAuth bearer token it blocks nothing, and signing a user out of the browser leaves the tokens their clients hold valid until they expire or are revoked.
+
+#### Upgrading a store that holds raw tokens
+
+Stores written by v0.6.x and earlier are keyed by the raw token. After upgrading, those rows no longer match, so every outstanding code, access token and refresh token stops working unless you choose one of the following:
+
+1. **Let them lapse (default).** Do nothing. Clients holding an old access token get `401` and those holding an old refresh token get `invalid_grant`; users authorize again. Old rows can be deleted once they have expired: access tokens after 1 hour, refresh tokens after 14 days, codes after 10 minutes (the defaults; see `WithAccessTokenExpiry`, `WithRefreshTokenExpiry`, `WithAuthCodeExpiry`).
+2. **Re-hash once.** Before starting the new version, rewrite the three columns in place: `code = TokenDigest(code)`, `access = TokenDigest(access)`, `refresh = TokenDigest(refresh)` for every non-empty value. In PostgreSQL, for example: `rtrim(translate(encode(sha256(convert_to(access, 'UTF8')), 'base64'), '+/', '-_'), '=')`. No token is invalidated. Run it exactly once: hashing a row twice makes it unreachable.
+3. **Fall back for a while.** Set `oauth.legacyRawTokenLookup: true` (or `WithLegacyRawTokenLookup(true)`). A lookup that finds nothing under the digest is retried with the raw value, and each hit logs a warning naming the client. Refreshing a legacy token writes its replacement hashed and removes the legacy row, so the store drains as clients refresh. Switch the option off after one refresh-token lifetime (14 days by default) and delete what remains. Digest-shaped values are never used for the raw lookup, so a digest read from the store cannot be presented as a token.
+
+   What the fallback costs while it is on: the remaining legacy rows are still usable bearer tokens to anyone who can read the store, and the store is sent the raw value of any presented code or token whose digest matches no record of any kind. That covers every pre-upgrade token (which the store already holds raw), and values nothing knows: garbage, and tokens issued by this version whose records are gone because they expired and were deleted, were rotated, or were revoked. A token issued by this version that still has a record is never sent to the store raw, whether it is used, presented as the wrong kind of token, rotated or revoked.
+
+   What the fallback requires of a custom `TokenStore`: its `GetBy…` methods must report "no such record" with an error that satisfies `errors.Is(err, oauth.ErrInvalidGrant)`, as the built-in store does. The raw lookup happens only after the digest lookups for all three kinds missed that way. Any other error (a timeout, a dropped connection, a driver's own "no rows" error) is treated as the store being unavailable: the raw value is not sent, the request fails (`503 temporarily_unavailable` on a refresh, `Unavailable` for a bearer token) and a warning is logged. A store that reports misses with its own error therefore never reaches its legacy rows; wrap or replace that error with `oauth.ErrInvalidGrant`.
+
 Configure with custom stores:
 
 ```go
@@ -502,7 +572,8 @@ Then visit http://localhost:8000 to test the OAuth flows.
 
 ## Security Considerations
 
-- **Client secrets**: Store securely, never commit to version control. Confidential clients must set a non-empty secret; public clients must not.
+- **Client secrets**: Generate them with `GenerateClientSecret`, persist only the hashed form, and never commit them to version control. Confidential clients must set a non-empty secret; public clients must not.
+- **Tokens at rest**: Token stores hold SHA-256 digests of codes and tokens, never the values themselves. Leave `oauth.legacyRawTokenLookup` off outside a migration window.
 - **PKCE**: Enable `oauth.enforcePkce` for public clients. Only the S256 method is accepted when enforcement is on.
 - **Redirect URIs**: Whitelist exact URIs, never use wildcards. Control characters and relative URLs are rejected at registration.
 - **HTTPS**: Use HTTPS in production for all OAuth endpoints. Set `oauth.issuer` explicitly to a stable https URL so metadata doesn't depend on request headers.

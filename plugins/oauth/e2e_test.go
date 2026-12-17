@@ -1,0 +1,325 @@
+package oauth_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/plugins/auth"
+	"github.com/dpup/prefab/plugins/auth/fakeauth"
+	"github.com/dpup/prefab/plugins/oauth"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The tests in this file run a real prefab server with the auth, fakeauth and
+// oauth plugins and talk to it over HTTP, so that what they assert holds for
+// the request paths an application actually has: the identity extractor
+// chain, the request context the auth plugin builds, and the HTTP handlers.
+
+const (
+	e2eVerifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	e2eChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	e2eRedirect  = "https://app.example.com/callback"
+)
+
+// e2eBlocklist is an auth.Blocklist whose lookups can be made to fail.
+type e2eBlocklist struct {
+	mu      sync.Mutex
+	blocked map[string]bool
+	failing bool
+}
+
+func (b *e2eBlocklist) IsBlocked(_ context.Context, key string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.failing {
+		return false, errors.New("blocklist storage is down")
+	}
+	return b.blocked[key], nil
+}
+
+func (b *e2eBlocklist) Block(_ context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.blocked[key] = true
+	return nil
+}
+
+func (b *e2eBlocklist) setFailing(failing bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failing = failing
+}
+
+func (b *e2eBlocklist) keys() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for k := range b.blocked {
+		out = append(out, k)
+	}
+	return out
+}
+
+type e2eServer struct {
+	base      string
+	plugin    *oauth.OAuthPlugin
+	blocklist *e2eBlocklist
+}
+
+// startE2E starts a server on a free loopback port. The application handler
+// /admin/block-token does what the README tells an application to do to end
+// an access token: look the record up by digest and block its session.
+func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	s := &e2eServer{
+		base:      fmt.Sprintf("http://127.0.0.1:%d", port),
+		blocklist: &e2eBlocklist{blocked: map[string]bool{}},
+	}
+	b := oauth.NewBuilder().
+		WithClient(oauth.Client{ID: "third", Secret: "third-secret", Name: "Third Party",
+			RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read", "write", "admin"}}).
+		WithIssuer(s.base)
+	s.plugin = b.Build()
+
+	blockToken := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, err := s.plugin.GetTokenStore().GetByAccess(r.Context(), oauth.TokenDigest(r.FormValue("token")))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		if err := auth.MaybeBlock(r.Context(), oauth.SessionIDForTokenDigest(info.Access)); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	})
+
+	srv := prefab.New(append([]prefab.ServerOption{
+		prefab.WithHost("127.0.0.1"), prefab.WithPort(port),
+		prefab.WithPlugin(auth.Plugin(auth.WithBlocklist(s.blocklist))),
+		prefab.WithPlugin(fakeauth.Plugin()),
+		prefab.WithPlugin(s.plugin),
+		prefab.WithHTTPHandler("/admin/block-token", blockToken),
+	}, opts...)...)
+	go func() { _ = srv.Start() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+
+	require.Eventually(t, func() bool {
+		c, err := net.Dial("tcp", strings.TrimPrefix(s.base, "http://"))
+		if err != nil {
+			return false
+		}
+		_ = c.Close()
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "server did not start")
+	return s
+}
+
+// do sends a request and returns the response and its body. Redirects are
+// never followed.
+func (s *e2eServer) do(t *testing.T, c *http.Client, method, path string, form url.Values, hdr map[string]string) (*http.Response, string) {
+	t.Helper()
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, s.base+path, body)
+	require.NoError(t, err)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp, string(b)
+}
+
+func e2eClient(t *testing.T) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+// browser returns an HTTP client with a cookie jar that has signed in through
+// the auth plugin's login endpoint, as a user's browser would.
+func (s *e2eServer) browser(t *testing.T) *http.Client {
+	t.Helper()
+	c := e2eClient(t)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, s.base+"/api/auth/login",
+		strings.NewReader(`{"provider":"fakeauth"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Csrf-Protection", "1")
+	resp, err := c.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode, "login")
+	return c
+}
+
+func e2eAuthorizeQuery(clientID, scope string) url.Values {
+	return url.Values{
+		"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {e2eRedirect},
+		"scope": {scope}, "state": {"s"}, "code_challenge": {e2eChallenge}, "code_challenge_method": {"S256"},
+	}
+}
+
+// authorizeInBrowser runs the authorization request in the signed-in browser
+// and returns the code delivered to the client.
+func (s *e2eServer) authorizeInBrowser(t *testing.T, browser *http.Client, clientID, scope string) string {
+	t.Helper()
+	resp, body := s.do(t, browser, http.MethodGet, "/oauth/authorize?"+e2eAuthorizeQuery(clientID, scope).Encode(), nil, nil)
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	require.NoError(t, err)
+	code := loc.Query().Get("code")
+	require.NotEmpty(t, code, "no code: %d %s %s", resp.StatusCode, resp.Header.Get("Location"), body)
+	return code
+}
+
+// token posts to the token endpoint and returns the status and decoded body.
+func (s *e2eServer) token(t *testing.T, form url.Values) (int, map[string]any) {
+	t.Helper()
+	resp, body := s.do(t, &http.Client{}, http.MethodPost, "/oauth/token", form, nil)
+	var out map[string]any
+	_ = json.Unmarshal([]byte(body), &out)
+	return resp.StatusCode, out
+}
+
+func (s *e2eServer) exchange(t *testing.T, clientID, secret, code string) (int, map[string]any) {
+	t.Helper()
+	form := url.Values{
+		"grant_type": {"authorization_code"}, "code": {code},
+		"redirect_uri": {e2eRedirect}, "code_verifier": {e2eVerifier}, "client_id": {clientID},
+	}
+	if secret != "" {
+		form.Set("client_secret", secret)
+	}
+	return s.token(t, form)
+}
+
+// grant signs a user in, authorizes the "third" client for scope=read and
+// returns its tokens.
+func (s *e2eServer) grant(t *testing.T) (access, refresh string) {
+	t.Helper()
+	code := s.authorizeInBrowser(t, s.browser(t), "third", "read")
+	status, tok := s.exchange(t, "third", "third-secret", code)
+	require.Equal(t, http.StatusOK, status, "%v", tok)
+	access, _ = tok["access_token"].(string)
+	refresh, _ = tok["refresh_token"].(string)
+	require.NotEmpty(t, access)
+	require.NotEmpty(t, refresh)
+	return access, refresh
+}
+
+func (s *e2eServer) refresh(t *testing.T, refresh string) (int, map[string]any) {
+	t.Helper()
+	return s.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh},
+		"client_id": {"third"}, "client_secret": {"third-secret"}})
+}
+
+// whoami returns the status of the auth plugin's identity endpoint for a
+// bearer token.
+func (s *e2eServer) whoami(t *testing.T, bearer string) int {
+	t.Helper()
+	resp, _ := s.do(t, e2eClient(t), http.MethodGet, "/api/auth/me", nil, map[string]string{"Authorization": "Bearer " + bearer})
+	return resp.StatusCode
+}
+
+func (s *e2eServer) blockToken(t *testing.T, access string) {
+	t.Helper()
+	resp, body := s.do(t, e2eClient(t), http.MethodPost, "/admin/block-token", url.Values{"token": {access}}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, body)
+}
+
+// Logout acts on the identity cookie only. It must not be mistaken for a way
+// to end an OAuth token: the documentation says so, and this pins it.
+func TestE2E_LogoutDoesNotEndOAuthTokens(t *testing.T) {
+	s := startE2E(t)
+	access, refresh := s.grant(t)
+	require.Equal(t, http.StatusOK, s.whoami(t, access))
+
+	resp, _ := s.do(t, e2eClient(t), http.MethodGet, "/api/auth/logout", nil, map[string]string{"Authorization": "Bearer " + access})
+	assert.NotEqual(t, http.StatusFound, resp.StatusCode, "Logout has no identity cookie to act on")
+	assert.Empty(t, s.blocklist.keys(), "Logout with a bearer token blocks nothing")
+	assert.Equal(t, http.StatusOK, s.whoami(t, access))
+
+	// What does end the grant: the client revoking it.
+	resp, _ = s.do(t, e2eClient(t), http.MethodPost, "/oauth/revoke",
+		url.Values{"token": {access}, "client_id": {"third"}, "client_secret": {"third-secret"}}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.NotEqual(t, http.StatusOK, s.whoami(t, access))
+	status, tok := s.refresh(t, refresh)
+	assert.NotEqual(t, http.StatusOK, status)
+	assert.Nil(t, tok["access_token"])
+}
+
+// Blocking the session of an access token ends the token and the grant: the
+// token stops authenticating, and its refresh token cannot mint a successor.
+func TestE2E_BlockedSessionEndsTheGrant(t *testing.T) {
+	s := startE2E(t)
+	access, refresh := s.grant(t)
+	otherAccess, otherRefresh := s.grant(t)
+	require.Equal(t, http.StatusOK, s.whoami(t, access))
+
+	s.blockToken(t, access)
+	assert.Equal(t, []string{oauth.SessionIDForTokenDigest(oauth.TokenDigest(access))}, s.blocklist.keys())
+	assert.Equal(t, http.StatusUnauthorized, s.whoami(t, access), "a blocked access token must not authenticate")
+
+	status, tok := s.refresh(t, refresh)
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Equal(t, "invalid_grant", tok["error"])
+	assert.Nil(t, tok["access_token"], "a blocked grant must not be refreshable")
+
+	ctx := context.Background()
+	_, err := s.plugin.GetTokenStore().GetByRefresh(ctx, oauth.TokenDigest(refresh))
+	require.Error(t, err, "the blocked grant's refresh record must be removed")
+	_, err = s.plugin.GetTokenStore().GetByAccess(ctx, oauth.TokenDigest(access))
+	require.Error(t, err, "the blocked grant's access record must be removed")
+
+	// Another grant is unaffected.
+	assert.Equal(t, http.StatusOK, s.whoami(t, otherAccess))
+	status, tok = s.refresh(t, otherRefresh)
+	require.Equal(t, http.StatusOK, status, "%v", tok)
+}
+
+// If the blocklist cannot be read, nothing is let through.
+func TestE2E_BlocklistErrorsFailClosed(t *testing.T) {
+	s := startE2E(t)
+	access, refresh := s.grant(t)
+
+	s.blocklist.setFailing(true)
+	assert.NotEqual(t, http.StatusOK, s.whoami(t, access))
+	status, tok := s.refresh(t, refresh)
+	assert.Equal(t, http.StatusServiceUnavailable, status)
+	assert.Nil(t, tok["access_token"])
+
+	// The grant was not blocked, so it must survive the outage.
+	s.blocklist.setFailing(false)
+	assert.Equal(t, http.StatusOK, s.whoami(t, access))
+	status, tok = s.refresh(t, refresh)
+	require.Equal(t, http.StatusOK, status, "%v", tok)
+}

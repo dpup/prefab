@@ -61,6 +61,21 @@ oauth.Client{
 }
 ```
 
+### Client Secrets
+
+Store a hash of the client secret, not the secret. `Client.Secret` accepts either form; the plugin recognises the `sha256:` prefix and verifies in constant time. The prefix is reserved: a plaintext secret must not begin with `sha256:`. If it does, `Client.Validate` rejects it (`WithClient` panics at startup), unless it happens to be followed by exactly 43 base64url characters, in which case it is taken for a digest and the client silently stops authenticating.
+
+```go
+secret, stored, err := oauth.GenerateClientSecret() // 256-bit random secret
+// Show `secret` to the client owner once; persist only `stored`.
+client := oauth.Client{ID: "partner-app", Secret: stored}
+
+// For a secret you already have (e.g. migrating existing rows):
+stored = oauth.HashClientSecret(existingSecret)
+```
+
+Clients passed to `WithClient` are hashed automatically before they reach the `ClientStore`. The hash is unsalted SHA-256, which is only appropriate for generated, high-entropy secrets: never use human-chosen client secrets.
+
 ### Public Clients (SPAs, Mobile apps)
 
 ```go
@@ -210,6 +225,12 @@ type TokenStore interface {
 }
 ```
 
+**The store never sees a raw token.** Before every call the plugin replaces authorization codes, access tokens and refresh tokens with `oauth.TokenDigest(value)` (unpadded base64url SHA-256, 43 characters), both in `TokenInfo.Code`/`Access`/`Refresh` and in the key passed to `GetBy…`/`RemoveBy…`. An implementation stores and matches those values exactly as given and must not hash them again. Application code that queries the store with a caller's token must pass `oauth.TokenDigest(token)`.
+
+Stores written before v0.7.0 hold raw tokens, which no longer match. Either let the old tokens expire (default lifetimes: access 1 hour, refresh 14 days, code 10 minutes), re-hash the three columns once with `TokenDigest`, or set `oauth.legacyRawTokenLookup: true` / `WithLegacyRawTokenLookup(true)` for one refresh-token lifetime (off by default; each fallback hit is logged). While the fallback is on, the store is sent the raw value of any presented token whose digest matches no record: pre-upgrade tokens and unknown or already removed values, never a token that has a hashed record. The fallback fires only when the store reported the misses with `oauth.ErrInvalidGrant`; any other store error fails the request as unavailable and nothing is sent raw.
+
+**Ending a grant.** Clients call `/oauth/revoke`, which removes the access and refresh records. Server side, remove the records through `GetTokenStore()` or block the access token's session with `auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))`: the access token then fails with `auth.ErrRevoked` and its refresh token is refused and removed. `Logout` does not end OAuth tokens; it only acts on the identity cookie.
+
 The `TokenInfo` struct contains all token data:
 
 ```go
@@ -298,7 +319,7 @@ oauthPlugin := registry.Get("oauth").(*oauth.OAuthPlugin)
 // Add a new client
 if err := oauthPlugin.AddClient(oauth.Client{
     ID:           "new-client",
-    Secret:       generateSecret(),
+    Secret:       stored, // from oauth.GenerateClientSecret()
     Name:         "Dynamically Registered App",
     RedirectURIs: []string{"https://newapp.com/callback"},
     Scopes:       []string{"read"},

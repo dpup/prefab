@@ -2,6 +2,8 @@ package oauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"log"
 	"net/http"
 	"strings"
@@ -40,6 +42,7 @@ type OAuthPlugin struct {
 	authCodeExpiry     time.Duration
 	issuer             string
 	enforcePKCE        *bool // nil means use config, non-nil means use this value
+	legacyRawLookup    *bool // nil means use config, non-nil means use this value
 
 	staticClients   []Client
 	userClientStore ClientStore
@@ -121,6 +124,32 @@ func (b *Builder) WithTokenStore(store TokenStore) *Builder {
 	return b
 }
 
+// WithLegacyRawTokenLookup controls the migration fallback for token stores
+// that still hold codes and tokens written before v0.7.0, when they were
+// stored as raw values rather than digests.
+//
+// It is off by default: a presented token is looked up by its TokenDigest
+// only, so rows written by an earlier version no longer match and the tokens
+// they describe stop working. When enabled, a lookup that misses by digest is
+// retried with the raw value, and each hit is logged as a warning. Enable it
+// only for the time it takes pre-upgrade tokens to expire (the refresh token
+// lifetime, 14 days by default), then switch it off.
+//
+// Residual exposure while it is on: the legacy rows remain usable bearer
+// tokens for anybody who can read the store, and the store is sent the raw
+// value of any presented code or token whose digest matches no record of any
+// kind. That is every pre-upgrade token, plus unknown values and tokens
+// issued by this version after their records are gone (expired and deleted,
+// rotated or revoked). A token issued by this version that still has a
+// record is never sent raw, including when it is presented as the wrong kind
+// and when it is removed.
+//
+// If not set, the value is read from config key "oauth.legacyRawTokenLookup".
+func (b *Builder) WithLegacyRawTokenLookup(enabled bool) *Builder {
+	b.plugin.legacyRawLookup = &enabled
+	return b
+}
+
 // WithEnforcePKCE sets whether PKCE is required for public clients.
 // When true, public clients must provide a code_challenge in authorization requests.
 // If not set, the value is read from config key "oauth.enforcePkce".
@@ -155,6 +184,7 @@ func (b *Builder) Build() *OAuthPlugin {
 	clientStore, tokenStore := p.resolveStores()
 	p.clientStore = newClientStoreAdapter(clientStore)
 	p.tokenStore = newTokenStoreAdapter(tokenStore)
+	p.tokenStore.legacyRawLookup = p.shouldLookupLegacyRawTokens
 	p.registerStaticClients(clientStore)
 
 	p.manager = p.buildManager()
@@ -181,9 +211,14 @@ func (p *OAuthPlugin) resolveStores() (ClientStore, TokenStore) {
 // store CreateClient succeeds; on a persistent store the client may already
 // exist, so we fall back to Update. Both paths validate the client config.
 // Panics if neither succeeds — static client misconfiguration is a bug.
+//
+// The copy handed to the store carries the hashed form of the secret (see
+// HashClientSecret), so a persistent ClientStore never holds the plaintext
+// secret of a statically-declared client.
 func (p *OAuthPlugin) registerStaticClients(store ClientStore) {
 	for i := range p.staticClients {
 		client := p.staticClients[i]
+		client.Secret = HashClientSecret(client.Secret)
 		if err := store.CreateClient(context.Background(), &client); err != nil {
 			if updateErr := store.UpdateClient(context.Background(), &client); updateErr != nil {
 				panic("oauth: failed to register static client " + client.ID + ": " + updateErr.Error())
@@ -363,6 +398,15 @@ func (p *OAuthPlugin) shouldEnforcePKCE() bool {
 	return prefab.Config.Bool("oauth.enforcePkce")
 }
 
+// shouldLookupLegacyRawTokens returns whether lookups may fall back to the
+// raw token value. See WithLegacyRawTokenLookup.
+func (p *OAuthPlugin) shouldLookupLegacyRawTokens() bool {
+	if p.legacyRawLookup != nil {
+		return *p.legacyRawLookup
+	}
+	return prefab.Config.Bool("oauth.legacyRawTokenLookup")
+}
+
 // ServerOptions returns the server options for the OAuth plugin.
 func (p *OAuthPlugin) ServerOptions() []prefab.ServerOption {
 	return []prefab.ServerOption{
@@ -380,7 +424,10 @@ func (p *OAuthPlugin) GetClientStore() ClientStore {
 	return p.clientStore.store
 }
 
-// GetTokenStore returns the token store for external management.
+// GetTokenStore returns the token store for external management. The store
+// is keyed by digest: pass TokenDigest(token), not the token, to its Get and
+// Remove methods, and expect digests in the Code, Access and Refresh fields
+// of the records it returns.
 func (p *OAuthPlugin) GetTokenStore() TokenStore {
 	return p.tokenStore.store
 }
@@ -436,8 +483,8 @@ func (p *OAuthPlugin) injectOAuthContext(ctx context.Context) context.Context {
 	}
 
 	// Get token info from store
-	ti, err := p.tokenStore.GetByAccess(ctx, tokenString)
-	if err != nil || ti == nil {
+	ti, _, err := p.tokenStore.lookup(ctx, kindAccess, tokenString)
+	if err != nil {
 		return ctx
 	}
 
@@ -445,15 +492,19 @@ func (p *OAuthPlugin) injectOAuthContext(ctx context.Context) context.Context {
 	// expired token would still be injected into the context, allowing
 	// HasScope-based authorization to succeed after the identity-layer check
 	// (which does verify expiry) has failed.
-	if ti.GetAccessCreateAt().Add(ti.GetAccessExpiresIn()).Before(time.Now()) {
+	if ti.AccessCreateAt.Add(ti.AccessExpiresIn).Before(time.Now()) {
+		return ctx
+	}
+
+	// Same reasoning for a token whose session has been blocked.
+	if blocked, err := auth.IsBlocked(ctx, oauthSessionID(tokenString)); blocked || err != nil {
 		return ctx
 	}
 
 	// Inject OAuth-specific values
-	scope := ti.GetScope()
-	scopes := strings.Fields(scope)
+	scopes := strings.Fields(ti.Scope)
 	ctx = WithOAuthScopes(ctx, scopes)
-	ctx = WithOAuthClientID(ctx, ti.GetClientID())
+	ctx = WithOAuthClientID(ctx, ti.ClientID)
 
 	return ctx
 }
@@ -485,26 +536,83 @@ func (p *OAuthPlugin) extractIdentityFromOAuthToken(ctx context.Context) (auth.I
 	}
 
 	// Opaque bearer — it must resolve here or the request is unauthorized.
-	ti, err := p.tokenStore.GetByAccess(ctx, tokenString)
-	if err != nil || ti == nil {
+	ti, _, err := p.tokenStore.lookup(ctx, kindAccess, tokenString)
+	if err != nil {
+		if errors.Is(err, errTokenStoreUnavailable) {
+			// Not "invalid": the store could not say. See tokenStoreAdapter.find.
+			return auth.Identity{}, err
+		}
 		return auth.Identity{}, errors.Mark(auth.ErrInvalidToken, 0)
 	}
-	if ti.GetAccessCreateAt().Add(ti.GetAccessExpiresIn()).Before(time.Now()) {
+	if ti.AccessCreateAt.Add(ti.AccessExpiresIn).Before(time.Now()) {
 		return auth.Identity{}, errors.Mark(auth.ErrInvalidToken, 0)
 	}
 
-	accessToken := ti.GetAccess()
-	sessionID := accessToken
-	if len(accessToken) > 16 {
-		sessionID = accessToken[:16]
+	// Honour the auth plugin's blocklist, which is keyed on SessionID, so an
+	// application can end an access token before it expires by blocking its
+	// session (see SessionIDForTokenDigest). auth's Logout does not do this:
+	// it only acts on the identity cookie. The refresh grant checks the same
+	// entry, see refreshGrantBlocked.
+	sessionID := oauthSessionID(tokenString)
+	if blocked, err := auth.IsBlocked(ctx, sessionID); blocked || err != nil {
+		if err != nil {
+			return auth.Identity{}, err
+		}
+		return auth.Identity{}, errors.Mark(auth.ErrRevoked, 0)
 	}
 
 	return auth.Identity{
 		SessionID: sessionID,
-		Subject:   ti.GetUserID(),
-		Provider:  "oauth:" + ti.GetClientID(),
-		AuthTime:  ti.GetAccessCreateAt(),
+		Subject:   ti.UserID,
+		Provider:  "oauth:" + ti.ClientID,
+		AuthTime:  ti.AccessCreateAt,
 	}, nil
+}
+
+// oauthSessionIDContext domain-separates session identifiers from the token
+// digests kept in the TokenStore.
+const oauthSessionIDContext = "prefab/oauth/session-id/v1\x00"
+
+// oauthSessionIDLength is the length of an OAuth SessionID: 22 base64url
+// characters, 132 bits of the underlying digest.
+const oauthSessionIDLength = 22
+
+// oauthSessionID derives the identity SessionID for an access token.
+//
+// It is a hash of the token's storage digest, so it is the same on every
+// request that presents the token (and on every instance), differs between
+// tokens, and changes when the token is refreshed. It reveals nothing usable
+// about the token: unlike a token prefix it cannot narrow a guess, and unlike
+// the storage digest it is not a key into the TokenStore. Session IDs end up
+// in logs and in the blocklist, so both properties matter.
+func oauthSessionID(accessToken string) string {
+	return SessionIDForTokenDigest(TokenDigest(accessToken))
+}
+
+// SessionIDForTokenDigest returns the auth.Identity SessionID of the access
+// token with the given TokenDigest, which is the Access field of a stored
+// TokenInfo. Use it to block a specific token through the auth plugin's
+// blocklist without ever handling the token itself:
+//
+//	auth.MaybeBlock(ctx, oauth.SessionIDForTokenDigest(info.Access))
+//
+// A blocked session fails authentication with auth.ErrRevoked, and the
+// refresh token issued with that access token is refused and removed when it
+// is next presented. Blocking is per access token: to end a grant outright,
+// have the client call /oauth/revoke, or remove its records from the
+// TokenStore.
+//
+// The session ID is always derived from a digest. A record written before
+// v0.7.0 holds the raw access token in Access; a value that is not
+// digest-shaped is therefore hashed first, so the result is the same
+// SessionID the token gets when it is presented (see
+// WithLegacyRawTokenLookup) and no part of a raw token is ever used directly.
+func SessionIDForTokenDigest(accessDigest string) string {
+	if !isDigestShaped(accessDigest) {
+		accessDigest = TokenDigest(accessDigest)
+	}
+	sum := sha256.Sum256([]byte(oauthSessionIDContext + accessDigest))
+	return base64.RawURLEncoding.EncodeToString(sum[:])[:oauthSessionIDLength]
 }
 
 // extractBearerToken extracts a bearer token from metadata. Only the Bearer

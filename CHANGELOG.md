@@ -214,6 +214,10 @@ finished. More breaking changes will be added to this list before it ships.
 - `Error.GRPCStatus()` no longer returns a nil status when a detail cannot be marshaled, which made gRPC fall back to the full error text.
 - `http.Error` responses for context annotation and security header failures no longer include the error text.
 - A failing delegation identity validator or api key owner lookup no longer has its error text sent to the client when it is re-coded.
+- **Breaking:** **OAuth codes and tokens are hashed at rest.** The OAuth plugin now gives a `TokenStore` the SHA-256 digest (`oauth.TokenDigest`) of each authorization code, access token and refresh token instead of the value, and looks records up by digest. A read of the token table no longer yields usable bearer tokens. This applies to every store, including the in-memory default. Tokens stored by earlier versions stop matching: see the upgrade notes (#52).
+- **Breaking:** **OAuth `SessionID` no longer contains part of the access token.** `auth.Identity.SessionID` for an OAuth-authenticated request was the first 16 characters of the access token. It is now derived from the token's digest (`oauth.SessionIDForTokenDigest`); it is stable for the life of the access token and changes on refresh (#52).
+- **OAuth tokens honour the auth blocklist.** The OAuth identity extractor never consulted the blocklist, so blocking an OAuth session ID with `auth.MaybeBlock` had no effect. A blocked OAuth session now fails with `auth.ErrRevoked` and contributes no scopes, and the refresh token issued with that access token is refused (`invalid_grant`) and the grant removed. Blocklist errors refuse the request. `Logout` is unchanged: it acts on the identity cookie only and does not end OAuth tokens; clients end a grant with `/oauth/revoke`.
+- **OAuth client secrets can be stored hashed.** `Client.Secret` may hold `sha256:<digest>` instead of the secret; the plugin recognises it when verifying a client, in constant time, and the stored value cannot itself be used to authenticate. Clients registered with `WithClient` are hashed before they are written to the `ClientStore`. Plaintext values in existing stores keep working.
 
 ### Added
 
@@ -300,6 +304,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `errors.ClientStatus`, `errors.IsServerFault` and `errors.GenericMessage`.
 - `server.exposeErrorDetails` config key and `prefab.WithExposeErrorDetails` option to return full error text on gRPC, gRPC Gateway and JSON handler responses during development. Off by default; logs a warning at startup when on.
 - `error.client_message` log field on the entry for a failed request, when the client was sent something other than the error's own text.
+- `oauth.TokenDigest`, for application code that queries a `TokenStore` with a caller's token, and `oauth.SessionIDForTokenDigest`, to block a stored access token through the auth blocklist.
+- `oauth.GenerateClientSecret`, `oauth.HashClientSecret` and `oauth.IsHashedClientSecret`.
+- `oauth.legacyRawTokenLookup` config key and `oauth.Builder.WithLegacyRawTokenLookup`: a migration fallback, off by default, that also looks up by raw value a token whose digest matches no record, and logs each hit. The raw lookup is made only after the store reported the misses with `oauth.ErrInvalidGrant`; any other store error fails the request as unavailable.
 
 ### Changed
 
@@ -415,6 +422,8 @@ finished. More breaking changes will be added to this list before it ships.
 - An expired identity token is reported as `auth.ErrExpired` (`token has expired`); other invalid tokens as `unauthenticated`.
 - `oauth.RequireScope` / `RequireAnyScope`, `oauth.Client.Validate`, magic-link token parsing, upload backend failures, Google state and id token validation, delegation identity validation and api key lookup return fixed client messages instead of library or application error text.
 - `plugins/storage/sqlite` and `plugins/storage/postgres` report a model that cannot be encoded on insert as `storage.ErrInvalidModel` (`InvalidArgument`) instead of an uncoded error.
+- **Breaking:** `ClientStore.GetClient` returns the hashed form of the secret for clients registered with `oauth.Builder.WithClient`.
+- **Breaking:** the prefix `sha256:` is reserved in `oauth.Client.Secret`. A plaintext secret that begins with it is rejected by `Client.Validate` (`WithClient` panics), or, if it is followed by exactly 43 base64url characters, is taken for a digest and no longer authenticates.
 
 ### Deprecated
 
@@ -506,6 +515,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `postgres.SafeNew` and `sqlite.SafeNew` are documented as the preferred constructors. The identifier rules, the lower-casing of PostgreSQL identifiers, the connection error categories and the lack of at-rest encryption for SQLite files are documented.
 - The prefab-dev skill (`errors.md`) has a section on error immutability.
 - `docs/security.md`, `docs/configuration.md` and the prefab-dev skill (`errors.md`, `security.md`) describe what clients see and the development switch.
+- `plugins/oauth/README.md` and the `oauth-server` skill resource describe hashed token storage, what a custom `TokenStore` must do, the three migration options and what the fallback exposes, hashed client secrets and the reserved `sha256:` prefix, and how to end a token or a grant (`/oauth/revoke`, removing records, blocking the session; not `Logout`).
 
 ## [0.6.2] - 2026-12-17
 

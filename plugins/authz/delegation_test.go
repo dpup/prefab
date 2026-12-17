@@ -316,11 +316,12 @@ func TestAuthorizeAction(t *testing.T) {
 // an ordinary, non-delegated, renewable OAuth token for the assumed user.
 func TestDelegation_EndToEnd_OAuthAccessTokenCannotAssumeIdentity(t *testing.T) {
 	const scoped, unscoped = "opaque-access-token-0123456789", "opaque-access-token-abcdefghij"
+	// A TokenStore holds digests, never the tokens themselves.
 	store := oauth.NewMemoryTokenStore()
 	for access, scope := range map[string]string{scoped: "calendar.read", unscoped: ""} {
 		require.NoError(t, store.Create(context.Background(), oauth.TokenInfo{
 			ClientID: "thirdparty", UserID: "admin", Scope: scope,
-			Access: access, AccessCreateAt: time.Now(), AccessExpiresIn: time.Hour,
+			Access: oauth.TokenDigest(access), AccessCreateAt: time.Now(), AccessExpiresIn: time.Hour,
 		}))
 	}
 	op := oauth.NewBuilder().
