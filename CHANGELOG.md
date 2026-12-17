@@ -91,6 +91,11 @@ may change between minor versions).
   v0.7.0 (#51, #52).
 - **Startup warning when tokens cannot be revoked.** The auth plugin warns when
   it has no blocklist and `auth.expiration` is longer than one hour (#52).
+- **TLS defaults are guarded against narrowing.** `safeTLSConfig` leaves
+  `CurvePreferences` nil so servers and clients inherit Go's default key
+  exchange groups, including the hybrid post-quantum `X25519MLKEM768`. This is
+  now documented in code and covered by tests, including a handshake test
+  asserting the hybrid group is negotiated. No behavior change (#51).
 
 ### Added
 
@@ -110,6 +115,14 @@ may change between minor versions).
 ### Deprecated
 
 - `prefab.WithCRSFSigningKey` (misspelled). Use `WithCSRFSigningKey`.
+
+### Documentation
+
+- Security docs note that applications building their own `tls.Config` should
+  leave `CurvePreferences` unset (or include `tls.X25519MLKEM768`) (#51, #52).
+- Postgres production examples now show `sslmode=verify-full` and mention the
+  CA bundle; `sslmode=disable` is kept only for the local development example
+  (#51).
 
 ## [0.6.1] - 2026-08-06
 

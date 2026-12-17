@@ -6,10 +6,16 @@
 // storage.Store interface and passes all the standard tests in the storagetests
 // package.
 //
+// Connections should use sslmode=verify-full, which encrypts the connection and
+// verifies the server certificate and hostname. Point sslrootcert at the CA
+// bundle that issued the server certificate; without it the driver uses
+// ~/.postgresql/root.crt if that file exists and the system trust store
+// otherwise. Only use sslmode=disable for a local development database.
+//
 // Examples:
 //
 //	store := postgres.New(
-//		"postgres://user:password@localhost/dbname?sslmode=disable",
+//		"postgres://user:password@db.example.com/dbname?sslmode=verify-full&sslrootcert=/path/to/ca.pem",
 //		postgres.WithPrefix("prefab_"),
 //	)
 //

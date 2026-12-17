@@ -32,7 +32,7 @@ You have two options for setting up the required database schema:
 
    ```go
    store := postgres.New(
-       "postgres://user:password@localhost/dbname?sslmode=disable",
+       "postgres://user:password@db.example.com/dbname?sslmode=verify-full",
        postgres.WithAutoCreateTables(false),
    )
    ```
@@ -49,7 +49,7 @@ import (
 func main() {
     // Option 1: Simple connection with panic on error (for applications)
     store := postgres.New(
-        "postgres://user:password@localhost/dbname?sslmode=disable",
+        "postgres://user:password@db.example.com/dbname?sslmode=verify-full",
         postgres.WithPrefix("prefab_"),
         postgres.WithSchema("myapp"),
         postgres.WithAutoCreateTables(false), // Use migrations in production
@@ -57,7 +57,7 @@ func main() {
     
     // Option 2: Error handling connection (for tests or more controlled environments)
     store, err := postgres.SafeNew(
-        "postgres://user:password@localhost/dbname?sslmode=disable",
+        "postgres://user:password@db.example.com/dbname?sslmode=verify-full",
         postgres.WithPrefix("prefab_"),
         postgres.WithSchema("myapp"),
     )
@@ -91,8 +91,16 @@ postgres://[username]:[password]@[host]:[port]/[database-name]?[parameters]
 
 Example:
 ```
-postgres://postgres:secret@localhost:5432/myapp?sslmode=disable
+postgres://postgres:secret@db.example.com:5432/myapp?sslmode=verify-full&sslrootcert=/path/to/ca.pem
 ```
+
+Use `sslmode=verify-full` for anything other than a local development database.
+It encrypts the connection and verifies both the server certificate and its
+hostname. `require` encrypts without authenticating the server, `prefer` may
+fall back to an unencrypted connection, and `disable` sends credentials and
+data in the clear. `sslrootcert` points at the CA bundle that issued the server
+certificate; without it the driver uses `~/.postgresql/root.crt` if that file
+exists and the system trust store otherwise.
 
 ### Storage Options
 

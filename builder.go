@@ -550,7 +550,15 @@ func clientTLSFromFile(cert string) credentials.TransportCredentials {
 	return credentials.NewTLS(tlsConfig)
 }
 
-// TLS1.2 min and support for HTTP2.
+// safeTLSConfig returns the base TLS config for servers and clients: TLS 1.2
+// minimum and HTTP/2.
+//
+// CurvePreferences is deliberately left nil so that Go's default key exchange
+// groups apply. Since Go 1.24 those include the hybrid post-quantum group
+// X25519MLKEM768; setting CurvePreferences here would silently narrow the
+// negotiated groups and turn that off. CipherSuites is also left nil, to
+// inherit Go's maintained default suites for TLS 1.2 (it has no effect on
+// TLS 1.3 or on key exchange groups). TestSafeTLSConfig guards both.
 func safeTLSConfig() *tls.Config {
 	return &tls.Config{
 		NextProtos: []string{"h2"},

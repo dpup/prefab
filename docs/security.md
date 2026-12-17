@@ -138,3 +138,15 @@ When using authentication plugins, follow these security practices:
    target (magic-link tokens) and the server sends it in a `Location` header. On
    logout a disallowed target is ignored and the user is sent to the server
    address.
+
+## TLS Configuration
+
+Prefab's built-in TLS config sets only the protocol versions (TLS 1.2 minimum)
+and ALPN, and otherwise inherits Go's defaults. Since Go 1.24 those defaults
+include the hybrid post-quantum key exchange `X25519MLKEM768`, so servers and
+clients built on prefab negotiate it automatically.
+
+If your application builds its own `tls.Config` (for outbound clients, or a
+custom listener), do not set `CurvePreferences` unless you have to: setting it
+without including `tls.X25519MLKEM768` silently disables the hybrid key
+exchange.
