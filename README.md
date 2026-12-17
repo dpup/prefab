@@ -328,8 +328,12 @@ and for how `auto` mode treats native gRPC clients.
 
 ### Security Headers
 
-XFrameOptions, HSTS, and CORS can be configured via the config file or using
-`prefab.WithSecurityHeaders`.
+X-Frame-Options, HSTS, CORS and other response headers can be configured via the
+config file or using `prefab.WithSecurityHeaders`. By default prefab sends
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` and, when it
+terminates TLS itself, a one year HSTS policy. See
+[docs/security.md](./docs/security.md#security-headers) for all headers, HTTP
+server timeouts and TLS options.
 
 Example configuration that force HTTPS and allows cross-origin requests:
 
@@ -340,7 +344,7 @@ server:
     xFrameOptions: DENY
 
     # Force HTTPS
-    hstsExpiration: 31536000s
+    hstsExpiration: 8760h
     hstsIncludeSubdomains: true
     hstsPreload: true
 
@@ -348,11 +352,11 @@ server:
     corsOrigins:
       - https://app.example.com
       - https://plugin.vendor.com
-    corsAllowedMethods:
+    corsAllowMethods:
       - GET
       - POST
       - PUT
-    corsAllowedHeaders:
+    corsAllowHeaders:
       - x-csrf-protection
     corsAllowCredentials: true
     corsMaxAge: 72h

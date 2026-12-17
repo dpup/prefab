@@ -529,25 +529,45 @@ if prefab.ConfigInt("myapp.maxRetries") < 1 {
 server:
   host: 0.0.0.0  # Server bind address
   port: 8080     # Server port
-  
+
+  # HTTP server limits (defaults shown). See docs/security.md before setting
+  # readTimeout or writeTimeout: they cut off SSE, gRPC streams and uploads.
+  readHeaderTimeout: 10s
+  idleTimeout: 120s
+  maxHeaderBytes: 1048576
+  readTimeout: 0
+  writeTimeout: 0
+
+  tls:
+    certFile: ./certs/cert.pem
+    keyFile: ./certs/key.pem
+    minVersion: "1.2"  # or "1.3"
+
   security:
-    xFrameOptions: DENY  # X-Frame-Options header
-    
+    xFrameOptions: DENY  # X-Frame-Options: DENY, SAMEORIGIN (default) or NONE
+
     # CORS settings
     corsOrigins:
       - https://app.example.com
-    corsAllowedMethods:
+    corsAllowMethods:
       - GET
       - POST
-    corsAllowedHeaders:
+    corsAllowHeaders:
       - x-csrf-protection
     corsAllowCredentials: true
     corsMaxAge: 72h
-    
-    # HSTS settings
-    hstsExpiration: 31536000s
-    hstsIncludeSubdomains: true
+
+    # HSTS settings. Unset: one year (without includeSubDomains) when TLS is
+    # enabled above, otherwise off. 0 turns HSTS off. Durations need a unit.
+    hstsExpiration: 8760h
+    hstsIncludeSubdomains: true  # opt-in; required for hstsPreload
     hstsPreload: true
+
+    # Off unless set.
+    contentSecurityPolicy: "default-src 'self'; frame-ancestors 'none'"
+    crossOriginOpenerPolicy: same-origin
+    crossOriginResourcePolicy: same-origin
+    permissionsPolicy: "camera=(), microphone=(), geolocation=()"
 
     # Cookie security. Leave unset when `address` is an https URL or the
     # server terminates TLS itself. Set true behind a TLS-terminating proxy
@@ -560,6 +580,9 @@ and use the `__Host-` name prefix. An `http://` address yields non-`Secure`
 cookies only for localhost; for any other host cookies are `Secure` (with a
 startup warning) unless `server.security.secureCookies` is set explicitly. See
 [Security: Cookies](security.md#cookies).
+
+See [security.md](security.md) for what each header does and for recommended
+values.
 
 ### Authentication Configuration
 
@@ -598,10 +621,19 @@ When you call `prefab.New()`, the following validations are performed:
 - **server.port**: Must be between 1 and 65535
 - **server.host**: Cannot be empty
 - **server.maxMsgSizeBytes**: Must be positive if set
-- **server.security.hstsExpiration**: Must be positive if set
-- **server.security.corsMaxAge**: Must be non-negative if set
+- **server.readHeaderTimeout**, **server.readTimeout**, **server.writeTimeout**, **server.idleTimeout**: `0` or a non-negative duration with a unit (`10s`); a bare number is rejected
+- **server.maxHeaderBytes**: A whole number of bytes, at least 4096 (`1MB` is rejected)
+- **server.tls.minVersion**: Must be `"1.2"` or `"1.3"`. Only checked when TLS is enabled
+- **server.security.hstsExpiration**: `0` (turns HSTS off) or a duration of at least `1s` with a unit, such as `8760h`. `31536000` and `1y` are rejected
+- **server.security.hstsPreload**: Requires `hstsIncludeSubdomains: true` and an expiration of at least one year
+- **server.security.xFrameOptions**: Must be `DENY`, `SAMEORIGIN` or `NONE`. If the deprecated `xFramesOptions` is also set, both must have the same value
+- **server.security.corsMaxAge**: `0` or a duration of at least `1s` with a unit
 - **server.security.secureCookies**: Must be a boolean (`true`/`false`) if set (an
   empty value counts as unset)
+
+For these keys, a key that is present but empty (`idleTimeout:` with no value,
+`""`, or an empty environment variable) is treated as not set and gets its
+default. Use an explicit `0` or `NONE` to turn something off.
 - **auth.expiration**: Must be positive if set
 
 If any validation fails, the server will panic with a clear error message:

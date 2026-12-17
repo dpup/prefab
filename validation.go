@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -180,29 +181,9 @@ func ValidateConfig() []ValidationError {
 		}
 	}
 
-	// Validate server.security.hstsExpiration if set
-	if Config.Exists("server.security.hstsExpiration") {
-		duration := Config.Duration("server.security.hstsExpiration")
-		if duration > 0 { // 0 means disabled, which is valid
-			if err := ValidatePositiveDuration(duration); err != nil {
-				errors = append(errors, ValidationError{
-					Key:     "server.security.hstsExpiration",
-					Message: err.Error(),
-				})
-			}
-		}
-	}
+	errors = append(errors, validateHTTPServerConfig()...)
 
-	// Validate server.security.corsMaxAge if set
-	if Config.Exists("server.security.corsMaxAge") {
-		duration := Config.Duration("server.security.corsMaxAge")
-		if err := ValidateNonNegativeDuration(duration); err != nil {
-			errors = append(errors, ValidationError{
-				Key:     "server.security.corsMaxAge",
-				Message: err.Error(),
-			})
-		}
-	}
+	errors = append(errors, validateSecurityHeaderConfig()...)
 
 	// Validate auth.expiration if set
 	if Config.Exists("auth.expiration") {
@@ -216,6 +197,102 @@ func ValidateConfig() []ValidationError {
 	}
 
 	return errors
+}
+
+// validateHTTPServerConfig validates the HTTP server limits and TLS version,
+// if set. Keys that are null or blank count as unset (configIsSet).
+func validateHTTPServerConfig() []ValidationError {
+	var errors []ValidationError
+	for _, key := range []string{
+		"server.readHeaderTimeout", "server.readTimeout", "server.writeTimeout", "server.idleTimeout",
+	} {
+		if configIsSet(key) {
+			if _, err := validateDurationValue(key); err != nil {
+				errors = append(errors, ValidationError{Key: key, Message: err.Error()})
+			}
+		}
+	}
+	if configIsSet("server.maxHeaderBytes") {
+		if err := validateMaxHeaderBytesValue("server.maxHeaderBytes"); err != nil {
+			errors = append(errors, ValidationError{Key: "server.maxHeaderBytes", Message: err.Error()})
+		}
+	}
+	// The TLS version is only checked when the configuration turns TLS on. A
+	// server that enables TLS with WithTLS has it checked by New.
+	if configIsSet("server.tls.minVersion") &&
+		(configIsSet("server.tls.certFile") || configIsSet("server.tls.keyFile")) {
+		if _, err := parseTLSMinVersion(Config.String("server.tls.minVersion")); err != nil {
+			errors = append(errors, ValidationError{Key: "server.tls.minVersion", Message: err.Error()})
+		}
+	}
+	return errors
+}
+
+// validateSecurityHeaderConfig validates the `server.security.*` values whose
+// misreading would silently weaken or remove a header.
+func validateSecurityHeaderConfig() []ValidationError {
+	var errors []ValidationError
+
+	// Both headers carry whole seconds. A bare number would be read as
+	// nanoseconds and sent as 0: for HSTS that is `max-age=0`, which makes
+	// browsers drop the policy.
+	for _, key := range []string{"server.security.hstsExpiration", "server.security.corsMaxAge"} {
+		if !configIsSet(key) {
+			continue
+		}
+		d, err := validateDurationValue(key)
+		if err == nil && d > 0 && d < time.Second {
+			err = fmt.Errorf("must be 0 or at least 1s (the header is sent in whole seconds), got: %s", d)
+		}
+		if err != nil {
+			errors = append(errors, ValidationError{Key: key, Message: err.Error()})
+		}
+	}
+
+	// The deprecated spelling may stay next to the new one only if they agree.
+	const xfoKey, oldXFOKey = "server.security.xFrameOptions", "server.security.xFramesOptions"
+	if configIsSet(xfoKey) && configIsSet(oldXFOKey) {
+		norm := func(key string) string { return strings.ToUpper(strings.TrimSpace(Config.String(key))) }
+		if norm(xfoKey) != norm(oldXFOKey) {
+			errors = append(errors, ValidationError{
+				Key: xfoKey,
+				Message: fmt.Sprintf("is %q but the deprecated key %s is %q; remove the deprecated key",
+					Config.String(xfoKey), oldXFOKey, Config.String(oldXFOKey)),
+			})
+		}
+	}
+	return errors
+}
+
+// validateDurationValue checks that a config value is zero or a non-negative
+// duration with a unit ("10s"), and returns it. koanf reads a bare number as
+// nanoseconds and an unparsable string as zero; either would silently produce
+// a broken or missing limit, so the raw value is checked here.
+func validateDurationValue(key string) (time.Duration, error) {
+	raw := strings.TrimSpace(fmt.Sprintf("%v", Config.Get(key)))
+	if raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("must be a duration with a unit, such as \"10s\" or \"8760h\" (units: ms, s, m, h), got: %q", raw)
+	}
+	return d, ValidateNonNegativeDuration(d)
+}
+
+// validateMaxHeaderBytesValue checks that a config value is a whole number of
+// bytes, at least minMaxHeaderBytes. koanf reads "1MB" as 0, so the raw value
+// is checked to give an error that names the real problem.
+func validateMaxHeaderBytesValue(key string) error {
+	raw := strings.TrimSpace(fmt.Sprintf("%v", Config.Get(key)))
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return fmt.Errorf("must be a size in bytes written as a whole number without a unit, such as 1048576, got: %q", raw)
+	}
+	if n < minMaxHeaderBytes {
+		return fmt.Errorf("must be at least %d bytes, got: %d", minMaxHeaderBytes, n)
+	}
+	return nil
 }
 
 // FormatValidationErrors formats a slice of validation errors into a readable error message.

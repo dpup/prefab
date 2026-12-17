@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,12 +14,31 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// XFramesOptions is the value of the X-Frame-Options response header.
 type XFramesOptions string
 
 const (
-	XFramesOptionsNone       XFramesOptions = ""
-	XFramesOptionsDeny       XFramesOptions = "DENY"
+	// XFramesOptionsDefault (the zero value) applies prefab's default,
+	// SAMEORIGIN: pages may only be framed by pages on the same origin.
+	XFramesOptionsDefault XFramesOptions = ""
+	// XFramesOptionsNone sends no X-Frame-Options header, for applications
+	// that are meant to be embedded by other sites. Prefer a
+	// Content-Security-Policy with frame-ancestors to name the allowed sites.
+	XFramesOptionsNone XFramesOptions = "NONE"
+	// XFramesOptionsDeny forbids all framing.
+	XFramesOptionsDeny XFramesOptions = "DENY"
+	// XFramesOptionsSameOrigin allows framing by the same origin only.
 	XFramesOptionsSameOrigin XFramesOptions = "SAMEORIGIN"
+)
+
+const (
+	// DefaultHSTSExpiration is the Strict-Transport-Security max-age sent when
+	// the server terminates TLS itself and HSTSExpiration is not set.
+	DefaultHSTSExpiration = time.Hour * 24 * 365
+
+	// HSTSDisabled, used as HSTSExpiration, turns Strict-Transport-Security
+	// off even when the server terminates TLS.
+	HSTSDisabled time.Duration = -1
 )
 
 // HSTS preload lists require a max-age of at least one year.
@@ -27,6 +47,22 @@ const minHSTSPreloadExpiration = time.Hour * 24 * 365
 var (
 	// HSTS requires a minimum expiration of 1 year for preload.
 	ErrBadHSTSExpiration = errors.NewC("prefab: HSTS preload requires expiration of at least 1 year", codes.FailedPrecondition)
+
+	// ErrHSTSPreloadSubdomains is returned when HSTSPreload is set without
+	// HSTSIncludeSubdomains. The preload list only accepts policies that cover
+	// subdomains, and prefab does not turn that on implicitly.
+	ErrHSTSPreloadSubdomains = errors.NewC("prefab: HSTS preload requires HSTSIncludeSubdomains "+
+		"(server.security.hstsIncludeSubdomains: true)", codes.FailedPrecondition)
+
+	// ErrHSTSExpirationTooShort is returned for a positive HSTSExpiration under
+	// one second. The header carries whole seconds, so it would be sent as
+	// `max-age=0`, which removes the policy from browsers that have it.
+	ErrHSTSExpirationTooShort = errors.NewC("prefab: HSTS expiration must be at least 1s; use 0 "+
+		"(config) or HSTSDisabled (code) to turn HSTS off", codes.FailedPrecondition)
+
+	// ErrBadXFrameOptions is returned for an X-Frame-Options value other than
+	// DENY, SAMEORIGIN or NONE.
+	ErrBadXFrameOptions = errors.NewC("prefab: X-Frame-Options must be DENY, SAMEORIGIN or NONE (server.security.xFrameOptions)", codes.FailedPrecondition)
 
 	// ErrCORSWildcardCredentials is returned when the wildcard origin "*" is
 	// combined with credentialed CORS. The Fetch spec forbids the pairing
@@ -38,17 +74,54 @@ var (
 )
 
 // SecurityHeaders contains the security headers that should be set on HTTP
-// responses.
+// responses. They are applied to Gateway responses and to every handler
+// registered with the server (static files, WithHTTPHandler, ...).
+//
+// Always sent: `X-Content-Type-Options: nosniff` and
+// `Referrer-Policy: strict-origin-when-cross-origin`.
 type SecurityHeaders struct {
 	// X-Frame-Options controls whether the browser should allow the page to be
-	// rendered in a frame or iframe.
+	// rendered in a frame or iframe. The zero value sends SAMEORIGIN; use
+	// XFramesOptionsNone to send no header.
 	XFramesOptions XFramesOptions
 
 	// Strict-Transport-Security (HSTS) tells the browser to always use HTTPS
 	// when connecting to the site.
+	//
+	// When HSTSExpiration is zero and the server terminates TLS itself (WithTLS
+	// or server.tls.*), prefab sends `max-age=31536000` (DefaultHSTSExpiration).
+	// Set HSTSExpiration to choose the max-age yourself, or to HSTSDisabled to
+	// send no header. A server that runs behind a TLS-terminating proxy gets no
+	// default; set HSTSExpiration there. The max-age is sent in whole seconds,
+	// so a positive value under one second is rejected by Validate (it would be
+	// sent as `max-age=0`, which tells browsers to forget the policy).
+	//
+	// HSTSIncludeSubdomains is always opt-in, including for the default: it
+	// forces HTTPS on every subdomain of the host, which the server cannot know
+	// to be safe. HSTSPreload requires HSTSIncludeSubdomains and an expiration
+	// of at least one year (the preload list's own rules).
 	HSTSExpiration        time.Duration
 	HSTSIncludeSubdomains bool
 	HSTSPreload           bool
+
+	// Content-Security-Policy header value. Not sent when empty: a useful policy
+	// depends on the application. A JSON-only API can use
+	// "default-src 'none'; frame-ancestors 'none'".
+	ContentSecurityPolicy string
+
+	// Cross-Origin-Opener-Policy header value, e.g. "same-origin". Not sent
+	// when empty. "same-origin" breaks OAuth and payment popups that rely on
+	// window.opener.
+	CrossOriginOpenerPolicy string
+
+	// Cross-Origin-Resource-Policy header value, e.g. "same-origin" or
+	// "same-site". Not sent when empty. "same-origin" stops other sites from
+	// embedding the server's images, scripts and other resources.
+	CrossOriginResourcePolicy string
+
+	// Permissions-Policy header value, e.g.
+	// "camera=(), microphone=(), geolocation=()". Not sent when empty.
+	PermissionsPolicy string
 
 	// Access-Control headers define which origins are allowed to access the
 	// resource and what methods are allowed. Origins are matched exactly, with
@@ -69,21 +142,47 @@ type SecurityHeaders struct {
 	staticHeaders    map[string]string
 	preflightHeaders map[string]string
 	allowedOrigins   map[string]bool
-	corsWildcard     bool       // CORSOrigins contains "*": emit a literal ACAO: *.
-	mu               sync.Mutex // Protects precomputed fields.
+	corsWildcard     bool // CORSOrigins contains "*": emit a literal ACAO: *.
+
+	// Set by the server builder.
+	terminatesTLS bool       // The server itself serves TLS: HSTS defaults on.
+	mu            sync.Mutex // Protects precomputed fields.
 }
 
 // Validate reports configuration that prefab refuses to serve, such as a
-// wildcard CORS origin combined with credentials (ErrCORSWildcardCredentials) or
-// HSTS preload with a short expiration (ErrBadHSTSExpiration). prefab.New calls
-// it and panics on error, so that a bad policy stops the server from starting
-// instead of failing every request.
+// wildcard CORS origin combined with credentials (ErrCORSWildcardCredentials),
+// HSTS preload with a short expiration (ErrBadHSTSExpiration) or without
+// includeSubDomains (ErrHSTSPreloadSubdomains). prefab.New calls it and panics
+// on error, so that a bad policy stops the server from starting instead of
+// failing every request. Checks run in a fixed order, so the same
+// configuration always reports the same error.
 func (s *SecurityHeaders) Validate() error {
 	if s == nil {
 		return nil
 	}
+	switch s.xFrameOptions() {
+	case XFramesOptionsDefault, XFramesOptionsNone, XFramesOptionsDeny, XFramesOptionsSameOrigin:
+	default:
+		return errors.Mark(ErrBadXFrameOptions, 0)
+	}
+	if s.HSTSExpiration > 0 && s.HSTSExpiration < time.Second {
+		return errors.Mark(ErrHSTSExpirationTooShort, 0)
+	}
+	if s.HSTSPreload && !s.HSTSIncludeSubdomains {
+		return errors.Mark(ErrHSTSPreloadSubdomains, 0)
+	}
 	if s.HSTSPreload && s.HSTSExpiration > 0 && s.HSTSExpiration < minHSTSPreloadExpiration {
 		return errors.Mark(ErrBadHSTSExpiration, 0)
+	}
+	if s.CORSMaxAge < 0 || (s.CORSMaxAge > 0 && s.CORSMaxAge < time.Second) {
+		return errors.Codef(codes.FailedPrecondition,
+			"prefab: CORS max age (server.security.corsMaxAge) must be 0 or at least 1s, got: %s", s.CORSMaxAge)
+	}
+	optional := s.optionalHeaders()
+	for _, name := range optionalHeaderNames {
+		if strings.ContainsFunc(optional[name], func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return errors.Codef(codes.FailedPrecondition, "prefab: %s header value contains control characters", name)
+		}
 	}
 	for _, origin := range s.CORSOrigins {
 		if origin == "*" && s.CORSAllowCredentials {
@@ -91,6 +190,44 @@ func (s *SecurityHeaders) Validate() error {
 		}
 	}
 	return nil
+}
+
+// xFrameOptions returns the X-Frame-Options setting with surrounding
+// whitespace removed and in upper case, so that " deny " means DENY whether it
+// came from configuration or from a struct literal.
+func (s *SecurityHeaders) xFrameOptions() XFramesOptions {
+	return XFramesOptions(strings.ToUpper(strings.TrimSpace(string(s.XFramesOptions))))
+}
+
+// optionalHeaderNames fixes the order in which optional headers are validated.
+var optionalHeaderNames = []string{
+	"Content-Security-Policy",
+	"Cross-Origin-Opener-Policy",
+	"Cross-Origin-Resource-Policy",
+	"Permissions-Policy",
+}
+
+// optionalHeaders returns the headers that are only sent when configured.
+func (s *SecurityHeaders) optionalHeaders() map[string]string {
+	return map[string]string{
+		"Content-Security-Policy":      strings.TrimSpace(s.ContentSecurityPolicy),
+		"Cross-Origin-Opener-Policy":   strings.TrimSpace(s.CrossOriginOpenerPolicy),
+		"Cross-Origin-Resource-Policy": strings.TrimSpace(s.CrossOriginResourcePolicy),
+		"Permissions-Policy":           strings.TrimSpace(s.PermissionsPolicy),
+	}
+}
+
+// hstsMaxAge returns the effective HSTS max-age, applying the default for
+// servers that terminate TLS. Zero means no header.
+func (s *SecurityHeaders) hstsMaxAge() time.Duration {
+	switch {
+	case s.HSTSExpiration > 0:
+		return s.HSTSExpiration
+	case s.HSTSExpiration == 0 && s.terminatesTLS:
+		return DefaultHSTSExpiration
+	default:
+		return 0
+	}
 }
 
 // Apply the security headers to the given response.
@@ -149,20 +286,35 @@ func (s *SecurityHeaders) compute() error {
 	}
 
 	if s.staticHeaders == nil {
-		s.staticHeaders = make(map[string]string)
-		s.staticHeaders["X-Content-Type-Options"] = "nosniff"
-		s.staticHeaders["Referrer-Policy"] = "strict-origin-when-cross-origin"
-
-		if s.XFramesOptions != XFramesOptionsNone {
-			s.staticHeaders["X-Frame-Options"] = string(s.XFramesOptions)
+		if err := s.Validate(); err != nil {
+			return err
 		}
 
-		if s.HSTSExpiration > 0 {
-			if err := s.computeHSTSHeaders(); err != nil {
-				return err
+		// Built in a local and only stored on success, so that an invalid policy
+		// keeps failing instead of being served half-built.
+		h := make(map[string]string)
+		h["X-Content-Type-Options"] = "nosniff"
+		h["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+		switch xfo := s.xFrameOptions(); xfo {
+		case XFramesOptionsNone:
+		case XFramesOptionsDefault:
+			h["X-Frame-Options"] = string(XFramesOptionsSameOrigin)
+		default:
+			h["X-Frame-Options"] = string(xfo)
+		}
+
+		if hsts := s.hstsHeader(); hsts != "" {
+			h["Strict-Transport-Security"] = hsts
+		}
+
+		for name, v := range s.optionalHeaders() {
+			if v != "" {
+				h[name] = v
 			}
 		}
 
+		s.staticHeaders = h
 		if len(s.CORSOrigins) > 0 {
 			s.computeCORSHeaders()
 		}
@@ -170,19 +322,21 @@ func (s *SecurityHeaders) compute() error {
 	return nil
 }
 
-func (s *SecurityHeaders) computeHSTSHeaders() error {
-	h := fmt.Sprintf("max-age=%.0f", s.HSTSExpiration.Seconds())
+func (s *SecurityHeaders) hstsHeader() string {
+	maxAge := s.hstsMaxAge()
+	if maxAge <= 0 {
+		return ""
+	}
+	// Whole seconds, rounded down. Validate rejects positive values under one
+	// second, so this never produces max-age=0.
+	h := fmt.Sprintf("max-age=%d", int64(maxAge/time.Second))
 	if s.HSTSIncludeSubdomains {
 		h += "; includeSubDomains"
 	}
 	if s.HSTSPreload {
-		if s.HSTSExpiration < minHSTSPreloadExpiration {
-			return errors.Mark(ErrBadHSTSExpiration, 0)
-		}
 		h += "; preload"
 	}
-	s.staticHeaders["Strict-Transport-Security"] = h
-	return nil
+	return h
 }
 
 // See https://fetch.spec.whatwg.org/#http-responses for details on
@@ -209,7 +363,7 @@ func (s *SecurityHeaders) computeCORSHeaders() {
 		s.preflightHeaders["Access-Control-Allow-Headers"] = strings.Join(s.CORSAllowHeaders, ", ")
 	}
 	if s.CORSMaxAge > 0 {
-		s.preflightHeaders["Access-Control-Max-Age"] = fmt.Sprintf("%.0f", s.CORSMaxAge.Seconds())
+		s.preflightHeaders["Access-Control-Max-Age"] = strconv.FormatInt(int64(s.CORSMaxAge/time.Second), 10)
 	}
 
 	s.allowedOrigins = map[string]bool{}

@@ -272,6 +272,11 @@ func TestSecurityHeaders(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 
+			// X-Frame-Options defaults to SAMEORIGIN unless the case sets it.
+			if tt.conf.XFramesOptions == XFramesOptionsDefault && tt.expectedError == nil {
+				tt.expectedHeaders["X-Frame-Options"] = "SAMEORIGIN"
+			}
+
 			err := tt.conf.Apply(w, r)
 			require.ErrorIs(t, err, tt.expectedError, "unexpected error")
 
