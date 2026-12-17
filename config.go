@@ -3,6 +3,7 @@ package prefab
 import (
 	"context"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/dpup/prefab/internal/config"
@@ -34,10 +35,17 @@ type ConfigInjector func(context.Context) context.Context
 // 3. Environment variables with PF__ prefix (in init())
 // 4. Additional sources loaded via LoadConfigFile() or LoadConfigDefaults()
 //
+// Sources loaded in step 4 override the environment. To keep environment
+// variables on top, call LoadConfigEnv() after them.
+//
 // Environment variable transformation:
 //   - PF__SERVER__PORT → server.port
 //   - PF__SERVER__INCOMING_HEADERS → server.incomingHeaders (underscores become camelCase)
 //   - PF__FOO_BAR__BAZ → fooBar.baz
+//
+// Keys registered with type "[]string" take a comma-separated list from the
+// environment: PF__SERVER__INCOMING_HEADERS="x-tenant,x-request-id". See
+// RegisterConfigKey.
 var Config = koanf.New(".")
 
 const (
@@ -57,13 +65,148 @@ func init() {
 	}
 
 	// Load environment variables with the prefix PF__.
-	if err := Config.Load(env.Provider("PF__", ".", config.TransformEnv), nil); err != nil {
+	if err := loadEnvConfig(); err != nil {
 		panic("error loading env config: " + err.Error())
+	}
+}
+
+// envValues holds the raw value of every PF__ environment variable, by config
+// key, as it was loaded into Config. See applyEnvList.
+var (
+	envValues   = map[string]string{}
+	envValuesMu sync.Mutex
+)
+
+// LoadConfigEnv loads environment variables with the prefix PF__ into the
+// global Config instance, on top of whatever is already there.
+//
+// The environment is loaded once automatically, before LoadConfigFile and
+// LoadConfigDefaults can run, so those sources override it. Call LoadConfigEnv
+// after them when the environment should have the last word:
+//
+//	prefab.LoadConfigFile("./app.yaml")
+//	prefab.LoadConfigEnv() // PF__ variables override app.yaml
+//	s := prefab.New()
+//
+// Use this function rather than loading koanf's env provider into Config
+// yourself: it splits the values of keys registered with type "[]string" on
+// commas (see RegisterConfigKey), which the plain provider does not, so a list
+// loaded that way reads as empty until the server is built.
+func LoadConfigEnv() {
+	if err := loadEnvConfig(); err != nil {
+		panic("error loading env config: " + err.Error())
+	}
+}
+
+// loadEnvConfig loads environment variables with the prefix PF__ into Config.
+//
+// An environment variable is always a single string. For a key that is
+// registered with type "[]string" the value is split on commas, so that
+// PF__SERVER__SECURITY__CORS_ORIGINS="https://a.example,https://b.example"
+// yields two origins. Values of all other keys are loaded untouched: a comma in
+// a secret or any other string is never treated as a separator.
+func loadEnvConfig() error {
+	loaded := map[string]string{}
+	err := Config.Load(env.ProviderWithValue("PF__", ".", func(name, value string) (string, any) {
+		key := config.TransformEnv(name)
+		loaded[key] = value
+		return key, value
+	}), nil)
+	if err != nil {
+		return err
+	}
+
+	envValuesMu.Lock()
+	for key, value := range loaded {
+		envValues[key] = value
+	}
+	envValuesMu.Unlock()
+
+	// Core keys are registered before the environment is loaded. Keys that
+	// plugins and applications register later are handled as they are
+	// registered, see RegisterConfigKey.
+	applyEnvLists()
+	return nil
+}
+
+// applyEnvLists converts the environment-provided value of every list key
+// into a list. See applyEnvList.
+//
+// It runs after the environment is loaded, whenever keys are registered, and
+// when a server is built (New). The second case matters because plugins
+// register their keys in their own init(), which runs after this package has
+// read the environment, and their constructors may read the config before
+// prefab.New is called. The third catches an application that loaded koanf's
+// env provider into Config itself, which puts the raw strings back.
+func applyEnvLists() {
+	envValuesMu.Lock()
+	keys := make([]string, 0, len(envValues))
+	for key := range envValues {
+		keys = append(keys, key)
+	}
+	envValuesMu.Unlock()
+	for _, key := range keys {
+		applyEnvList(key)
+	}
+}
+
+// isListKey reports whether a key is registered with type "[]string", or is a
+// deprecated alias (RegisterDeprecatedKey) of such a key.
+func isListKey(key string) bool {
+	// Aliases can point at aliases; the bound guards against a cycle.
+	for range 8 {
+		info, ok := config.LookupConfigKey(key)
+		if !ok {
+			return false
+		}
+		if config.IsListType(info.Type) {
+			return true
+		}
+		if !info.Deprecated || info.ReplacedBy == "" {
+			return false
+		}
+		key = info.ReplacedBy
+	}
+	return false
+}
+
+// applyEnvList converts the environment-provided value of a key into a list, if
+// the key is a list key (isListKey).
+//
+// The value is only replaced while it is still the exact string that came from
+// the environment. If a later source (LoadConfigFile, LoadConfigDefaults,
+// Config.Set) has overridden the key with something else, that value is left
+// alone. A later source that sets the key to a string identical to the
+// environment value cannot be told apart from the environment value and is
+// split too; both sources then agree on the text, so the list is the same.
+func applyEnvList(key string) {
+	if !isListKey(key) {
+		return
+	}
+	envValuesMu.Lock()
+	raw, ok := envValues[key]
+	envValuesMu.Unlock()
+	if !ok {
+		return
+	}
+	if current, isString := Config.Get(key).(string); !isString || current != raw {
+		return
+	}
+	if err := Config.Set(key, config.SplitList(raw)); err != nil {
+		panic("error loading env config for " + key + ": " + err.Error())
 	}
 }
 
 // RegisterConfigKey registers a known configuration key with metadata.
 // This should be called by core code and plugins to document expected config keys.
+//
+// The Type also decides how an environment variable is read: a key of type
+// "[]string" accepts a comma-separated list
+// (PF__MYAPP__ALLOWED_HOSTS="a.example.com,b.example.com"). Keys of any other
+// type, and keys that are not registered, keep the value as a single string.
+// The type is matched without regard to case. A deprecated alias of a list key
+// (RegisterDeprecatedKey) is split as well. Register list keys in an init()
+// function, or otherwise before the first read.
 //
 // Example:
 //
@@ -74,25 +217,33 @@ func init() {
 //	})
 func RegisterConfigKey(info ConfigKeyInfo) {
 	config.RegisterConfigKey(info)
+	applyEnvLists()
 }
 
 // RegisterConfigKeys registers multiple configuration keys at once.
 func RegisterConfigKeys(infos ...ConfigKeyInfo) {
 	config.RegisterConfigKeys(infos...)
+	// Every environment key is revisited, not only the ones just registered:
+	// a deprecated alias may have been waiting for its replacement's type.
+	applyEnvLists()
 }
 
 // RegisterDeprecatedKey registers a deprecated configuration key and its replacement.
+// If the replacement is a list key, a comma-separated environment value of the
+// deprecated key is split like the replacement's (see RegisterConfigKey).
 //
 // Example:
 //
 //	prefab.RegisterDeprecatedKey("server.security.corsAllowMethods", "server.security.corsAllowedMethods")
 func RegisterDeprecatedKey(oldKey, newKey string) {
 	config.RegisterDeprecatedKey(oldKey, newKey)
+	applyEnvLists()
 }
 
 // LoadConfigFile loads additional configuration from a YAML file into the
 // global Config instance. Call this before creating the server to load
-// application-specific configuration.
+// application-specific configuration. Values in the file override environment
+// variables; call LoadConfigEnv afterwards if the environment should win.
 //
 // Example:
 //

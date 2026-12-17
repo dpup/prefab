@@ -60,6 +60,40 @@ export PF__MYAPP__MAX_RETRIES=5
 
 **Best practice**: Use snake_case in YAML so the structure matches environment variables.
 
+### Lists
+
+Keys registered with type `[]string` take a comma-separated list from the
+environment (spaces trimmed, empty items dropped):
+
+```bash
+export PF__SERVER__SECURITY__CORS_ORIGINS="https://app.example.com,https://admin.example.com"
+export PF__AUTH__REDIRECT_ALLOWLIST="https://app.example.com"
+```
+
+Values of all other keys are never split, so commas in secrets are safe. For an
+application's own list setting, register the key in `init()` so the
+environment value is split:
+
+```go
+func init() {
+    prefab.RegisterConfigKey(prefab.ConfigKeyInfo{
+        Key:  "myapp.allowedHosts",
+        Type: "[]string",
+    })
+}
+```
+
+`LoadConfigFile` and `LoadConfigDefaults` run after the environment was read,
+so they override it. To keep environment variables on top, reload them with
+`prefab.LoadConfigEnv()` (not koanf's `env.Provider`, which would turn list
+values back into plain strings):
+
+```go
+prefab.LoadConfigFile("./app.yaml")
+prefab.LoadConfigEnv() // PF__ variables override app.yaml
+s := prefab.New()
+```
+
 ## Via Functional Options
 
 ```go

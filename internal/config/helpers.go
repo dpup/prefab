@@ -56,3 +56,26 @@ func capitalize(s string) string {
 	r[0] = unicode.ToUpper(r[0])
 	return string(r)
 }
+
+// ListType is the ConfigKeyInfo.Type of a key whose value is a list of strings.
+const ListType = "[]string"
+
+// IsListType reports whether a ConfigKeyInfo.Type names a list of strings. The
+// comparison ignores case and surrounding whitespace, so "[]String" is a list.
+func IsListType(t string) bool {
+	return strings.EqualFold(strings.TrimSpace(t), ListType)
+}
+
+// SplitList splits a comma-separated environment value into list items.
+// Surrounding whitespace is trimmed and empty items are dropped, so "a, b,,"
+// yields ["a", "b"] and "" yields an empty list.
+func SplitList(value string) []string {
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
