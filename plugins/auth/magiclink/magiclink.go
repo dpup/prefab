@@ -34,6 +34,7 @@ package magiclink
 import (
 	"context"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/dpup/prefab"
@@ -47,7 +48,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
-	"gopkg.in/gomail.v2"
 )
 
 const (
@@ -157,8 +157,21 @@ func (p *MagicLinkPlugin) handleLogin(ctx context.Context, req *auth.LoginReques
 	return nil, errors.NewC("missing credentials, magiclink login requires an `email` or `token`", codes.InvalidArgument)
 }
 
-func (p *MagicLinkPlugin) handleEmail(ctx context.Context, email string, redirectUri string) (*auth.LoginResponse, error) {
-	token, err := p.generateToken(email)
+func (p *MagicLinkPlugin) handleEmail(ctx context.Context, address string, redirectUri string) (*auth.LoginResponse, error) {
+	// The address is supplied by the caller, becomes the identity's email and
+	// is written to the To header. Only a bare, plain ASCII address with a
+	// host name domain is accepted: a display name, an address list, a quoted
+	// local part, an address literal, or anything with white space, control,
+	// invisible or non-ASCII characters is rejected before a token is issued.
+	// The normalized form (domain in lower case) is used for both the mail
+	// and the identity, so that two spellings cannot name different accounts
+	// that deliver to the same mailbox.
+	address, err := email.NormalizeAddress(address)
+	if err != nil {
+		return nil, errors.NewC("magiclink: invalid email address", codes.InvalidArgument)
+	}
+
+	token, err := p.generateToken(address)
 	if err != nil {
 		return nil, err
 	}
@@ -180,10 +193,12 @@ func (p *MagicLinkPlugin) handleEmail(ctx context.Context, email string, redirec
 		return nil, err
 	}
 
-	m := gomail.NewMessage()
-	m.SetHeader("To", email)
-	m.SetHeader("Subject", subject)
-	m.SetBody("text/html", body)
+	m := &email.Message{
+		To: []string{address},
+		// The subject template is free to span lines; a header cannot.
+		Subject: strings.Join(strings.Fields(subject), " "),
+		HTML:    body,
+	}
 	if err := p.emailer.Send(ctx, m); err != nil {
 		return nil, errors.Codef(codes.Internal, "magiclink: email sending failed: %v", err)
 	}

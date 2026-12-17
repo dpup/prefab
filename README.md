@@ -53,7 +53,7 @@ viable product, while always being production ready.
 - [gRPC-go](https://github.com/grpc/grpc-go) and [gRPC Gateway](https://github.com/grpc-ecosystem/grpc-gateway)
 - [Koanf](https://github.com/knadh/koanf) for configuration
 - [Zap](https://github.com/uber-go/zap) was chosen as default logging library.
-- [Gomail](https://github.com/go-gomail/gomail) for sending email via SMTP.
+- [go-mail](https://github.com/wneessen/go-mail) for sending email via SMTP.
 - Standard Go templates
 
 ## 🚀 Quick Start

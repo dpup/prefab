@@ -76,6 +76,11 @@ email:
     port: 465
     username: xxxxxxxxxx
     password: xxxxxxxxxx
+    # Mail is only sent over verified TLS (implicit TLS on port 465, STARTTLS
+    # otherwise). Set requireTLS to false only for a local development server.
+    # Spell it requireTls here if PF__EMAIL__SMTP__REQUIRE_TLS should be able
+    # to override it: the two spellings must not disagree.
+    # requireTLS: true
 
 # Authentication configuration.
 auth:

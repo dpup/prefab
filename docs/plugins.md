@@ -76,6 +76,28 @@ s := prefab.New(
 )
 ```
 
+Messages are described with the prefab-owned `email.Message` type:
+
+```go
+err := emailPlugin.Send(ctx, &email.Message{
+    To:      []string{"user@example.com"},
+    Subject: "Welcome!",
+    HTML:    "<h1>Welcome</h1>",
+})
+```
+
+Mail is only sent over a verified TLS connection (`email.smtp.requireTLS`,
+default `true`): implicit TLS on port 465, mandatory STARTTLS on any other
+port. See [Email Configuration](configuration.md#email-configuration).
+
+Validate an address supplied by a user with `email.NormalizeAddress` and use
+the value it returns; build `Name <addr>` strings with `email.FormatAddress`.
+`email.Message` covers common cases only: for a custom `Message-ID`, `Date`,
+`Sender` or `Return-Path`, repeated headers, several `Reply-To` addresses,
+streaming attachments or inline images, implement `email.Sender` (with
+`email.WithSender` the SMTP settings are not required). The SMTP sender does
+not support internationalized addresses (SMTPUTF8/IDN).
+
 ### Templates
 
 Provides templating for emails and other content:
