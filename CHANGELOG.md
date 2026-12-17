@@ -605,6 +605,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `plugins/oauth/README.md` and the `oauth-server` skill resource cover consent, trusted clients, custom consent pages, who may use the authorization endpoint, authorization request and redirect URI rules, issuer configuration, and what a `TokenStore` shared between instances must do. `docs/plugins.md` and the `plugins` skill resource mention `prefab.CSRFSigningKeyFromContext`.
 - `plugins/oauth/README.md` has a new Scopes section covering the allowlist, scope syntax, `WithDefinedScopes` and per-grant behaviour; the prefab-dev OAuth resource is updated to match.
 - New "Signing keys" section in `docs/security.md`; examples across the docs no longer show literal signing keys.
+- Added a "Cryptography Roadmap and Post-Quantum Readiness" section to `docs/security.md`: the status of each crypto hardening item (what shipped in 0.6.2 and 0.7.0), what in prefab is and is not quantum-safe today (symmetric HS256/HMAC tokens and TLS 1.3 hybrid key exchange versus TLS 1.2 and classical certificates), why HS256 remains the default for identity tokens, and the future work that is not scheduled (opt-in asymmetric signing with ML-DSA or a hybrid rather than RS256/ES256, TLS 1.3 as the default minimum, signing key rotation). (#51)
 
 ## [0.6.2] - 2026-12-17
 

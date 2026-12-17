@@ -968,3 +968,154 @@ If your application builds its own `tls.Config` (for outbound clients, or a
 custom listener), do not set `CurvePreferences` unless you have to: setting it
 without including `tls.X25519MLKEM768` silently disables the hybrid key
 exchange.
+
+## Cryptography Roadmap and Post-Quantum Readiness
+
+This section tracks the crypto hardening work of
+[issue #51](https://github.com/dpup/prefab/issues/51): what has shipped, what
+in prefab is and is not resistant to an attacker with a large quantum computer,
+and what is left as future work. It describes prefab v0.7.0 built with the Go
+toolchain in `go.mod` (Go 1.26).
+
+### Status
+
+| Item | Status |
+| --- | --- |
+| TLS defaults are not narrowed: `safeTLSConfig` leaves `CurvePreferences` and `CipherSuites` unset, guarded by `TestSafeTLSConfig` | Shipped in 0.6.2 |
+| Identity and magic-link token parsing accepts HS256 only (`jwt.WithValidMethods`) | Shipped in 0.6.2 |
+| Postgres examples show `sslmode=verify-full` | Shipped in 0.6.2 |
+| Signing keys shorter than 32 bytes (`prefab.MinSigningKeyBytes`) | Warning in 0.6.2; a startup error in 0.7.0, together with blank keys and obvious placeholders, and there is no generated fallback key (see [Signing keys](#signing-keys)) |
+| `go` directive at Go 1.26, which enables the `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` hybrid key exchanges by default | Shipped in 0.7.0 |
+| Google OAuth `state` is signed with a key derived from the client secret (HKDF-SHA256 with a fixed label), not with the secret itself | Shipped in 0.7.0 |
+| Argon2id is the default password hasher (`pwdauth.DefaultHasher`); bcrypt hashes still verify and are replaced on the next login when the account store implements `pwdauth.PasswordUpdater` | Shipped in 0.7.0 |
+| `gopkg.in/gomail.v2` replaced by `github.com/wneessen/go-mail`; mail is only sent over verified TLS unless `email.smtp.requireTLS` is `false` | Shipped in 0.7.0 |
+| HS256 stays the default for identity tokens | Decided, see below |
+| Opt-in asymmetric signing behind a signer/verifier interface, with a post-quantum algorithm as the target | Future work, not scheduled |
+
+Related hardening that shipped in 0.7.0 outside the issue's list:
+
+- `server.tls.minVersion: "1.3"` and `prefab.WithTLSMinVersion` let a
+  deployment refuse TLS 1.2 (the default minimum is still TLS 1.2).
+- Identity tokens are bound to an audience (`auth.audience`,
+  `auth.WithAudience`; the default is the server `address`) and must carry
+  `sub` and `jti`. Magic-link tokens carry the JWT type `magiclink+jwt`, so the
+  two kinds of token cannot stand in for each other, and the magiclink plugin
+  refuses to start when its key is the same as `auth.signingKey`.
+- Tokens are revocable out of the box: the auth plugin always has a blocklist
+  (in memory unless a storage plugin or `auth.WithBlocklist` supplies a shared
+  one), and logout fails rather than reporting success when a token could not
+  be revoked.
+- The OAuth server hands a `TokenStore` the SHA-256 digest
+  (`oauth.TokenDigest`) of each authorization code, access token and refresh
+  token instead of the value, and client secrets can be stored hashed
+  (`oauth.HashClientSecret`).
+
+### What is and is not quantum-safe
+
+**Quantum-safe today**
+
+- Everything prefab signs itself is symmetric. Identity tokens and magic-link
+  tokens are JWTs signed with HS256 (HMAC-SHA256, the only algorithm prefab
+  accepts when parsing them). CSRF tokens, Google OAuth `state` and OAuth
+  consent forms are authenticated with HMAC-SHA256. Prefab's own code contains
+  no RSA or elliptic-curve signatures, which are the algorithms a quantum
+  computer breaks. Symmetric keys lose strength to quantum search but are not
+  broken, which is one more reason signing keys must be random and at least 32
+  bytes.
+- What prefab stores instead of secrets is hashed, not encrypted or signed:
+  passwords with Argon2id (or bcrypt, for hashes not yet migrated), OAuth
+  codes and tokens as SHA-256 digests of random values. Hashes are in the same
+  position as symmetric keys.
+- TLS 1.3 key exchange, **under conditions**. Prefab's own TLS config leaves
+  `CurvePreferences` unset, so Go's defaults apply: the hybrid
+  `X25519MLKEM768` exchange is enabled by default since Go 1.24, and Go 1.26
+  adds `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` (the `crypto/tls` sections
+  of the [Go 1.24](https://go.dev/doc/go1.24) and
+  [Go 1.26](https://go.dev/doc/go1.26) release notes; `defaultCurvePreferences`
+  in `crypto/tls/defaults.go` of the Go 1.26 toolchain). A connection actually
+  uses a hybrid exchange only when all of the following hold:
+  - prefab terminates the TLS connection itself (`server.tls.certFile` /
+    `prefab.WithTLS`), rather than a proxy or load balancer in front of it;
+  - the connection is TLS 1.3 and the peer offers one of the hybrid groups
+    (whether it does depends on the client's TLS library and its version);
+  - the process does not run with `GODEBUG=tlsmlkem=0`, which removes every
+    hybrid group from Go's defaults, or `GODEBUG=tlssecpmlkem=0`, which removes
+    the two added in Go 1.26 and leaves `X25519MLKEM768`;
+  - for a `tls.Config` the application builds itself (its own listeners and
+    outbound clients, which prefab does not configure), `CurvePreferences` is
+    unset or lists a hybrid group.
+
+  Nothing fails when a condition does not hold: the handshake quietly uses a
+  classical key exchange.
+
+**Not quantum-safe today**
+
+- TLS 1.2 connections. The hybrid key exchanges exist only in TLS 1.3. Prefab
+  accepts TLS 1.2 by default, and a peer that negotiates it gets a classical
+  key exchange, which is exposed to "record now, decrypt later". Set
+  `server.tls.minVersion: "1.3"` (or `prefab.WithTLSMinVersion`) when every
+  client supports TLS 1.3; see [TLS Configuration](#tls-configuration).
+- TLS certificates. Server authentication uses the RSA or ECDSA certificates
+  that certificate authorities issue today, whatever the key exchange. Building
+  on a current Go release therefore does not make a deployment "post-quantum
+  secure": it protects the confidentiality of recorded TLS 1.3 traffic, not
+  authentication. Prefab does not generate or pin certificates, so this can
+  only change with the certificates a deployment is issued and the toolchain
+  prefab is built with: Go 1.26, the version in `go.mod`, has no ML-DSA support
+  in `crypto/x509` or `crypto/tls` (the
+  [Go 1.27 release notes](https://go.dev/doc/go1.27) list it as new there).
+- Anything outside prefab: tokens signed by third parties with their own
+  asymmetric keys (for example Google ID tokens), and a TLS-terminating proxy
+  in front of the server, which decides the key exchange for client
+  connections.
+
+### Decisions
+
+- **HS256 stays the default for identity tokens.** It is a MAC, so it is not
+  affected by quantum attacks on signatures, and moving to RS256 or ES256 would
+  be a step backwards on that axis. Its limitation is that every verifier holds
+  the signing key, so tokens can only be verified by services you trust to
+  issue them. Services that share a key should each set their own
+  `auth.audience`, so that a token issued for one is not accepted by another.
+
+### Future work
+
+None of the following is scheduled or implemented in 0.7.0.
+
+- **Opt-in asymmetric signing**, for third parties to verify tokens without
+  the shared key. It will sit behind a signer/verifier interface rather than a
+  second hardcoded algorithm. The long-term target is ML-DSA (FIPS 204), or a
+  hybrid of a classical and a post-quantum signature during the transition;
+  RS256 and ES256 would be interim choices at most and never the default. Go
+  1.26 has no public ML-DSA package (`crypto/mldsa` is new in Go 1.27, per its
+  release notes), and prefab will not adopt an algorithm before its JWT library
+  supports it in a tagged release.
+- **Post-quantum certificates.** Nothing for prefab to implement: it follows
+  from moving the `go` directive to a release whose `crypto/tls` supports
+  ML-DSA and from certificate authorities issuing such certificates.
+- **TLS 1.3 as the default minimum.** 0.7.0 adds the switch and keeps TLS 1.2
+  as the default; changing the default would be a breaking change for
+  deployments with TLS 1.2 clients.
+- **Signing key rotation.** Each signing key is a single value: changing
+  `auth.signingKey` signs everyone out, and there is no way to accept tokens
+  signed with a previous key during a rollover.
+
+### What to do now: keep tokens short-lived and revocable
+
+A bearer token is as valuable as its remaining lifetime, whoever obtains it and
+however.
+
+- Keep `auth.expiration` as short as your application tolerates. When neither
+  the key nor `auth.WithExpiration` is set, identity tokens last 24 hours. The
+  sample `prefab.yaml` in this repository sets `720h` (30 days), which should
+  not be copied to production. A lifetime under one second, which includes a
+  bare number such as `3600` (read as nanoseconds), stops the server at
+  startup. There is no refresh flow for identity tokens, so expiry means
+  signing in again.
+- Share the blocklist between instances. Logout revokes the identity token,
+  and revoked tokens are rejected on every request, but with the built-in
+  in-memory blocklist a revocation holds only in the process that recorded it
+  and is lost when it restarts (a startup warning says so). Register a storage
+  plugin on a shared database or pass `auth.WithBlocklist`. The remedy of last
+  resort for a stolen token is still rotating `auth.signingKey`, which signs
+  everyone out.

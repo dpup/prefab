@@ -383,4 +383,24 @@ To have Prefab terminate TLS, set `server.tls.certFile` and `server.tls.keyFile`
 
 Prefab's own TLS config inherits Go's default key exchange, which includes the hybrid post-quantum group `X25519MLKEM768` (Go 1.24+). It is only negotiated on TLS 1.3 connections, so require TLS 1.3 if all clients support it. If you build a custom `tls.Config`, leave `CurvePreferences` unset, or include `tls.X25519MLKEM768` in it, so the hybrid key exchange stays enabled.
 
+## Cryptography Roadmap and Post-Quantum Readiness
+
+Status of the crypto hardening work (issue #51) as of v0.7.0, Go 1.26 toolchain. Full table in `docs/security.md`.
+
+- **Shipped in 0.6.2:** HS256-only token parsing; TLS defaults guarded against narrowing; `sslmode=verify-full` in the Postgres examples.
+- **Shipped in 0.7.0:** signing keys under 32 bytes, blank or placeholder are a startup error with no generated fallback; `go` directive at Go 1.26; Google OAuth `state` signed with an HKDF-derived key; Argon2id as the default password hasher (bcrypt still verifies and is rehashed on login); `go-mail` with mandatory TLS; `server.tls.minVersion`; identity tokens with an audience (`auth.audience`) and required `sub`/`jti`; revocation on by default; OAuth codes and tokens stored as SHA-256 digests.
+- **Future work, not scheduled:** opt-in asymmetric signing behind a signer/verifier interface; TLS 1.3 as the default minimum; signing key rotation (today each key is a single value and changing `auth.signingKey` signs everyone out).
+
+What is and is not quantum-safe in prefab:
+
+- **Safe:** everything prefab signs itself is symmetric HMAC-SHA256 (HS256 identity and magic-link tokens, CSRF tokens, Google OAuth `state`, OAuth consent forms). Stored passwords (Argon2id) and OAuth token digests (SHA-256) are hashes, in the same position.
+- **Safe only under conditions:** TLS 1.3 key exchange. Prefab leaves `CurvePreferences` unset, so Go's default hybrid groups are offered (`X25519MLKEM768` since Go 1.24; `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` added in Go 1.26). A connection uses one only if **all** of these hold: prefab terminates TLS itself (not a proxy in front of it); the connection is TLS 1.3 and the peer offers a hybrid group; the process is not run with `GODEBUG=tlsmlkem=0` (removes all hybrid groups from the defaults) or `GODEBUG=tlssecpmlkem=0` (removes the two added in Go 1.26); and any `tls.Config` the application builds itself leaves `CurvePreferences` unset or lists a hybrid group. Otherwise the handshake silently uses a classical key exchange. Do not describe a prefab deployment as "post-quantum secure".
+- **Not safe:** TLS 1.2 connections (hybrid key exchange is TLS 1.3 only, and prefab accepts TLS 1.2 unless `server.tls.minVersion` is `"1.3"`); TLS certificates, which are still RSA/ECDSA, so a current Go release protects recorded TLS 1.3 traffic but not authentication; tokens signed by third parties; a TLS-terminating proxy in front of the server.
+
+Decisions to follow when writing code against prefab:
+
+- **HS256 stays the default** for identity tokens. Do not switch to RS256/ES256 "for security": it is a step backwards against quantum attacks. The trade-off is that every verifier holds the signing key; give services that share a key their own `auth.audience`.
+- **If asymmetric signing is ever added** it will be opt-in behind a signer/verifier interface, with ML-DSA (FIPS 204) or a classical+post-quantum hybrid as the long-term target, not RS256/ES256. Nothing is scheduled; Go 1.26 has no public ML-DSA package (`crypto/mldsa` first appears in Go 1.27).
+- **Keep tokens short-lived and revocable.** `auth.expiration` defaults to `24h` when unset; keep it as short as the application tolerates and do not copy the sample `720h`. A value under one second (including a bare number such as `3600`, which is nanoseconds) is a startup error. Logout revokes tokens by default, but the built-in blocklist is in memory and per process: register a storage plugin on a shared database or pass `auth.WithBlocklist` when running more than one instance. The remedy of last resort for a stolen token is rotating `auth.signingKey`, which signs everyone out.
+
 For complete documentation, see [/docs/security.md](/docs/security.md).
