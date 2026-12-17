@@ -203,6 +203,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **Download content types no longer depend on the host.** The `Content-Type` and the stored file extension come from fixed tables in the upload plugin instead of the operating system's MIME database.
 - **Downloads are not publicly cacheable by default.** Responses send `Cache-Control: private, no-cache` and an `ETag`; browsers revalidate before reusing a copy and revalidation is authorized like any other request. Error responses are `no-store`.
 - The upload plugin logs a startup warning when `upload.validTypes` allows types that can carry active content (`text/html`, `text/xml`, `text/plain`, `application/octet-stream`, ...).
+- **SQL identifiers are validated and quoted in the SQLite and PostgreSQL stores.** The PostgreSQL schema, the table prefix and the names of models registered with `InitModel` are built into SQL text and were not checked, so a non-identifier value from configuration or from a model's `Name()` produced broken or injectable statements. They are now checked when the store is created or the model registered (`storage.ErrInvalidIdentifier`), and identifiers are double-quoted in all generated SQL.
+- **A model can no longer take over the shared table.** A model registered under the name `default` (in any case) was given the shared table as its own, without the per-model filter, and could read and delete every other model's rows. `InitModel` now rejects that name.
+- **`postgres.New` and `postgres.SafeNew` no longer put driver output in panics and errors.** The driver's message quoted the connection string, or, for a malformed one, pieces of the password that had parsed as a host, database or option name. Connection failures are now a `*postgres.ConnectError` with a fixed message and a coarse category; the driver's error is only available from its `Unredacted()` method.
 
 ### Added
 
@@ -282,6 +285,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `prefab.WithShutdownGracePeriod(d)` and the `server.shutdownGracePeriod` config key set how long `Server.Shutdown` waits for in-flight HTTP requests, and then again for plugins. Default `2s`.
 - `membus.WithMaxPending(n)` and `memqueue.WithMaxPending(n)` set the backlog bound (default `DefaultMaxPending`, 10,000; negative for no limit).
 - `(*membus.Bus).Dropped()` and `(*memqueue.Queue).Dropped()` report how many deliveries were dropped.
+- `postgres.ConnectError`, with `Category()` and `Unredacted()`.
+- `storage.ValidateIdentifier`, `storage.ValidateTablePrefix`, `storage.ValidateModelTableName`, `storage.ErrInvalidIdentifier`, `storage.MaxIdentifierLength` and `storage.SharedTableName`, for store implementations that generate SQL.
+- `sqlite.SafeNew`, which returns an error where `sqlite.New` panics.
 
 ### Changed
 
@@ -380,6 +386,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `Server.Shutdown` can take up to twice the grace period (4s by default): one period for HTTP, one for plugins.
 - The context passed to event and task handlers is cancelled once `Shutdown` returns.
 - An idle in-memory bus or queue holds no goroutines.
+- **Breaking:** the SQL stores reject a table prefix or registered model name containing anything other than ASCII letters, digits and underscores, a table name (prefix plus model name) that starts with a digit or is longer than 63 bytes, and a model named `default`. The PostgreSQL store rejects a schema that is not `^[A-Za-z_][A-Za-z0-9_]*$`, including a hand-quoted one. See the upgrade notes for every case.
+- **Breaking:** errors from `postgres.SafeNew` (and panics from `postgres.New`) for connection failures no longer include or wrap the driver's error.
+- `postgres.SafeNew` checks its options before connecting.
 
 ### Deprecated
 
@@ -425,6 +434,10 @@ finished. More breaking changes will be added to this list before it ships.
 - `Shutdown` on the in-memory bus and queue honours its context: at the deadline it discards deliveries that have not started, cancels the context passed to handlers, and returns an error saying how many handlers were still running and how many deliveries were discarded. Follow-up messages published by handlers while it drains are handled as long as time remains.
 - `Wait` can be called concurrently with `Publish`/`Enqueue` (it no longer uses a `sync.WaitGroup`). `Wait` and `Shutdown` return an error instead of deadlocking when called with a handler's own context.
 - A panic in an event or task handler is contained even if logging it fails, and a handler that calls `runtime.Goexit` no longer loses a worker.
+- `storage.Name` is safe for concurrent use. Concurrent first calls for different model types could crash the process with `fatal error: concurrent map writes`.
+- The SQLite and PostgreSQL stores guard their set of registered models, so `InitModel` can run while the store is in use.
+- `InitModel` registers a model's dedicated table only after creating it. A failed `CREATE TABLE` used to leave the model pointing at a table that did not exist.
+- Reserved words work as table names in both SQL stores, and `sqlite.WithPrefix("")` works.
 
 ### Documentation
 
@@ -459,6 +472,7 @@ finished. More breaking changes will be added to this list before it ships.
 - The upload package documentation and `uploads.md` no longer describe stored names as a "salted hash". Names are the plain SHA-256 of the content: identical content has an identical path that anyone holding the content can compute, and access control is the authz check on download.
 - `uploads.md`: allowed-type guidance, how types are detected, the download response table, that the inline list is fixed (no option for PDF and the like in this release), caching behaviour and the trade-offs of each `Cache-Control` choice.
 - Delivery guarantees (at-most-once, no retry, not durable), the backlog bound, how to read `Dropped()` and shutdown behaviour are documented on `membus` and `memqueue` and in the prefab-dev skill, whose event bus page also had an out-of-date API.
+- `postgres.SafeNew` and `sqlite.SafeNew` are documented as the preferred constructors. The identifier rules, the lower-casing of PostgreSQL identifiers, the connection error categories and the lack of at-rest encryption for SQLite files are documented.
 
 ## [0.6.2] - 2026-12-17
 

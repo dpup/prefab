@@ -216,7 +216,7 @@ func TestTableName(t *testing.T) {
 		model := TestModel{ID: "1"}
 		tableName, isDefault := s.tableName(model)
 		assert.True(t, isDefault)
-		assert.Equal(t, "custom_schema.test_default", tableName)
+		assert.Equal(t, `"custom_schema"."test_default"`, tableName)
 	})
 
 	t.Run("DedicatedTable", func(t *testing.T) {
@@ -226,7 +226,7 @@ func TestTableName(t *testing.T) {
 		model := TestModel{ID: "1"}
 		tableName, isDefault := s.tableName(model)
 		assert.False(t, isDefault)
-		assert.Equal(t, "custom_schema.test_"+modelName, tableName)
+		assert.Equal(t, `"custom_schema"."test_`+modelName+`"`, tableName)
 	})
 }
 

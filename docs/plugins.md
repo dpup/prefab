@@ -67,6 +67,19 @@ s := prefab.New(
 )
 ```
 
+The SQLite and PostgreSQL stores build the table prefix, the PostgreSQL schema
+and the names of models registered with `InitModel` into SQL. The schema must
+match `^[A-Za-z_][A-Za-z0-9_]*$`; prefix and model name may contain only
+letters, digits and underscores, and together must form a table name that
+starts with a letter or underscore and is at most 63 bytes. A model cannot be
+registered as `default`, the shared table. Anything else is rejected at
+startup or registration with `storage.ErrInvalidIdentifier`. Prefer
+`sqlite.SafeNew` and `postgres.SafeNew`, which return errors, to `New`, which
+panics. A PostgreSQL connection failure is reported as a
+`*postgres.ConnectError` with a fixed message and a category, never the
+driver's text or any part of the connection string. See the [PostgreSQL README](../plugins/storage/postgres/README.md) for
+details.
+
 ### Email
 
 Enables sending emails (required for magic link authentication):

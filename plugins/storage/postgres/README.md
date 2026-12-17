@@ -47,24 +47,23 @@ import (
 )
 
 func main() {
-    // Option 1: Simple connection with panic on error (for applications)
-    store := postgres.New(
+    // Preferred: SafeNew returns configuration and connection errors.
+    store, err := postgres.SafeNew(
         "postgres://user:password@db.example.com/dbname?sslmode=verify-full",
         postgres.WithPrefix("prefab_"),
         postgres.WithSchema("myapp"),
         postgres.WithAutoCreateTables(false), // Use migrations in production
     )
-    
-    // Option 2: Error handling connection (for tests or more controlled environments)
-    store, err := postgres.SafeNew(
+    if err != nil {
+        log.Fatalf("Failed to set up PostgreSQL storage: %v", err)
+    }
+
+    // Alternative: New panics with the same message instead of returning it.
+    store := postgres.New(
         "postgres://user:password@db.example.com/dbname?sslmode=verify-full",
         postgres.WithPrefix("prefab_"),
         postgres.WithSchema("myapp"),
     )
-    if err != nil {
-        // Handle connection error
-        log.Fatalf("Failed to connect to PostgreSQL: %v", err)
-    }
     
     // Register the storage plugin
     s := prefab.New(
@@ -102,11 +101,92 @@ data in the clear. `sslrootcert` points at the CA bundle that issued the server
 certificate; without it the driver uses `~/.postgresql/root.crt` if that file
 exists and the system trust store otherwise.
 
+### Connection Errors
+
+When the store cannot be opened, `SafeNew` returns a `*postgres.ConnectError`
+and `New` panics with its message. The message is fixed text plus a coarse
+category, and nothing else:
+
+```
+failed to connect to PostgreSQL: authentication failed (driver detail withheld because it can contain credentials; see postgres.ConnectError.Unredacted)
+```
+
+It contains no text from the driver, the operating system or the server, and no
+part of the connection string. Those messages quote whatever they failed on (a
+host, a database name, an option name), and when a connection string is
+malformed that can be a piece of the password: an unescaped `@`, `?`, `#` or
+space in a password makes the rest of it parse as a host or an option.
+
+| Category | Meaning |
+|----------|---------|
+| `invalid connection string` | The connection string, or a `PG*` environment variable, did not parse. |
+| `could not resolve host` | DNS lookup of the host failed. |
+| `connection refused` | Nothing is listening on the host and port. |
+| `timed out` | The connection or login timed out. |
+| `network error` | Another network failure (reset, unreachable). |
+| `authentication failed` | The server rejected the user or password (SQLSTATE class 28). |
+| `database does not exist` | SQLSTATE 3D000. |
+| `permission denied` | SQLSTATE 42501, typically when creating the schema or shared table. |
+| `TLS error` | Certificate verification failed, or the server does not support TLS. |
+| `other` | Anything else. |
+
+A message that starts `failed to initialize PostgreSQL storage` means the
+connection worked and creating the schema or the shared table failed.
+
+To see the driver's error while debugging, ask for it explicitly. It may
+contain credentials: do not log it in production or return it to a client.
+
+```go
+store, err := postgres.SafeNew(dsn)
+var ce *postgres.ConnectError
+if errors.As(err, &ce) {
+    fmt.Fprintln(os.Stderr, "DEBUG ONLY:", ce.Category(), ce.Unredacted())
+}
+```
+
+`ConnectError` does not implement `Unwrap`, so `errors.Is`, `errors.As` and
+`%+v` do not reach the driver error. An invalid schema or prefix option is
+reported separately, before connecting, with an error that wraps
+`storage.ErrInvalidIdentifier` and quotes the option value. Errors from later
+queries are the driver's own and can name the user, database and tables.
+
 ### Storage Options
 
 - `WithPrefix(prefix string)`: Set a custom prefix for table names (default: `"prefab_"`)
 - `WithSchema(schema string)`: Set a custom PostgreSQL schema for tables (default: `"public"`)
 - `WithAutoCreateTables(bool)`: Control whether tables, indexes, and triggers are automatically created (default: `true`)
+
+### Identifier Rules
+
+The schema, the table prefix and the names of models registered with `InitModel`
+become part of the generated SQL (identifiers cannot be query parameters), so
+they are validated and the store refuses to start, or to register the model,
+if one is not a plain identifier:
+
+- The schema must match `^[A-Za-z_][A-Za-z0-9_]*$` and be at most 63 bytes.
+- The prefix (which may be empty) and the model name may contain only `A-Z`,
+  `a-z`, `0-9` and `_`. The table name they form together must start with a
+  letter or underscore and be at most 63 bytes, the longest PostgreSQL
+  keeps (longer names would be truncated and could collide). So `2fa_codes` is a valid model
+  name behind the prefix `prefab_`, but not with an empty prefix.
+- A model cannot be registered under the name `default` or `<prefix>default`
+  (in any mix of case). That is the shared table, and a model given it as its
+  own table could read and delete every other model's rows.
+- A model's name is the snake-cased plural of its struct name, or whatever its
+  `Name()` method returns.
+- Errors wrap `storage.ErrInvalidIdentifier` and name the option to fix.
+
+Identifiers are also double-quoted in generated SQL after being lower-cased.
+PostgreSQL folds unquoted identifiers to lower case, which is how tables were
+created before v0.7.0, so the same tables are used: `WithPrefix("MyApp_")`
+refers to `myapp_default`, as it always has. If you create tables or schemas
+yourself, use lower-case names. A schema created with a quoted, case-sensitive
+name can no longer be selected (`WithSchema("\"CaseSchema\"")` is rejected);
+rename it: `ALTER SCHEMA "CaseSchema" RENAME TO caseschema;` and use
+`WithSchema("caseschema")`.
+
+Models that are not registered with `InitModel` live in the shared table, where
+the model name is a query parameter and is not restricted.
 
 ## Model Storage
 
