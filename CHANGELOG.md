@@ -7,6 +7,37 @@ may change between minor versions).
 
 ## [Unreleased]
 
+These changes are on `main` for v0.7.0, which is a breaking release and is not
+finished. More breaking changes will be added to this list before it ships.
+
+### Upgrading from 0.6.2
+
+1. **Go 1.26.12 or later is required** to build prefab and anything that
+   depends on it. Contributors also need golangci-lint v2.9.0 or later.
+
+2. **Using `pwdauth`?**
+   - `pwdauth.TestHasher` is gone. In tests and examples use
+     `pwdauthtest.PlaintextHasher{}` from
+     `github.com/dpup/prefab/plugins/auth/pwdauth/pwdauthtest`.
+   - `pwdauth.DefaultHasher.Generate` now returns Argon2id hashes, which are 97
+     bytes against bcrypt's 60. Widen the column that stores password hashes
+     before deploying if it is narrower than that. Existing bcrypt hashes keep
+     verifying with no action.
+   - If you passed your own `pwdauth.WithHasher(...)`, nothing changes for you.
+     To tune Argon2id and still accept existing bcrypt hashes, use
+     `pwdauth.MigratingHasher{Current: pwdauth.Argon2idHasher{...}}`; a bare
+     `Argon2idHasher` rejects bcrypt hashes.
+   - Optional: implement `pwdauth.PasswordUpdater` on your account store to
+     migrate hashes as users sign in. It must be a conditional update
+     (`... WHERE id = $id AND password_hash = $old`).
+   - Each login now uses about 19 MiB of memory while it hashes, with at most
+     `max(4, 2×GOMAXPROCS)` running at once. Size small containers accordingly.
+
+3. **Using Google login?** OAuth `state` values issued by 0.6.x do not verify on
+   0.7.0 and vice versa. Users who start a Google login on one version and
+   finish on the other must start again; in a rolling deploy that lasts until
+   the rollout completes.
+
 ### Security
 
 - **Google OAuth state is signed with a derived key.** The `state` parameter was
