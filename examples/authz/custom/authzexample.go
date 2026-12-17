@@ -35,6 +35,7 @@ import (
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/dpup/prefab/plugins/auth/pwdauth"
+	"github.com/dpup/prefab/plugins/auth/pwdauth/pwdauthtest"
 	"github.com/dpup/prefab/plugins/authz"
 	"github.com/dpup/prefab/plugins/authz/authztest"
 	"google.golang.org/grpc/codes"
@@ -95,8 +96,8 @@ func Run() {
 		// seeing different results.
 		prefab.WithPlugin(auth.Plugin()),
 		prefab.WithPlugin(pwdauth.Plugin(
-			pwdauth.WithAccountFinder(accountStore{}), // Static user data.
-			pwdauth.WithHasher(pwdauth.TestHasher),    // Doesn't hash passwords.
+			pwdauth.WithAccountFinder(accountStore{}),         // Static user data.
+			pwdauth.WithHasher(pwdauthtest.PlaintextHasher{}), // Example only: doesn't hash passwords.
 		)),
 
 		// Set up the example policies and rules with fully custom configuration

@@ -38,10 +38,28 @@ s := prefab.New(
     prefab.WithPlugin(auth.Plugin()),
     prefab.WithPlugin(pwdauth.Plugin(
         pwdauth.WithAccountFinder(myAccountStore),
-        pwdauth.WithHasher(myPasswordHasher),
     )),
 )
 ```
+
+Passwords are hashed with Argon2id by default (`pwdauth.DefaultHasher`), which also verifies existing bcrypt hashes. Hash new passwords with `pwdauth.DefaultHasher.Generate`.
+
+To migrate stored hashes as users sign in, implement `pwdauth.PasswordUpdater` on the account store. After a successful login with an outdated hash (bcrypt, or Argon2id with older parameters) the plugin stores a fresh one:
+
+```go
+// Must be a conditional update: only replace the hash the login verified
+// against, so a concurrent password change is never undone.
+func (s *accountStore) UpdatePasswordHash(ctx context.Context, accountID string, oldHash, newHash []byte) error {
+    _, err := s.db.ExecContext(ctx,
+        `UPDATE accounts SET password_hash = $1 WHERE id = $2 AND password_hash = $3`,
+        newHash, accountID, oldHash)
+    return err
+}
+```
+
+Argon2id hashes are 97 bytes by default (bcrypt's are 60), so check the column width first.
+
+Use `pwdauth.WithHasher` to tune parameters while still accepting bcrypt hashes (`pwdauth.MigratingHasher{Current: pwdauth.Argon2idHasher{Memory: 64 * 1024, Time: 3, Threads: 4}}`), to stay on bcrypt (`pwdauth.BcryptHasher{Cost: 12}`), or to supply your own. A bare `pwdauth.Argon2idHasher` does not verify bcrypt hashes. `pwdauthtest.PlaintextHasher` is for tests and examples only.
 
 ## Magic Link Authentication
 

@@ -35,6 +35,7 @@ import (
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/dpup/prefab/plugins/auth/pwdauth"
+	"github.com/dpup/prefab/plugins/auth/pwdauth/pwdauthtest"
 	"github.com/dpup/prefab/plugins/authz"
 	"github.com/dpup/prefab/plugins/authz/authztest"
 	"google.golang.org/grpc/codes"
@@ -134,7 +135,7 @@ func Run() {
 		prefab.WithPlugin(auth.Plugin()),
 		prefab.WithPlugin(pwdauth.Plugin(
 			pwdauth.WithAccountFinder(accountStore{}),
-			pwdauth.WithHasher(pwdauth.TestHasher),
+			pwdauth.WithHasher(pwdauthtest.PlaintextHasher{}),
 		)),
 
 		// Add our authz plugin
