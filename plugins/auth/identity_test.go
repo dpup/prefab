@@ -434,3 +434,44 @@ func TestParseIdentityToken_pinsHS256(t *testing.T) {
 		})
 	}
 }
+
+// mutateToken decodes the claims of a valid identity token, applies fn, and
+// re-signs the result with the same key and algorithm.
+func mutateToken(t *testing.T, tokenString, key string, fn func(*Claims)) string {
+	t.Helper()
+	claims := &Claims{}
+	_, _, err := jwt.NewParser().ParseUnverified(tokenString, claims)
+	require.NoError(t, err)
+	fn(claims)
+	out, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(key))
+	require.NoError(t, err)
+	return out
+}
+
+func TestParseIdentityToken_requiredClaims(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	ctx := injectSigningKey(key)(t.Context())
+
+	original, err := IdentityToken(ctx, Identity{Subject: "1", Provider: "test", AuthTime: time.Now()})
+	require.NoError(t, err)
+
+	// Control: an unmodified re-signed token is accepted.
+	_, err = ParseIdentityToken(ctx, mutateToken(t, original, key, func(*Claims) {}))
+	require.NoError(t, err)
+
+	t.Run("missing exp is rejected", func(t *testing.T) {
+		token := mutateToken(t, original, key, func(c *Claims) { c.ExpiresAt = nil })
+		_, err := ParseIdentityToken(ctx, token)
+		require.Error(t, err)
+		require.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+	})
+
+	t.Run("missing auth_time is rejected without panicking", func(t *testing.T) {
+		token := mutateToken(t, original, key, func(c *Claims) { c.AuthTime = nil })
+		require.NotPanics(t, func() {
+			_, err := ParseIdentityToken(ctx, token)
+			require.Error(t, err)
+			require.ErrorIs(t, err, ErrInvalidToken)
+		})
+	})
+}

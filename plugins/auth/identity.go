@@ -140,6 +140,8 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 		jwt.WithLeeway(jwtLeeway),
 		jwt.WithTimeFunc(timeFunc),
 		jwt.WithIssuedAt(),
+		// A token without `exp` would otherwise never expire.
+		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
 		return Identity{}, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
@@ -148,6 +150,11 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
 		if err := claims.Validate(); err != nil {
 			return Identity{}, err
+		}
+		// auth_time is dereferenced below; a signed token that omits it is
+		// malformed rather than a reason to panic.
+		if claims.AuthTime == nil {
+			return Identity{}, errors.Mark(ErrInvalidToken, 0).Append("missing auth_time")
 		}
 
 		// Check to see if the token has been revoked or blocked.
