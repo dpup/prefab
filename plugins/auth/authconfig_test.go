@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -13,32 +14,35 @@ import (
 )
 
 func TestInjectSigningKey(t *testing.T) {
-	key := "test-signing-key-123"
-	injector := injectSigningKey(key)
+	key := []byte("test-signing-key-123")
+	ctx := injectSigningKey(key)(t.Context())
 
-	ctx := injector(t.Context())
+	extracted, err := signingKeyFromContext(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, key, extracted)
 
-	// Verify key was injected
-	extracted := signingKeyFromContext(ctx)
-	assert.Equal(t, []byte(key), extracted)
+	exported, err := SigningKeyFromContext(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, key, exported)
 }
 
-func TestSigningKeyFromContext(t *testing.T) {
-	t.Run("WithKey", func(t *testing.T) {
-		ctx := injectSigningKey("custom-key")(t.Context())
-		key := signingKeyFromContext(ctx)
-		assert.Equal(t, []byte("custom-key"), key)
-	})
+// There is no fallback key: a context without a key, or with an empty one, is
+// an error for both the internal and the exported accessor.
+func TestSigningKeyFromContext_noFallback(t *testing.T) {
+	for name, ctx := range map[string]context.Context{
+		"no key":    t.Context(),
+		"nil key":   injectSigningKey(nil)(t.Context()),
+		"empty key": injectSigningKey([]byte{})(t.Context()),
+		"string":    context.WithValue(t.Context(), signingKey{}, "a-string-is-not-a-key"),
+	} {
+		key, err := signingKeyFromContext(ctx)
+		require.ErrorIs(t, err, ErrNoSigningKey, name)
+		assert.Nil(t, key, name)
 
-	t.Run("WithoutKey_UsesEphemeralFallback", func(t *testing.T) {
-		ctx := t.Context()
-		key := signingKeyFromContext(ctx)
-		// Falls back to the randomly generated per-process key rather than a
-		// hardcoded constant, so it is unguessable and stable within a process.
-		assert.Equal(t, fallbackSigningKey, key)
-		assert.Len(t, key, 32)
-		assert.NotEqual(t, []byte("In a world of prefab dreams, authenticity gleams."), key)
-	})
+		key, err = SigningKeyFromContext(ctx)
+		require.ErrorIs(t, err, ErrNoSigningKey, name)
+		assert.Nil(t, key, name)
+	}
 }
 
 func TestInjectExpiration(t *testing.T) {

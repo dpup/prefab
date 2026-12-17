@@ -321,7 +321,7 @@ Consent is **not remembered**. Every authorization request for an untrusted clie
 - Anything that fails these checks shows the consent page again. It is never treated as approval.
 - The page is served with `Cache-Control: no-store`, `X-Frame-Options: DENY` and a Content-Security-Policy with `frame-ancestors 'none'` and `default-src 'none'`, contains no script, and escapes every value it displays.
 
-The signing key comes from the first of: `WithConsentSigningKey`; the `oauth.consentSigningKey` config key; the server's CSRF signing key, whether that was set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`. The consent key is always derived from the chosen key, so consent forms and CSRF tokens are not interchangeable. A key that is supplied but empty fails startup. If the server's CSRF key is itself a random per-process key (nothing configured; prefab logs a warning), approvals do not survive a restart or cross instances.
+The signing key comes from the first of: `WithConsentSigningKey`; the `oauth.consentSigningKey` config key; the server's CSRF signing key, whether that was set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`. The consent key is always derived from the chosen key, so consent forms and CSRF tokens are not interchangeable. A key that is supplied but empty fails startup, and so does an `oauth.consentSigningKey` that is shorter than 32 bytes or plainly a placeholder (see [Signing keys](../../docs/security.md#signing-keys)). If none of the three is set, or the server's CSRF key is a random per-process key (`prefab.WithEphemeralSigningKeys()`), the consent key is random too, a warning is logged, and approvals do not survive a restart or cross instances.
 
 ### Who can use the authorization endpoint
 

@@ -2,9 +2,8 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/dpup/prefab"
@@ -20,21 +19,20 @@ const PluginName = "auth"
 // AuthOptions allow configuration of the AuthPlugin.
 type AuthOption func(*AuthPlugin)
 
-// WithSigningKey sets the signing key to use when signing JWT tokens. The key
-// should be at least prefab.MinSigningKeyBytes long.
+// WithSigningKey sets the key used to sign identity tokens. The key must pass
+// prefab.ValidateSigningKey: at least prefab.MinSigningKeyBytes random bytes,
+// for example from `openssl rand -hex 32`.
 //
-// An empty or whitespace-only key is ignored (with a warning) rather than
-// applied: signing with an empty HMAC key would make every identity token
-// forgeable. The plugin keeps the
-// key from `auth.signingKey`, or a randomly generated one if that is unset.
+// The key is checked when the plugin is initialized and the server refuses to
+// start if it is blank, too short, a sample key or an obvious placeholder.
+// A blank key is not ignored: passing one overrides `auth.signingKey` and
+// fails, since it normally means a secret did not load.
+//
+// Config key: `auth.signingKey`.
 func WithSigningKey(signingKey string) AuthOption {
 	return func(p *AuthPlugin) {
-		if prefab.IsBlankSigningKey(signingKey) {
-			log.Println("⚠️  WARNING: auth.WithSigningKey called with an empty key; ignoring it. " +
-				"Set PF__AUTH__SIGNING_KEY or auth.signingKey in prefab.yaml for production.")
-			return
-		}
-		p.jwtSigningKey = signingKey
+		p.jwtSigningKey = []byte(signingKey)
+		p.jwtSigningKeySet = true
 	}
 }
 
@@ -119,20 +117,19 @@ func WithAdminChecker(checker AdminChecker) AuthOption {
 	}
 }
 
+// signingKeySpec describes the identity token signing key in startup errors.
+var signingKeySpec = prefab.SigningKeySpec{
+	Name:      "identity token",
+	ConfigKey: "auth.signingKey",
+	Option:    "auth.WithSigningKey",
+}
+
 // Plugin returns a new AuthPlugin.
 func Plugin(opts ...AuthOption) *AuthPlugin {
-	// Get signing key from config, or generate a random one with a warning
-	signingKey := prefab.ConfigString("auth.signingKey")
-	if prefab.IsBlankSigningKey(signingKey) {
-		signingKey = randomSigningKey()
-		log.Println("⚠️  WARNING: Using randomly generated JWT signing key. " +
-			"Tokens will be invalidated on server restart. " +
-			"Set PF__AUTH__SIGNING_KEY environment variable or auth.signingKey in prefab.yaml for production.")
-	}
-
 	ap := &AuthPlugin{
-		authService:   &impl{},
-		jwtSigningKey: signingKey,
+		authService: &impl{},
+		// The signing key is not read here: Init resolves it from WithSigningKey
+		// or `auth.signingKey`, see resolveSigningKey.
 		jwtExpiration: prefab.ConfigMustDuration("auth.expiration"),
 		identityExtractors: []IdentityExtractor{
 			identityFromAuthHeader,
@@ -161,21 +158,21 @@ func Plugin(opts ...AuthOption) *AuthPlugin {
 	return ap
 }
 
-func randomSigningKey() string {
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		panic("failed to generate random signing key: " + err.Error())
-	}
-	return hex.EncodeToString(key)
-}
-
 // AuthPlugin exposes plugin interfaces that register and manage the AuthService
 // and related functionality.
 type AuthPlugin struct {
 	authService *impl
 
-	jwtSigningKey      string
-	jwtExpiration      time.Duration
+	// The key passed to WithSigningKey, if any. It takes precedence over
+	// `auth.signingKey`.
+	jwtSigningKey    []byte
+	jwtSigningKeySet bool
+	jwtExpiration    time.Duration
+	// The key that tokens are signed with, set by Init once the option or
+	// config value has been validated (or replaced by an ephemeral key).
+	signingKeyMu       sync.RWMutex
+	resolvedSigningKey []byte
+
 	blocklist          Blocklist
 	identityExtractors []IdentityExtractor
 
@@ -211,6 +208,17 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 		}
 	}
 
+	// Fail closed on a missing or weak signing key. Nothing is signed or
+	// verified until this has succeeded: the key only reaches request contexts
+	// through injectSigningKey, which reads the resolved value.
+	key, err := ap.resolveSigningKey(ctx)
+	if err != nil {
+		return err
+	}
+	ap.signingKeyMu.Lock()
+	ap.resolvedSigningKey = key
+	ap.signingKeyMu.Unlock()
+
 	ap.initBlocklist(ctx, r)
 	if err := ap.initDelegation(ctx, r); err != nil {
 		return err
@@ -231,6 +239,24 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	return nil
 }
 
+// resolveSigningKey returns the key identity tokens are signed with: the one
+// passed to WithSigningKey, or else `auth.signingKey`.
+//
+// The config is read here, during Init, and not in Plugin. The ephemeral
+// opt-in is also read during Init, and an application may load its config
+// after constructing the plugin (prefab.LoadConfigFile, LoadConfigDefaults).
+// Reading the key earlier than the opt-in would let such an application start
+// on a random key while a real one sat in its config file.
+func (ap *AuthPlugin) resolveSigningKey(ctx context.Context) ([]byte, error) {
+	key, isSet := ap.jwtSigningKey, ap.jwtSigningKeySet
+	if !isSet {
+		// ConfigExists is true for a key that is present but empty, which is an
+		// error rather than "not configured".
+		key, isSet = []byte(prefab.ConfigString("auth.signingKey")), prefab.ConfigExists("auth.signingKey")
+	}
+	return prefab.ResolveSigningKey(ctx, signingKeySpec, key, isSet)
+}
+
 // longLivedTokenThreshold is the identity token lifetime above which running
 // without a blocklist is worth a startup warning.
 const longLivedTokenThreshold = time.Hour
@@ -238,7 +264,6 @@ const longLivedTokenThreshold = time.Hour
 // warnOnWeakConfig logs startup warnings for configurations that work but
 // weaken the security of identity tokens.
 func (ap *AuthPlugin) warnOnWeakConfig() {
-	prefab.WarnIfWeakSigningKey("JWT", "auth.signingKey", []byte(ap.jwtSigningKey))
 	if ap.blocklist == nil && ap.jwtExpiration > longLivedTokenThreshold {
 		log.Printf("⚠️  WARNING: auth is running without a token blocklist and auth.expiration is %s. "+
 			"Identity tokens cannot be revoked, so a stolen token stays valid until it expires. "+
@@ -326,7 +351,7 @@ func (ap *AuthPlugin) ServerOptions() []prefab.ServerOption {
 	return []prefab.ServerOption{
 		prefab.WithGRPCService(&AuthService_ServiceDesc, ap.authService),
 		prefab.WithGRPCGateway(RegisterAuthServiceHandlerFromEndpoint),
-		prefab.WithRequestConfig(injectSigningKey(ap.jwtSigningKey)),
+		prefab.WithRequestConfig(ap.injectSigningKey),
 		prefab.WithRequestConfig(injectExpiration(ap.jwtExpiration)),
 		prefab.WithRequestConfig(ap.injectBlocklist),
 		prefab.WithRequestConfig(ap.injectIdentityExtractors),
@@ -367,6 +392,19 @@ func (ap *AuthPlugin) AddDelegationGuard(guard DelegationGuard) {
 // through to cookie-based authentication when the bearer is invalid.
 func (ap *AuthPlugin) PrependIdentityExtractor(provider IdentityExtractor) {
 	ap.identityExtractors = append([]IdentityExtractor{provider}, ap.identityExtractors...)
+}
+
+// injectSigningKey adds the signing key that Init resolved to the request
+// context. Before Init has succeeded there is no key, so nothing is added and
+// token operations fail with ErrNoSigningKey.
+func (ap *AuthPlugin) injectSigningKey(ctx context.Context) context.Context {
+	ap.signingKeyMu.RLock()
+	key := ap.resolvedSigningKey
+	ap.signingKeyMu.RUnlock()
+	if len(key) == 0 {
+		return ctx
+	}
+	return injectSigningKey(key)(ctx)
 }
 
 func (ap *AuthPlugin) injectBlocklist(ctx context.Context) context.Context {

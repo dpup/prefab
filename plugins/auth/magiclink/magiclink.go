@@ -67,7 +67,7 @@ func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
 			Key:         "auth.magiclink.signingKey",
-			Description: "JWT signing key for magic link tokens",
+			Description: "JWT signing key for magic link tokens (at least 32 random bytes)",
 			Type:        "string",
 			Secret:      true,
 		},
@@ -82,11 +82,24 @@ func init() {
 // MagicLinkOptions allow configuration of the MagicLinkPlugin.
 type MagicLinkOption func(*MagicLinkPlugin)
 
-// WithSigningKey sets the signing key to use when signing magic link tokens.
+// WithSigningKey sets the key used to sign magic link tokens. The key must
+// pass prefab.ValidateSigningKey: at least prefab.MinSigningKeyBytes random
+// bytes, for example from `openssl rand -hex 32`. The server refuses to start
+// if it is blank, too short, a sample key or an obvious placeholder.
+//
+// Config key: `auth.magiclink.signingKey`.
 func WithSigningKey(signingKey []byte) MagicLinkOption {
 	return func(p *MagicLinkPlugin) {
 		p.signingKey = signingKey
+		p.signingKeySet = true
 	}
+}
+
+// signingKeySpec describes the magic-link signing key in startup errors.
+var signingKeySpec = prefab.SigningKeySpec{
+	Name:      "magic-link",
+	ConfigKey: "auth.magiclink.signingKey",
+	Option:    "magiclink.WithSigningKey",
 }
 
 // WithExpiration sets the expiration to use when signing magic link tokens.
@@ -99,7 +112,9 @@ func WithExpiration(expiration time.Duration) MagicLinkOption {
 // Plugin for handling passwordless authentication via email.
 func Plugin(opts ...MagicLinkOption) *MagicLinkPlugin {
 	p := &MagicLinkPlugin{
-		signingKey:      prefab.Config.Bytes("auth.magiclink.signingKey"),
+		// The signing key is not read here: Init resolves it from WithSigningKey
+		// or `auth.magiclink.signingKey`, at the same moment as the ephemeral
+		// opt-in, so config loaded after Plugin() is honoured for both.
 		tokenExpiration: prefab.Config.Duration("auth.magiclink.expiration"),
 	}
 	for _, opt := range opts {
@@ -114,6 +129,7 @@ type MagicLinkPlugin struct {
 	renderer *templates.TemplatePlugin
 
 	signingKey      []byte
+	signingKeySet   bool
 	tokenExpiration time.Duration
 }
 
@@ -129,10 +145,18 @@ func (p *MagicLinkPlugin) Deps() []string {
 
 // From prefab.InitializablePlugin.
 func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
-	if prefab.IsBlankSigningKey(string(p.signingKey)) {
-		return errors.New("magiclink: config missing signing key")
+	// Fail closed on a missing or weak signing key.
+	configured, isSet := p.signingKey, p.signingKeySet
+	if !isSet {
+		// ConfigExists is true for a key that is present but empty, which is an
+		// error rather than "not configured".
+		configured, isSet = prefab.Config.Bytes("auth.magiclink.signingKey"), prefab.ConfigExists("auth.magiclink.signingKey")
 	}
-	prefab.WarnIfWeakSigningKey("magic-link", "auth.magiclink.signingKey", p.signingKey)
+	key, err := prefab.ResolveSigningKey(ctx, signingKeySpec, configured, isSet)
+	if err != nil {
+		return err
+	}
+	p.signingKey = key
 	if p.tokenExpiration == 0 {
 		return errors.New("magiclink: config missing token expiration")
 	}

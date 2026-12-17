@@ -165,9 +165,16 @@ code.
 
 | Functional Option | Configuration Key | Description                          |
 | ----------------- | ----------------- | ------------------------------------ |
-| `WithSigningKey`  | `auth.signingKey` | Key used when signing JWT tokens     |
+| `WithSigningKey`  | `auth.signingKey` | Key used when signing JWT tokens. Required: at least 32 random bytes |
 | `WithExpiration`  | `auth.expiration` | Expiry duration for which JWT tokens |
 | `WithBlocklist`   | -                 | Customize blocklist implementation   |
+
+The server does not start without a usable signing key. Generate one with
+`openssl rand -hex 32` and supply it as `PF__AUTH__SIGNING_KEY`. For local
+development, `prefab.WithEphemeralSigningKeys()` (or
+`server.ephemeralSigningKeys: true`) generates random per-process keys instead;
+it is refused unless `address` is a loopback address.
+See [Signing keys](./docs/security.md#signing-keys).
 
 #### Invalidation
 
@@ -303,6 +310,10 @@ cookie instead of requesting the token from the config endpoint then your server
 code will need to call `prefab.SendCSRFToken(ctx, signingKey)` at somepoint in
 the user journey to ensure the cookie is set. Server code can get the name from
 `prefab.CSRFCookieName(ctx)`.
+
+Signed tokens need `server.csrfSigningKey` (`PF__SERVER__CSRF_SIGNING_KEY`, at
+least 32 random bytes). Without it the config endpoint returns no token and only
+the `X-CSRF-Protection` header passes the check.
 
 Example XHR:
 

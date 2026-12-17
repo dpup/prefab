@@ -28,6 +28,9 @@ import "github.com/dpup/prefab"
 func main() {
     s := prefab.New(
         prefab.WithPort(8080),
+        // The auth plugin needs PF__AUTH__SIGNING_KEY (openssl rand -hex 32):
+        // the server does not start without it. For local development only,
+        // add prefab.WithEphemeralSigningKeys() instead.
         prefab.WithPlugin(auth.Plugin()),
         // Add more options...
     )

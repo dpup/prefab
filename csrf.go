@@ -50,7 +50,14 @@ const (
 // The cookie is named by CSRFCookieName: "__Host-pf-ct" when cookies are
 // Secure, which stops a sibling subdomain or a plain-http page from planting
 // a token of its own, and "pf-ct" for plain-http local development.
+//
+// With an empty signing key no token is issued: nothing is sent and the empty
+// string is returned. A token signed with an empty key could be forged by
+// anyone, and VerifyCSRF would reject it anyway.
 func SendCSRFToken(ctx context.Context, signingKey []byte) string {
+	if len(signingKey) == 0 {
+		return ""
+	}
 	ct := csrfTokenFromCookie(ctx)
 	if ct == "" {
 		ct = generateCSRFToken(signingKey)
@@ -185,8 +192,10 @@ func generateCSRFToken(signingKey []byte) string {
 
 func verifyCSRFToken(token string, signingKey []byte) error {
 	// With an empty key anyone can compute a valid MAC, so nothing verifies.
+	// This is also the state of a server with no CSRF signing key configured.
 	if len(signingKey) == 0 {
-		return errors.Codef(codes.FailedPrecondition, "csrf: signing key is empty")
+		return errors.Codef(codes.FailedPrecondition, "csrf: signed tokens are disabled because no signing key "+
+			"is configured (server.csrfSigningKey); send the x-csrf-protection header instead")
 	}
 	parts := strings.SplitN(token, "_", 2)
 	expectedParts := 2

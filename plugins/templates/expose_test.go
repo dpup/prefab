@@ -417,6 +417,9 @@ func TestExposeConfig_ExactEntriesAreNotSecondGuessed(t *testing.T) {
 	})
 
 	t.Run("the same keys through a prefix are filtered, and the log says so", func(t *testing.T) {
+		// A real secret under the prefix. The sample prefab.yaml no longer
+		// carries one.
+		setConfig(t, map[string]any{"auth.signingKey": testSigningKey})
 		p := Plugin(WithExposedConfig("app", "auth"))
 		notices := captureNotices(p)
 		dir := writeTemplates(t, map[string]string{"t.tmpl": `ok`})

@@ -14,10 +14,18 @@ server:
   port: 8000
 
   # Key used to sign CSRF tokens. Changing this will invalidate any outstanding
-  # tokens.
-  # Use at least 32 random bytes, e.g. `openssl rand -hex 32`. This value is a
-  # development placeholder; never reuse it.
-  csrfSigningKey: dev-only-csrf-key-replace-with-32-random-bytes
+  # tokens. Must be at least 32 random bytes, e.g. `openssl rand -hex 32`, and
+  # is best supplied through the environment (PF__SERVER__CSRF_SIGNING_KEY).
+  # The server refuses to start with a short, sample or placeholder value. If
+  # left unset signed CSRF tokens are disabled, with a startup warning, and
+  # only the X-CSRF-Protection header passes the CSRF check (so plain form
+  # posts stop working).
+  # csrfSigningKey: <openssl rand -hex 32>
+
+  # Local development and tests only: `ephemeralSigningKeys: true` (or
+  # prefab.WithEphemeralSigningKeys()) generates a random key, for this process
+  # only, for every signing key that is not set. It is deliberately not set
+  # here, and the server refuses it when `address` is not a loopback address.
 
   # Override the default GRPC max msg size.
   maxMsgSizeBytes: 10485760 # 10MB
@@ -94,9 +102,11 @@ email:
 
 # Authentication configuration.
 auth:
-  # Signing key for identity tokens. Use at least 32 random bytes, and a
-  # different value for each signing key in this file.
-  signingKey: dev-only-auth-key-replace-with-32-random-bytes
+  # Signing key for identity tokens. Required when the auth plugin is used
+  # (PF__AUTH__SIGNING_KEY). Must be at least 32 random bytes, e.g.
+  # `openssl rand -hex 32`; use a different value for each signing key.
+  # signingKey: <openssl rand -hex 32>
+
   # Origins that a login or logout `redirect_uri` may point at, in addition to
   # paths on this server and the server's own address. Needed when the frontend
   # is served from a different origin than the API.
@@ -108,9 +118,11 @@ auth:
 
   # Configuration for the magiclink plugin which allows for passwordless auth.
   magiclink:
-    # JWT signing key for magic links. Changing this will invalidate any
+    # JWT signing key for magic links. Required when the magiclink plugin is
+    # used (PF__AUTH__MAGICLINK__SIGNING_KEY). Must be at least 32 random bytes
+    # and different from auth.signingKey. Changing this will invalidate any
     # outstanding links.
-    signingKey: dev-only-magiclink-key-replace-with-32-random-bytes
+    # signingKey: <openssl rand -hex 32>
     # How magiclinks should should be active for.
     expiration: 15m
 

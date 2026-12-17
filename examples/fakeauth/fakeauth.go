@@ -18,10 +18,8 @@ import (
 func main() {
 	// Create auth and fake auth plugins
 	authPlugin := auth.Plugin(
-		// Use a fixed signing key for testing
-		auth.WithSigningKey("test-signing-key"),
 		// Set short expiration for demonstration
-		auth.WithExpiration(5*time.Minute),
+		auth.WithExpiration(5 * time.Minute),
 	)
 
 	fakeAuthPlugin := fake.Plugin(
@@ -53,6 +51,10 @@ func main() {
 
 	// Create a new prefab server with plugins
 	s := prefab.New(
+		// Example only: sign with random keys that last as long as this process.
+		// A real server sets auth.signingKey (PF__AUTH__SIGNING_KEY) and the
+		// other signing keys instead, and refuses to start without them.
+		prefab.WithEphemeralSigningKeys(),
 		// Register storage plugin first (auth plugin depends on it for blocklist)
 		prefab.WithPlugin(storage.Plugin(memStore)),
 		prefab.WithPlugin(authPlugin),

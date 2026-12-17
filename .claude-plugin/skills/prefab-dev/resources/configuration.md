@@ -11,7 +11,7 @@ server:
   port: 8080
 
 auth:
-  signingKey: your-secret-key
+  # signingKey: required, at least 32 random bytes. Set PF__AUTH__SIGNING_KEY.
   expiration: 24h
 
   google:
@@ -43,7 +43,7 @@ Environment variables use the `PF__` prefix with double underscores for nesting:
 ```bash
 # Prefab configuration
 export PF__SERVER__PORT=9000
-export PF__AUTH__SIGNING_KEY=your-secret-key
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"  # generate once and store it
 export PF__AUTH__GOOGLE__ID=your-google-client-id
 
 # Your application configuration

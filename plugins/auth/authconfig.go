@@ -3,37 +3,36 @@ package auth
 import (
 	"context"
 	"crypto/rand"
-	"log"
 	"sync"
 	"time"
 
 	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/errors"
+	"google.golang.org/grpc/codes"
 )
 
-// fallbackSigningKey is an ephemeral, per-process key used only when a token
-// operation runs on a context that never passed through the auth plugin's
-// request-config injector. It is generated randomly at startup rather than
-// being a hardcoded constant, so tokens produced on this path cannot be forged
-// by anyone who has read the source. Reaching this path indicates a
-// misconfiguration; the key is non-portable across processes by design.
-var (
-	fallbackSigningKey     = newFallbackSigningKey()
-	fallbackSigningKeyOnce sync.Once
-)
+// ErrNoSigningKey is returned by token operations that run on a context with
+// no identity token signing key. There is no fallback key: the context has to
+// come from a request handled by a server with the auth plugin initialized, or
+// from one of the ForTest helpers.
+var ErrNoSigningKey = errors.NewC("auth: no signing key in context: the auth plugin is not registered or "+
+	"not initialized, or the context did not pass through the server's request config", codes.Internal)
 
-func newFallbackSigningKey() []byte {
-	key := make([]byte, 32)
+// testSigningKey is a random per-process key that the ForTest helpers add to
+// contexts that have none. It is never used unless a test helper is called.
+var testSigningKey = sync.OnceValue(func() []byte {
+	key := make([]byte, prefab.MinSigningKeyBytes)
 	if _, err := rand.Read(key); err != nil {
-		panic("auth: failed to generate fallback signing key: " + err.Error())
+		panic("auth: failed to generate test signing key: " + err.Error())
 	}
 	return key
-}
+})
 
 func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
 			Key:         "auth.signingKey",
-			Description: "JWT signing key for identity tokens",
+			Description: "JWT signing key for identity tokens (at least 32 random bytes)",
 			Type:        "string",
 			Secret:      true,
 		},
@@ -75,9 +74,9 @@ type signingKey struct{}
 
 type tokenExpiration struct{}
 
-func injectSigningKey(b string) prefab.ConfigInjector {
+func injectSigningKey(key []byte) prefab.ConfigInjector {
 	return func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, signingKey{}, b)
+		return context.WithValue(ctx, signingKey{}, key)
 	}
 }
 
@@ -87,25 +86,35 @@ func injectExpiration(d time.Duration) prefab.ConfigInjector {
 	}
 }
 
-func signingKeyFromContext(ctx context.Context) []byte {
-	// An empty key in the context is treated like a missing one: HS256 accepts
-	// an empty key, and tokens signed with it are forgeable.
-	if v, ok := ctx.Value(signingKey{}).(string); ok && v != "" {
-		return []byte(v)
+// signingKeyFromContext returns the key identity tokens are signed with. A
+// missing or empty key is an error: HS256 accepts an empty key, and tokens
+// signed with one are forgeable.
+func signingKeyFromContext(ctx context.Context) ([]byte, error) {
+	if v, ok := ctx.Value(signingKey{}).([]byte); ok && len(v) > 0 {
+		return v, nil
 	}
-	fallbackSigningKeyOnce.Do(func() {
-		log.Println("⚠️  WARNING: auth signing key not found in context; using an " +
-			"ephemeral per-process key. This usually means a token operation ran on a " +
-			"context that did not pass through the auth plugin's request config. Tokens " +
-			"signed this way are not portable across processes or restarts.")
-	})
-	return fallbackSigningKey
+	return nil, errors.Mark(ErrNoSigningKey, 0)
 }
 
-// SigningKeyFromContext returns the JWT signing key from context.
-// This is exported for use by plugins that need to create their own tokens.
-func SigningKeyFromContext(ctx context.Context) []byte {
+// SigningKeyFromContext returns the identity token signing key from the
+// context, for plugins that need to create their own tokens. It returns
+// ErrNoSigningKey if the context has no key; there is no fallback.
+func SigningKeyFromContext(ctx context.Context) ([]byte, error) {
 	return signingKeyFromContext(ctx)
+}
+
+// WithSigningKeyForTest returns a context that carries an identity token
+// signing key, so that IdentityToken and ParseIdentityToken work in tests that
+// call handlers without a running server. If the context has no key, a random
+// key that is generated once per process is added; an existing key is kept.
+//
+// Only tests should call this. Everywhere else a context without a signing key
+// is an error (ErrNoSigningKey).
+func WithSigningKeyForTest(ctx context.Context) context.Context {
+	if _, err := signingKeyFromContext(ctx); err == nil {
+		return ctx
+	}
+	return injectSigningKey(testSigningKey())(ctx)
 }
 
 func expirationFromContext(ctx context.Context) time.Duration {

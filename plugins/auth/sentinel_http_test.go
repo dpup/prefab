@@ -31,7 +31,7 @@ func TestAssumeIdentityFailuresDoNotGrowSentinel(t *testing.T) {
 		prefab.WithHost("127.0.0.1"),
 		prefab.WithPort(port),
 		prefab.WithPlugin(auth.Plugin(
-			auth.WithSigningKey("sentinel-test-signing-key-32byte!"),
+			auth.WithSigningKey("5a7c2e4b6d8f0a1c3e5a7b9d1f3e2c0c8e6a4f7f3a9c1e5b2d8f4a6c0e9b1d3f"),
 			auth.WithDelegationEnabled(true),
 		)),
 	)

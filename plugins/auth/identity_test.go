@@ -17,7 +17,7 @@ import (
 )
 
 func TestTokenRoundTrip(t *testing.T) {
-	ctx := t.Context()
+	ctx := WithSigningKeyForTest(t.Context())
 
 	original := Identity{
 		Subject:  "1",
@@ -39,7 +39,7 @@ func TestTokenRoundTrip(t *testing.T) {
 }
 
 func TestTokenExpiration(t *testing.T) {
-	ctx := t.Context()
+	ctx := WithSigningKeyForTest(t.Context())
 	identity := Identity{Subject: "2", Provider: "test"}
 
 	tokenString, err := IdentityToken(ctx, identity)
@@ -74,10 +74,10 @@ func TestTokenSigning(t *testing.T) {
 	ctx := t.Context()
 	identity := Identity{Subject: "2", Provider: "test"}
 
-	tokenString, err := IdentityToken(injectSigningKey("evil")(ctx), identity)
+	tokenString, err := IdentityToken(injectSigningKey([]byte("evil"))(ctx), identity)
 	require.NoError(t, err, "failed to issue token")
 
-	_, err = ParseIdentityToken(injectSigningKey("actual")(ctx), tokenString)
+	_, err = ParseIdentityToken(injectSigningKey([]byte("actual"))(ctx), tokenString)
 	assert.EqualError(t, err, "token signature is invalid: signature is invalid")
 }
 func TestIdentityFromEmptyContext(t *testing.T) {
@@ -286,7 +286,7 @@ func TestCustomIdentityExtractor(t *testing.T) {
 	}
 
 	// Test the custom extractor
-	baseCtx := t.Context()
+	baseCtx := WithSigningKeyForTest(t.Context())
 	// Create a context with default extractors plus our custom one
 	ctx := WithIdentityExtractors(baseCtx,
 		identityFromAuthHeader,
@@ -368,7 +368,7 @@ func TestCustomIdentityExtractor_usingAuthHeader(t *testing.T) {
 	}
 
 	// Test the custom extractor
-	baseCtx := t.Context()
+	baseCtx := WithSigningKeyForTest(t.Context())
 	// Create a context with default extractors plus our custom one
 	ctx := WithIdentityExtractors(baseCtx,
 		identityFromAuthHeader,
@@ -417,7 +417,7 @@ func resignToken(t *testing.T, tokenString string, method jwt.SigningMethod, key
 
 func TestParseIdentityToken_pinsHS256(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
-	ctx := injectSigningKey(key)(t.Context())
+	ctx := injectSigningKey([]byte(key))(t.Context())
 
 	original, err := IdentityToken(ctx, Identity{
 		Subject:  "1",
@@ -464,7 +464,7 @@ func mutateToken(t *testing.T, tokenString, key string, fn func(*Claims)) string
 
 func TestParseIdentityToken_requiredClaims(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
-	ctx := injectSigningKey(key)(t.Context())
+	ctx := injectSigningKey([]byte(key))(t.Context())
 
 	original, err := IdentityToken(ctx, Identity{Subject: "1", Provider: "test", AuthTime: time.Now()})
 	require.NoError(t, err)

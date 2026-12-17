@@ -257,7 +257,7 @@ func TestResolveCookieMode(t *testing.T) {
 func TestServerWiring_cookiesAndNoStore(t *testing.T) {
 	setConfig(t, "address", "http://localhost:8000")
 	rec := logtest.New()
-	s := New(WithLogger(rec.Logger()), WithHTTPHandlerFunc("/probe", func(w http.ResponseWriter, r *http.Request) {
+	s := New(WithLogger(rec.Logger()), WithCSRFSigningKey(randomHexKey(t)), WithHTTPHandlerFunc("/probe", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(CSRFCookieName(r.Context())))
 	}))
 	get := func(path string, mutate func(*http.Request)) *httptest.ResponseRecorder {

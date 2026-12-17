@@ -575,7 +575,11 @@ func (p *OAuthPlugin) resolveConsentSigningKey(ctx context.Context) ([]byte, err
 		if prefab.IsBlankSigningKey(key) {
 			return nil, errors.Errorf("oauth: config key %s is set but empty", consentSigningKeyConfig)
 		}
-		prefab.WarnIfWeakSigningKey("OAuth consent", consentSigningKeyConfig, []byte(key))
+		// Since v0.7.0 a key that is too short, or plainly a placeholder,
+		// stops the server from starting like the other signing keys.
+		if err := prefab.ValidateSigningKey(consentSigningKeySpec, []byte(key)); err != nil {
+			return nil, err
+		}
 		return deriveConsentKey([]byte(key)), nil
 	}
 	if key := prefab.CSRFSigningKeyFromContext(ctx); len(key) > 0 {
@@ -591,6 +595,11 @@ func (p *OAuthPlugin) resolveConsentSigningKey(ctx context.Context) ([]byte, err
 // consentSigningKeyConfig is the config key for the consent signing key.
 const consentSigningKeyConfig = "oauth.consentSigningKey"
 
+// consentSigningKeySpec describes the consent signing key in startup errors.
+var consentSigningKeySpec = prefab.SigningKeySpec{
+	Name: "OAuth consent", ConfigKey: consentSigningKeyConfig, Option: "oauth.WithConsentSigningKey",
+}
+
 // noConsentSigningKey decides what happens when no consent signing key is
 // available from any source: it returns the key to use, or an error that
 // stops the server from starting. It is the only place that decision is made.
@@ -601,10 +610,7 @@ const consentSigningKeyConfig = "oauth.consentSigningKey"
 //
 // Release integration: replace the body with
 //
-//	return prefab.ResolveSigningKey(ctx, prefab.SigningKeySpec{
-//		Name: "OAuth consent", ConfigKey: consentSigningKeyConfig,
-//		Option: "oauth.WithConsentSigningKey",
-//	}, nil, false)
+//	return prefab.ResolveSigningKey(ctx, consentSigningKeySpec, nil, false)
 //
 // from security/fail-closed-keys, which fails startup unless the application
 // opted in to ephemeral keys. Nothing else needs to change.

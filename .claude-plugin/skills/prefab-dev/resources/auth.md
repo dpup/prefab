@@ -17,10 +17,15 @@ s := prefab.New(
 )
 ```
 
+The auth plugin needs a signing key and the server will not start without one.
+Supply at least 32 random bytes (`openssl rand -hex 32`) as
+`PF__AUTH__SIGNING_KEY`; for local development and tests add
+`prefab.WithEphemeralSigningKeys()` to `prefab.New(...)` instead.
+
 Configure via YAML:
 ```yaml
 auth:
-  signingKey: your-secret-key
+  # signingKey: a secret, set PF__AUTH__SIGNING_KEY instead of committing it
   expiration: 24h
   google:
     id: your-google-client-id
@@ -79,6 +84,11 @@ s := prefab.New(
     prefab.WithPlugin(magiclink.Plugin()),
 )
 ```
+
+Magic links are signed with their own key, `auth.magiclink.signingKey`
+(`PF__AUTH__MAGICLINK__SIGNING_KEY`, at least 32 random bytes, different from
+`auth.signingKey`), and `auth.magiclink.expiration` must be set. The server does
+not start without the key unless `prefab.WithEphemeralSigningKeys()` is used.
 
 The `email` credential must be a bare, printable-ASCII address with a host name
 domain (`email.NormalizeAddress`): display names, quoted local parts, address
@@ -183,7 +193,7 @@ func (s *Server) GetProfile(ctx context.Context, req *pb.GetProfileRequest) (*pb
 
 ```yaml
 auth:
-  signingKey: your-jwt-signing-key  # Required for JWT tokens
+  # signingKey: required, at least 32 random bytes. Set PF__AUTH__SIGNING_KEY.
   expiration: 24h                    # Token expiration
 
   google:
@@ -193,7 +203,7 @@ auth:
 
 Environment variables:
 ```bash
-export PF__AUTH__SIGNING_KEY=your-secret-key
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"  # generate once and store it
 export PF__AUTH__GOOGLE__ID=your-client-id
 export PF__AUTH__GOOGLE__SECRET=your-client-secret
 ```

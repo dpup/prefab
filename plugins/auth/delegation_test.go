@@ -71,7 +71,7 @@ func TestGetDelegator(t *testing.T) {
 func TestDelegationTokenRoundtrip(t *testing.T) {
 	ctx := context.Background()
 	ctx = serverutil.WithAddress(ctx, "https://example.com")
-	ctx = injectSigningKey("test-key-123")(ctx)
+	ctx = injectSigningKey([]byte("test-key-123"))(ctx)
 	ctx = injectExpiration(time.Hour)(ctx)
 	ctx = WithIdentityExtractorsForTest(ctx)
 
@@ -115,7 +115,7 @@ func TestDelegationTokenRoundtrip(t *testing.T) {
 func TestDelegationTokenWithoutDelegation(t *testing.T) {
 	ctx := context.Background()
 	ctx = serverutil.WithAddress(ctx, "https://example.com")
-	ctx = injectSigningKey("test-key-123")(ctx)
+	ctx = injectSigningKey([]byte("test-key-123"))(ctx)
 	ctx = injectExpiration(time.Hour)(ctx)
 	ctx = WithIdentityExtractorsForTest(ctx)
 
@@ -482,7 +482,7 @@ func setupTestContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx := context.Background()
 	ctx = serverutil.WithAddress(ctx, "https://example.com")
-	ctx = injectSigningKey("test-key-123")(ctx)
+	ctx = injectSigningKey([]byte("test-key-123"))(ctx)
 	ctx = injectExpiration(time.Hour)(ctx)
 	ctx = WithIdentityExtractorsForTest(ctx)
 	// Use NewDevLogger for tests - it's lightweight and won't actually log

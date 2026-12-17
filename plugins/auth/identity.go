@@ -112,8 +112,13 @@ func IdentityToken(ctx context.Context, identity Identity) (string, error) {
 		claims.DelegatedAt = identity.Delegation.DelegatedAt
 	}
 
+	key, err := signingKeyFromContext(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	ss, err := token.SignedString(signingKeyFromContext(ctx))
+	ss, err := token.SignedString(key)
 	if err != nil {
 		return "", errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
 	}
@@ -125,11 +130,18 @@ func IdentityToken(ctx context.Context, identity Identity) (string, error) {
 func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, error) {
 	address := serverutil.AddressFromContext(ctx)
 
+	// A missing key is a server misconfiguration, not a bad token: report it as
+	// such instead of letting it surface as an unverifiable token.
+	key, err := signingKeyFromContext(ctx)
+	if err != nil {
+		return Identity{}, err
+	}
+
 	token, err := jwt.ParseWithClaims(
 		tokenString,
 		&Claims{},
 		func(token *jwt.Token) (interface{}, error) {
-			return signingKeyFromContext(ctx), nil
+			return key, nil
 		},
 		// Identity tokens are only ever minted with HS256. Pinning the accepted
 		// algorithm guards against algorithm confusion should the key func ever
@@ -199,6 +211,9 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 // WithIdentityForTest creates a new context with the given identity
 // attached. This is useful for testing, where we want to simulate a request
 // with a given identity.
+//
+// If the context has no signing key, a random per-process test key is added,
+// see WithSigningKeyForTest.
 func WithIdentityForTest(ctx context.Context, identity Identity) context.Context {
 	ctx = WithIdentityExtractorsForTest(ctx)
 	if identity == (Identity{}) {
@@ -213,7 +228,11 @@ func WithIdentityForTest(ctx context.Context, identity Identity) context.Context
 // WithIdentityExtractorsForTest returns a context with the default identity
 // extractors attached. This is useful for testing, where we want to simulate
 // a request with a given identity.
+//
+// If the context has no signing key, a random per-process test key is added,
+// see WithSigningKeyForTest.
 func WithIdentityExtractorsForTest(ctx context.Context) context.Context {
+	ctx = WithSigningKeyForTest(ctx)
 	return WithIdentityExtractors(ctx,
 		identityFromAuthHeader,
 		identityFromCookie,

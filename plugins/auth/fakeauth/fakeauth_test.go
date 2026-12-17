@@ -18,7 +18,7 @@ func TestFakeAuthPlugin_handleLogin(t *testing.T) {
 
 	// We'll test just the handleLogin function directly
 	t.Run("login with default identity", func(t *testing.T) {
-		ctx := t.Context()
+		ctx := auth.WithSigningKeyForTest(t.Context())
 
 		// Call handleLogin directly
 		resp, err := plugin.handleLogin(ctx, &auth.LoginRequest{
@@ -40,7 +40,7 @@ func TestFakeAuthPlugin_handleLogin(t *testing.T) {
 	})
 
 	t.Run("login with custom identity using id", func(t *testing.T) {
-		ctx := t.Context()
+		ctx := auth.WithSigningKeyForTest(t.Context())
 		customSubject := "custom-123"
 		customEmail := "custom@example.com"
 		customName := "Custom User"
@@ -71,7 +71,7 @@ func TestFakeAuthPlugin_handleLogin(t *testing.T) {
 	})
 
 	t.Run("login with simulated error", func(t *testing.T) {
-		ctx := t.Context()
+		ctx := auth.WithSigningKeyForTest(t.Context())
 
 		// Call handleLogin with error simulation
 		_, err := plugin.handleLogin(ctx, &auth.LoginRequest{
@@ -99,7 +99,7 @@ func TestFakeAuthPlugin_handleLogin(t *testing.T) {
 	})
 
 	t.Run("validation rejects login", func(t *testing.T) {
-		ctx := t.Context()
+		ctx := auth.WithSigningKeyForTest(t.Context())
 
 		// Create plugin with rejecting validator
 		rejectingPlugin := Plugin(WithIdentityValidator(func(ctx context.Context, creds map[string]string) error {
@@ -124,7 +124,7 @@ func TestFakeAuthPlugin_handleLogin(t *testing.T) {
 	})
 
 	t.Run("wrong provider", func(t *testing.T) {
-		ctx := t.Context()
+		ctx := auth.WithSigningKeyForTest(t.Context())
 
 		// Call handleLogin with wrong provider
 		_, err := plugin.handleLogin(ctx, &auth.LoginRequest{
