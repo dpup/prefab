@@ -279,6 +279,8 @@ func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) 
 		jwt.WithAudience(jwtAudience),
 		jwt.WithLeeway(jwtLeeway),
 		jwt.WithIssuedAt(),
+		// A token without `exp` would otherwise never expire.
+		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
 		return auth.Identity{}, errors.Wrap(err, 0).WithCode(codes.InvalidArgument)

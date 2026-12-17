@@ -498,3 +498,29 @@ func TestMagicLinkPlugin_parseToken_pinsHS256(t *testing.T) {
 		})
 	}
 }
+
+func TestMagicLinkPlugin_parseToken_requiresExpiration(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	p := Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute))
+
+	original, err := p.generateToken("test@example.com")
+	require.NoError(t, err)
+
+	claims := &Claims{}
+	_, _, err = jwt.NewParser().ParseUnverified(original, claims)
+	require.NoError(t, err)
+
+	// Control: the claims re-signed unchanged are accepted.
+	same, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(signingKey)
+	require.NoError(t, err)
+	_, err = p.parseToken(same)
+	require.NoError(t, err)
+
+	claims.ExpiresAt = nil
+	noExp, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(signingKey)
+	require.NoError(t, err)
+
+	_, err = p.parseToken(noExp)
+	require.Error(t, err)
+	require.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
+}

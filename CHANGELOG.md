@@ -64,6 +64,14 @@ may change between minor versions).
   This was not exploitable (an HMAC key only satisfies the HMAC family), but the
   allowlist is the standard guard against algorithm confusion. Compatible unless
   something mints HS384/HS512 tokens with the same key (#51, #52).
+- **Identity and magic-link tokens must carry `exp`.** Both parsers now pass
+  `jwt.WithExpirationRequired()`, so a validly signed token with no expiry is
+  rejected instead of being valid forever. Prefab has always set `exp` on the
+  tokens it mints, so this only affects tokens minted elsewhere with the same
+  key.
+- **A token without `auth_time` no longer panics.** `ParseIdentityToken`
+  dereferenced the claim unconditionally; a signed token omitting it now
+  returns `ErrInvalidToken`.
 
 ### Added
 
