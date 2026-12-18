@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+
+	"github.com/dpup/prefab/errors"
 )
 
 const (
@@ -14,38 +16,80 @@ const (
 	// DelegationResource is a synthetic resource type for delegation authorization.
 	// Used with authz plugin to check if a user has permission to assume identities.
 	DelegationResource = "auth:delegation"
+
+	// DelegationReasonUnspecified is recorded as the reason in a delegated token
+	// when reasons are not required (WithDelegationRequireReason(false)) and the
+	// caller gave none. Delegated tokens must always carry a reason claim.
+	DelegationReasonUnspecified = "unspecified"
 )
 
 // AdminChecker is a function that determines if an identity has admin privileges
-// for identity delegation. This is used as a fallback when the authz plugin is
-// not available, or can be provided as a custom implementation.
+// for identity delegation.
 //
-// When the authz plugin is available, an AdminChecker is automatically created
-// that wraps the authz.Authorize method to check for the DelegationAction permission.
+// A checker set with WithAdminChecker always takes precedence. Otherwise, when
+// the authz plugin is registered, a checker is created that asks it whether the
+// caller is allowed DelegationAction on DelegationResource. With neither,
+// AssumeIdentity fails with FailedPrecondition.
 //
 // Return true if the identity is an admin, false otherwise. Return an error if
-// the check cannot be completed.
+// the check cannot be completed; an error is never treated as "allowed".
 type AdminChecker func(ctx context.Context, identity Identity) (bool, error)
 
-// Authorizer is an interface for authorization plugins that can verify permissions.
-// This allows the auth plugin to use the authz plugin for delegation authorization
-// without creating an import cycle.
+// DelegationGuard is a check that an AssumeIdentity request must pass before a
+// delegated token is issued. It receives the request context and returns nil
+// to let the request continue, or an error to deny it. Guards can only deny:
+// every guard must pass, and passing them grants nothing by itself (the
+// built-in checks and the admin checker still apply).
 //
-// The authz plugin implements this interface, allowing the auth plugin to check
-// if a user has permission to assume other identities.
+// Register guards with WithDelegationGuard or AuthPlugin.AddDelegationGuard.
+// The OAuth plugin registers one that rejects any request authenticated with
+// an OAuth access token.
+//
+// A guard's error is returned to the caller with its own code when it has one,
+// and as PermissionDenied otherwise.
+type DelegationGuard func(ctx context.Context) error
+
+// firstPartyIdentity returns the identity carried by a first-party identity
+// token on the request: a JWT issued by this server, sent as a bearer token or
+// in the identity cookie. It deliberately ignores every other registered
+// identity extractor.
+func firstPartyIdentity(ctx context.Context) (Identity, error) {
+	for _, extract := range []IdentityExtractor{identityFromAuthHeader, identityFromCookie} {
+		id, err := extract(ctx)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		return id, err
+	}
+	return Identity{}, errors.Mark(ErrNotFound, 0)
+}
+
+// sameSession reports whether two identities describe the same authenticated
+// session.
+func sameSession(a, b Identity) bool {
+	return a.SessionID == b.SessionID &&
+		a.Subject == b.Subject &&
+		a.Provider == b.Provider &&
+		a.AuthTime.Equal(b.AuthTime) &&
+		(a.Delegation == nil) == (b.Delegation == nil)
+}
+
+// Authorizer is implemented by authorization plugins that can decide whether
+// the caller in ctx may perform an action. It lets the auth plugin use the
+// authz plugin for delegation without an import cycle: the interface and its
+// parameter type live here, and authz (which already imports auth) implements
+// it. authz carries a compile-time assertion that it does.
 type Authorizer interface {
-	// Authorize checks if the current user (from context) has permission to perform
-	// the specified action on the specified resource.
+	// AuthorizeAction checks if the current user (from context) has permission
+	// to perform params.Action on the resource params.ObjectKey.
 	//
-	// The params argument should be an AuthorizeParams struct. It's declared as any
-	// to avoid import cycles between auth and authz plugins.
-	//
-	// Returns nil if authorized, or an error with codes.PermissionDenied if denied.
-	Authorize(ctx context.Context, params any) error
+	// Returns nil if authorized, an error with codes.PermissionDenied if denied,
+	// and any other error if the check could not be completed.
+	AuthorizeAction(ctx context.Context, params AuthorizeParams) error
 }
 
 // AuthorizeParams mirrors authz.AuthorizeParams to avoid import cycle.
-// This struct is passed to Authorizer.Authorize() for delegation permission checks.
+// This struct is passed to Authorizer.AuthorizeAction() for delegation permission checks.
 //
 // When checking delegation permissions, use:
 //   - ObjectKey: DelegationResource ("auth:delegation")

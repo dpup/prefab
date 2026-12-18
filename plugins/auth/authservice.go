@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/dpup/prefab/errors"
@@ -36,6 +37,7 @@ type impl struct {
 	delegationExpiration time.Duration
 	adminChecker         AdminChecker
 	identityValidator    IdentityValidator
+	delegationGuards     func() []DelegationGuard
 
 	// Origins, in addition to the server's own address, that redirect_uri may
 	// point at (injected from AuthPlugin).
@@ -168,7 +170,7 @@ func (s *impl) AssumeIdentity(ctx context.Context, in *AssumeIdentityRequest) (*
 		return nil, err
 	}
 
-	token, err := s.generateDelegationToken(ctx, adminIdentity, assumedIdentity, in.Reason)
+	token, err := s.generateDelegationToken(ctx, adminIdentity, assumedIdentity, assumedIdentity.Delegation.Reason)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +193,26 @@ func (s *impl) validateDelegationRequest(ctx context.Context, in *AssumeIdentity
 			WithCode(codes.Unauthenticated)
 	}
 
+	// Guards registered by other plugins. Any error denies.
+	if s.delegationGuards != nil {
+		for _, guard := range s.delegationGuards() {
+			if err := guard(ctx); err != nil {
+				return Identity{}, delegationGuardError(err)
+			}
+		}
+	}
+
+	// Only a first-party session may delegate. The caller's identity must be
+	// the one carried by an identity token this server issued (bearer JWT or
+	// identity cookie). Identities produced by any other extractor (OAuth
+	// access tokens, API keys, anything a plugin adds later) are refused by
+	// default: such credentials are typically narrower than the user's own
+	// session (scoped, per-client), and AssumeIdentity would turn them into an
+	// unrestricted identity token for another user.
+	if err := requireFirstPartyIdentity(ctx, adminIdentity); err != nil {
+		return Identity{}, err
+	}
+
 	// Prevent delegation chaining
 	if IsDelegated(adminIdentity) {
 		return Identity{}, errors.NewC(
@@ -204,12 +226,48 @@ func (s *impl) validateDelegationRequest(ctx context.Context, in *AssumeIdentity
 		return Identity{}, err
 	}
 
+	// The delegator is recorded in the delegated token, and those claims are
+	// what marks the token as delegated. An identity without a subject, provider
+	// or session (for example a machine identity) cannot be recorded, so it
+	// cannot delegate: the result would be a token that either fails validation
+	// or, worse, no longer looks delegated.
+	if adminIdentity.Subject == "" || adminIdentity.Provider == "" || adminIdentity.SessionID == "" {
+		return Identity{}, errors.NewC(
+			"delegation requires a user identity with a subject, provider and session",
+			codes.PermissionDenied,
+		)
+	}
+
 	// Validate request inputs
 	if err := s.validateAssumeIdentityRequest(in); err != nil {
 		return Identity{}, err
 	}
 
 	return adminIdentity, nil
+}
+
+// requireFirstPartyIdentity denies the request unless identity, the identity
+// the rest of the server sees for this request, is exactly the one carried by
+// a first-party identity token on the request.
+func requireFirstPartyIdentity(ctx context.Context, identity Identity) error {
+	firstParty, err := firstPartyIdentity(ctx)
+	if err != nil || !sameSession(firstParty, identity) {
+		return errors.NewC(
+			"delegation requires a first-party session: sign in and use the identity token or cookie, "+
+				"not an OAuth access token, API key or other credential",
+			codes.PermissionDenied,
+		)
+	}
+	return nil
+}
+
+// delegationGuardError turns a guard's error into the denial returned to the
+// caller. The guard's own code is kept when it set one.
+func delegationGuardError(err error) error {
+	if code := errors.Code(err); code != codes.OK && code != codes.Unknown {
+		return err
+	}
+	return errors.Wrap(err, 0).Append("delegation denied").WithCode(codes.PermissionDenied)
 }
 
 // checkAdminAuthorization verifies the admin has permission to delegate.
@@ -239,7 +297,7 @@ func (s *impl) checkAdminAuthorization(ctx context.Context, identity Identity) e
 
 // validateAssumeIdentityRequest validates the request parameters.
 func (s *impl) validateAssumeIdentityRequest(in *AssumeIdentityRequest) error {
-	if in.Subject == "" || in.Provider == "" {
+	if strings.TrimSpace(in.Subject) == "" || strings.TrimSpace(in.Provider) == "" {
 		return errors.NewC("subject and provider required", codes.InvalidArgument)
 	}
 	if s.requireReason && in.Reason == "" {
@@ -267,6 +325,13 @@ func (s *impl) createDelegatedIdentity(ctx context.Context, adminIdentity Identi
 	// Use single timestamp for consistency between AuthTime and DelegatedAt
 	now := timeFunc()
 
+	// Delegated tokens must carry a reason claim to validate. When a reason is
+	// not required and none was given, record that explicitly.
+	reason := in.Reason
+	if reason == "" {
+		reason = DelegationReasonUnspecified
+	}
+
 	return Identity{
 		Provider:  in.Provider,
 		Subject:   in.Subject,
@@ -278,7 +343,7 @@ func (s *impl) createDelegatedIdentity(ctx context.Context, adminIdentity Identi
 			DelegatorSub:       adminIdentity.Subject,
 			DelegatorProvider:  adminIdentity.Provider,
 			DelegatorSessionId: adminIdentity.SessionID,
-			Reason:             in.Reason,
+			Reason:             reason,
 			DelegatedAt:        now.Unix(),
 		},
 	}, nil

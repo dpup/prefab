@@ -162,6 +162,17 @@ finished. More breaking changes will be added to this list before it ships.
   identity, so an identity with no `Subject` (an OAuth client-credentials token) was treated as
   the owner of any object whose owner ID is empty. They now require a non-empty `Subject` and a
   non-empty owner, resolved user and scope ID.
+- **auth: `AssumeIdentity` only accepts a first-party session.** The caller's identity must come
+  from an identity token issued by the server (bearer JWT or identity cookie). Previously any
+  identity extractor's result was accepted, so a scope-limited OAuth access token (or an API key)
+  for a user allowed to delegate could be exchanged for an unrestricted identity token for any
+  user. The OAuth plugin additionally registers a delegation guard rejecting OAuth access tokens.
+- **authz: delegation is never granted by a wildcard.** `auth.assume_identity` requires an `Allow`
+  policy naming it and a role describer registered for exactly `auth:delegation`;
+  `Allow role "*"` and the `"*"` describer do not grant it. Deny policies still apply.
+- **auth: only identifiable users can delegate.** `AssumeIdentity` rejects callers whose identity
+  has no subject, provider or session, since the delegator claims are what mark a token as
+  delegated. Whitespace-only target subjects and providers are rejected.
 
 ### Added
 
@@ -213,6 +224,9 @@ finished. More breaking changes will be added to this list before it ships.
   it for the signing keys, the Google client secret and the SMTP password.
 - `authz.ActionWildcard` (`Action("*")`), and `PolicyEvaluation.Action`, which records whether
   an action-specific or wildcard policy matched.
+- `authz.AuthzPlugin.AuthorizeAction`, `auth.DelegationReasonUnspecified`.
+- `auth.DelegationGuard`, `auth.WithDelegationGuard` and `AuthPlugin.AddDelegationGuard`: extra
+  checks every `AssumeIdentity` call must pass; any error denies.
 
 ### Changed
 
@@ -264,6 +278,11 @@ finished. More breaking changes will be added to this list before it ships.
   scope ID is empty.
 - The `/debug/authz` output lists wildcard policies first and prints actions and roles in a
   stable, sorted order.
+- **Breaking:** `auth.Authorizer` is now
+  `AuthorizeAction(ctx context.Context, params auth.AuthorizeParams) error` (was
+  `Authorize(ctx, params any) error`).
+- **Breaking:** with delegation enabled and no `WithAdminChecker`, a registered plugin named
+  `authz` that does not implement `auth.Authorizer` is a startup error (was a warning).
 
 ### Deprecated
 
@@ -287,6 +306,14 @@ finished. More breaking changes will be added to this list before it ships.
   empty list (and discarded the list from `prefab.yaml`).
 - `templates`: `Render` and `Load` are now safe for concurrent use. With `templates.alwaysParse: true` concurrent renders rebuilt and mutated one shared template set, which could crash the process or render the wrong output; `Load` concurrent with `Render` had the same race. Templates are now parsed into a new set that is swapped in atomically, and `alwaysParse` parses into a private set per render.
 - `templates`: `Load` can be called after templates have been rendered (it used to fail with `html/template: cannot Parse after Execute` unless `alwaysParse` was on), and a `Load` that fails no longer leaves a partly parsed template set or the failed directory installed.
+- **auth/authz: identity delegation works with the authz plugin.** `auth.Authorizer` did not match
+  the authz plugin's method, so with `WithDelegationEnabled(true)` and the stock authz plugin every
+  `AssumeIdentity` call failed with `FailedPrecondition`. The authz plugin now implements
+  `auth.Authorizer` (checked at compile time) and authorizes `auth.assume_identity` on
+  `auth:delegation`.
+- **auth: delegated tokens issued without a reason are valid.** With
+  `WithDelegationRequireReason(false)` and no reason, the issued token failed validation. The
+  reason is recorded as `auth.DelegationReasonUnspecified`.
 
 ### Documentation
 
@@ -313,6 +340,7 @@ finished. More breaking changes will be added to this list before it ships.
 - Documented `templates.alwaysParse` as development-only (docs, plugin skill resource, sample `prefab.yaml`) and the concurrency guarantees of `Render` and `Load`.
 - `docs/authz.md`: precedence of wildcard, action-specific and inherited policies; machine
   identities (OAuth client credentials) have no subject and never match ownership roles.
+- `docs/authz.md`: "Identity Delegation (AssumeIdentity)".
 
 ## [0.6.2] - 2026-12-17
 
