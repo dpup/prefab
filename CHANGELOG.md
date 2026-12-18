@@ -206,6 +206,7 @@ finished. More breaking changes will be added to this list before it ships.
 - **SQL identifiers are validated and quoted in the SQLite and PostgreSQL stores.** The PostgreSQL schema, the table prefix and the names of models registered with `InitModel` are built into SQL text and were not checked, so a non-identifier value from configuration or from a model's `Name()` produced broken or injectable statements. They are now checked when the store is created or the model registered (`storage.ErrInvalidIdentifier`), and identifiers are double-quoted in all generated SQL.
 - **A model can no longer take over the shared table.** A model registered under the name `default` (in any case) was given the shared table as its own, without the per-model filter, and could read and delete every other model's rows. `InitModel` now rejects that name.
 - **`postgres.New` and `postgres.SafeNew` no longer put driver output in panics and errors.** The driver's message quoted the connection string, or, for a malformed one, pieces of the password that had parsed as a host, database or option name. Connection failures are now a `*postgres.ConnectError` with a fixed message and a coarse category; the driver's error is only available from its `Unredacted()` method.
+- **Breaking:** `*errors.Error` values are now immutable. `errors.Wrap` returned the same pointer for an `*Error`, and `Append`, `WithCode`, `WithDetails`, `WithLogField(s)`, `WithUserPresentableMessage` and `WithHTTPStatusCode` modified their receiver, so decorating a package-level sentinel (`errors.Wrap(auth.ErrNotFound, 0).Append(...)`) edited it for every request: its message and memory grew without bound (about 540 MiB after 5000 unauthenticated `POST /api/auth/assume` calls with delegation enabled), concurrent requests raced on it, and a code, presentable message, detail or log field set for one request was applied to all later ones. Every mutator, and `Wrap`/`WrapPrefix` of an `*Error`, now returns a copy.
 
 ### Added
 
@@ -288,6 +289,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `postgres.ConnectError`, with `Category()` and `Unredacted()`.
 - `storage.ValidateIdentifier`, `storage.ValidateTablePrefix`, `storage.ValidateModelTableName`, `storage.ErrInvalidIdentifier`, `storage.MaxIdentifierLength` and `storage.SharedTableName`, for store implementations that generate SQL.
 - `sqlite.SafeNew`, which returns an error where `sqlite.New` panics.
+- `(*errors.Error).Is`: an error derived from another with `Wrap`, `WrapPrefix`, `Append` or a `With...` method matches it with the standard library's `errors.Is`.
 
 ### Changed
 
@@ -389,6 +391,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** the SQL stores reject a table prefix or registered model name containing anything other than ASCII letters, digits and underscores, a table name (prefix plus model name) that starts with a digit or is longer than 63 bytes, and a model named `default`. The PostgreSQL store rejects a schema that is not `^[A-Za-z_][A-Za-z0-9_]*$`, including a hand-quoted one. See the upgrade notes for every case.
 - **Breaking:** errors from `postgres.SafeNew` (and panics from `postgres.New`) for connection failures no longer include or wrap the driver's error.
 - `postgres.SafeNew` checks its options before connecting.
+- **Breaking:** `Append` and the `With...` methods of `*errors.Error` no longer modify the error they are called on; use the returned value. `errors.Wrap(err, 0)` no longer returns the same pointer when `err` is an `*Error`; compare with `errors.Is`, not `==`.
+- `(*errors.Error).Details()` and `LogFields()` return copies.
+- `(*errors.Error).StackFrames()` is safe for concurrent use and reports inlined functions correctly.
 
 ### Deprecated
 
@@ -438,6 +443,8 @@ finished. More breaking changes will be added to this list before it ships.
 - The SQLite and PostgreSQL stores guard their set of registered models, so `InitModel` can run while the store is in use.
 - `InitModel` registers a model's dedicated table only after creating it. A failed `CREATE TABLE` used to leave the model pointing at a table that did not exist.
 - Reserved words work as table names in both SQL stores, and `sqlite.WithPrefix("")` works.
+- `errors.Mark` no longer shares the details and log fields of the error it marks, and `errors.Mark(errors.WrapPrefix(err, "p", 0), 0).Error()` no longer repeats the prefix.
+- Stack traces of `errors.New` and `errors.Codef` start at the caller instead of inside the errors package.
 
 ### Documentation
 
@@ -473,6 +480,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `uploads.md`: allowed-type guidance, how types are detected, the download response table, that the inline list is fixed (no option for PDF and the like in this release), caching behaviour and the trade-offs of each `Cache-Control` choice.
 - Delivery guarantees (at-most-once, no retry, not durable), the backlog bound, how to read `Dropped()` and shutdown behaviour are documented on `membus` and `memqueue` and in the prefab-dev skill, whose event bus page also had an out-of-date API.
 - `postgres.SafeNew` and `sqlite.SafeNew` are documented as the preferred constructors. The identifier rules, the lower-casing of PostgreSQL identifiers, the connection error categories and the lack of at-rest encryption for SQLite files are documented.
+- The prefab-dev skill (`errors.md`) has a section on error immutability.
 
 ## [0.6.2] - 2026-12-17
 

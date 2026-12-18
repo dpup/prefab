@@ -29,6 +29,25 @@ err = errors.WithUserPresentableMessage(err, "Resource not found")
 err = errors.WithHTTPStatusCode(err, 404)
 ```
 
+## Errors Are Immutable
+
+An `*errors.Error` never changes after it is created. `Wrap`, `WrapPrefix`, `Append` and every `With...` method return a modified **copy**, so the result must be used:
+
+```go
+var ErrNotFound = errors.NewC("record not found", codes.NotFound)
+
+// Safe: ErrNotFound itself is not modified, and each call gets its own error.
+return errors.Wrap(ErrNotFound, 0).Append("id=" + id).WithLogField("id", id)
+
+// Wrong: the result is discarded, err is unchanged.
+err.WithCode(codes.NotFound)
+
+// Right.
+err = err.WithCode(codes.NotFound)
+```
+
+A copy keeps the identity of the error it came from, so `errors.Is(err, ErrNotFound)` is true however many calls were chained (with this package's `Is` and the standard library's). Compare with `errors.Is`, never with `==`: `errors.Wrap(ErrNotFound, 0) == ErrNotFound` is false. A copy also keeps the original stack trace; use `errors.Mark(err, 0)` to record a new one.
+
 ## Adding Log Fields
 
 Attach structured log fields that the logging middleware automatically unpacks:
