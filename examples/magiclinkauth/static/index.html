@@ -4,10 +4,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- The URL of this page can hold a magic-link token: never send it on. -->
+  <meta name="referrer" content="no-referrer">
   <title>Prefab MagicLink Example</title>
   <script src="https://cdn.tailwindcss.com?plugins=forms"></script>
   <style>
     #confirmation,
+    #signin,
     #error,
     #identity,
     #form {
@@ -32,6 +35,13 @@
         </button>
       </div>
     </div>
+    <div id="signin">
+      <p class="my-4 text-sm text-gray-500">You followed a sign-in link. Press the button to sign in with it.</p>
+      <button id="signin_button" type="button"
+        class="py-3 px-4 inline-flex justify-center items-center gap-x-2 text-sm font-semibold rounded-md border border-transparent bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:pointer-events-none">
+        Sign in
+      </button>
+    </div>
     <div id="identity" class="bg-blue-100 border-t border-b border-blue-500 text-blue-700 px-4 py-3" role="alert">
       <p class="font-bold">Welcome back</p>
       <p class="text-sm" id="identity_data"></p>
@@ -46,13 +56,31 @@
     </div>
   </div>
   <script>
-    const form = 0, sent = 1, error = 2, identity = 3;
+    const form = 0, sent = 1, error = 2, identity = 3, signin = 4;
 
-    // Resolve the magic-link, or check to see if the user is logged in.
+    // A magic link is single use, so it must not be redeemed just because the
+    // page was loaded: mail scanners, link previews and browser prefetch load
+    // pages too, and would use the link up before the user gets to it. Show a
+    // button, and exchange the token only when it is pressed.
     const urlParams = new URLSearchParams(window.location.search);
     const token = urlParams.get('token');
-    if (token) requestLogin(token);
-    else requestAuthUser();
+    if (token) {
+      document.getElementById('signin_button').addEventListener('click', () => {
+        document.getElementById('signin_button').disabled = true;
+        requestLogin(token);
+      });
+      setMode(signin);
+    } else {
+      requestAuthUser();
+    }
+
+    // Takes the (now spent) token out of the address bar and the history
+    // entry, without reloading the page.
+    function removeTokenFromURL() {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('token');
+      history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
 
     function requestMagicLink() {
       const email = document.getElementById('email').value;
@@ -65,7 +93,7 @@
         credentials: 'include',
         body: JSON.stringify({
           provider: 'magiclink',
-          redirectUri: window.location.href,
+          redirectUri: window.location.origin + window.location.pathname,
           creds: { email }
         })
       })
@@ -91,13 +119,14 @@
         })
       })
         .then(response => {
+          // Used or refused, the token is of no further use.
+          removeTokenFromURL();
           if (response.ok) return requestAuthUser();
           console.log('Error response', response);
           setMode(error);
-          location.replace(location.pathname);
         })
-        .catch(error => {
-          console.log('Error', error)
+        .catch(err => {
+          console.log('Error', err)
           setMode(error)
         });
     }
@@ -133,6 +162,7 @@
       document.getElementById('form').style.display = showIf(mode === form);
       document.getElementById('identity').style.display = showIf(mode === identity);
       document.getElementById('confirmation').style.display = showIf(mode === sent);
+      document.getElementById('signin').style.display = showIf(mode === signin);
       document.getElementById('error').style.display = showIf(mode === error);
     }
 

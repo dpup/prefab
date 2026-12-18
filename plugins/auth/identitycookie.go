@@ -41,6 +41,19 @@ func SendIdentityCookie(ctx context.Context, token string) error {
 	return serverutil.SendCookie(ctx, identityCookie(ctx, token, time.Now().Add(expirationFromContext(ctx))))
 }
 
+// SetIdentityCookie is the plain http.Handler equivalent of
+// SendIdentityCookie: it sets the same cookie directly on the response. The
+// handler is responsible for making the response uncacheable (see
+// serverutil.SetNoStore).
+func SetIdentityCookie(ctx context.Context, w http.ResponseWriter, token string) error {
+	cookie := identityCookie(ctx, token, time.Now().Add(expirationFromContext(ctx)))
+	if err := cookie.Valid(); err != nil {
+		return err
+	}
+	http.SetCookie(w, cookie)
+	return nil
+}
+
 // clearIdentityCookie expires the identity cookie in the browser.
 func clearIdentityCookie(ctx context.Context) error {
 	return serverutil.SendCookie(ctx, identityCookie(ctx, "[invalidated]", time.Now().Add(-24*time.Hour)))

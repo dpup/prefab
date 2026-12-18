@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"strings"
 	"testing"
 	"time"
@@ -643,4 +645,94 @@ func TestWithIdentityForTest_identityIsReturnedAsGiven(t *testing.T) {
 // metadataCtx returns ctx with a single incoming metadata pair.
 func metadataCtx(ctx context.Context, key, value string) context.Context {
 	return metadata.NewIncomingContext(ctx, metadata.Pairs(key, value))
+}
+
+// A token that declares a type other than "JWT", as magic-link tokens do, is
+// not an identity token, even when it is signed with the identity key and has
+// every claim an identity token needs.
+func TestParseIdentityToken_rejectsOtherTokenTypes(t *testing.T) {
+	p := initPlugin(t)
+	ctx := pluginCtx(t, p, "http://localhost:8000")
+	original, err := IdentityToken(ctx, someIdentity)
+	require.NoError(t, err)
+	claims := unverifiedClaims(t, original)
+
+	sign := func(typ any) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+		if typ == nil {
+			delete(token.Header, "typ")
+		} else {
+			token.Header["typ"] = typ
+		}
+		out, err := token.SignedString([]byte(testStrongKey))
+		require.NoError(t, err)
+		return out
+	}
+
+	// Control: the same claims typed as an identity token, or untyped, pass.
+	_, err = ParseIdentityToken(ctx, sign("JWT"))
+	require.NoError(t, err)
+	_, err = ParseIdentityToken(ctx, sign(nil))
+	require.NoError(t, err)
+
+	for _, typ := range []any{"magiclink+jwt", "MAGICLINK+JWT", "at+jwt", "", 7} {
+		_, err = ParseIdentityToken(ctx, sign(typ))
+		require.ErrorIs(t, err, ErrInvalidToken, "typ %v", typ)
+	}
+}
+
+func TestAuthPlugin_UsesSigningKey(t *testing.T) {
+	p := Plugin(WithSigningKey(testStrongKey), WithExpiration(time.Hour))
+	assert.False(t, p.UsesSigningKey([]byte(testStrongKey)), "nothing is in use before Init")
+
+	require.NoError(t, p.Init(initCtx(t), &prefab.Registry{}))
+	assert.True(t, p.UsesSigningKey([]byte(testStrongKey)))
+	assert.False(t, p.UsesSigningKey([]byte(testStrongKey+"x")))
+	assert.False(t, p.UsesSigningKey(nil))
+}
+
+// Keys that HMAC-SHA256 treats as one key are one key: a shorter key is
+// zero-padded to the block size and a longer one is replaced by its digest,
+// so these pairs sign identically and must not be accepted as "different".
+func TestAuthPlugin_UsesSigningKey_hmacEquivalentKeys(t *testing.T) {
+	mac := func(key []byte) []byte {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte("message"))
+		return m.Sum(nil)
+	}
+	long := []byte(strings.Repeat(testStrongKey, 3)) // longer than the 64 byte block
+	digest := sha256.Sum256(long)
+	block := make([]byte, sha256.BlockSize)
+	copy(block, testStrongKey)
+
+	tests := []struct {
+		name       string
+		authKey    []byte
+		other      []byte
+		equivalent bool
+	}{
+		{"identical", []byte(testStrongKey), []byte(testStrongKey), true},
+		{"trailing NUL", []byte(testStrongKey), append([]byte(testStrongKey), 0), true},
+		{"several trailing NULs", []byte(testStrongKey), append([]byte(testStrongKey), 0, 0, 0), true},
+		{"padded to the block size", []byte(testStrongKey), block, true},
+		{"auth key has the trailing NUL", append([]byte(testStrongKey), 0), []byte(testStrongKey), true},
+		{"long key and its digest", long, digest[:], true},
+		{"digest and its long key", digest[:], long, true},
+		{"long key and its digest with a trailing NUL", long, append(digest[:], 0), true},
+		{"leading NUL", []byte(testStrongKey), append([]byte{0}, testStrongKey...), false},
+		{"one more non-zero byte", []byte(testStrongKey), append([]byte(testStrongKey), 'x'), false},
+		{"prefix", []byte(testStrongKey), []byte(testStrongKey)[:len(testStrongKey)-1], false},
+		{"long key and its own prefix", long, long[:sha256.BlockSize], false},
+		{"empty", []byte(testStrongKey), nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &AuthPlugin{resolvedSigningKey: tt.authKey}
+			assert.Equal(t, tt.equivalent, p.UsesSigningKey(tt.other))
+			if len(tt.other) > 0 {
+				// The claim itself: equivalent means the signatures are the same.
+				assert.Equal(t, tt.equivalent, hmac.Equal(mac(tt.authKey), mac(tt.other)))
+			}
+		})
+	}
 }

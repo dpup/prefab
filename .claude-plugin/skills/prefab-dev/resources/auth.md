@@ -96,6 +96,33 @@ literals, `localhost`, white space and invisible or non-ASCII characters are
 rejected with `InvalidArgument`. The domain is lower-cased, and that normalized
 address is both mailed and used as the identity's subject and email.
 
+A magic link can be used once. Redeeming it records the link's ID in the auth
+plugin's blocklist until the link expires; a second attempt, including one
+racing the first, fails with `magiclink.ErrLinkAlreadyUsed`. With the default
+in-memory blocklist that holds within one process, and until it restarts.
+When running more than one instance, register a storage plugin on a shared
+database (or `auth.WithBlocklist`) so a link cannot be redeemed once per
+instance.
+
+Links are redeemed by POST only, because mail scanners and link previews
+fetch links:
+
+- Without `redirect_uri`, the emailed link opens a built-in confirmation page
+  (`/api/auth/magiclink/confirm`, `magiclink.ConfirmPath`) with a "Sign in"
+  button. Only submitting the form redeems the link; it then sets the identity
+  cookie and redirects to the path of the server `address`.
+  The form only works in the browser that was shown the page: the page sets a
+  short-lived `SameSite=Strict` cookie (`__Host-pf-ml-confirm` when cookies are
+  Secure) and the POST must carry it and the matching hidden field, so another
+  site cannot submit a link for the visitor. Without the cookie the page is
+  shown again and the link stays unused.
+- With `redirect_uri`, the link goes to your frontend with a `token` query
+  parameter. Exchange it with a `POST` to `/api/auth/login`
+  (`{"provider":"magiclink","creds":{"token":"..."}}`) when the user presses a
+  button, not when the page loads, and then take the token out of the URL with
+  `history.replaceState` (see `examples/magiclinkauth/static/index.html`). A `GET` to the login endpoint with `creds[token]` fails with
+  `magiclink.ErrRedeemWithGET` and does not use the link up.
+
 ## Fake Authentication (Testing)
 
 ```go

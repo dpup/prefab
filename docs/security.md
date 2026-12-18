@@ -320,8 +320,11 @@ The auth plugin's `AuthService` exposes `Login` and `Logout` on both `GET` and
   logs and browser history.
 
 The `GET` bindings exist because some login providers complete in a top-level
-navigation (magic links, OAuth callbacks), where a `POST` with a CSRF header is
-not possible. They are unchanged in this release. Until they are narrowed:
+navigation (OAuth callbacks), where a `POST` with a CSRF header is not
+possible. The bindings are unchanged in this release, with one exception:
+the magiclink provider refuses a magic-link token that arrives in a `GET`
+(links are redeemed from the plugin's confirmation page or by `POST`, see
+[Authentication Security](#authentication-security)). Until they are narrowed:
 
 - Do not treat "the user is signed in" as proof of who is at the keyboard for
   sensitive actions; re-check identity (show the account, ask for the password
@@ -768,6 +771,68 @@ When using authentication plugins, follow these security practices:
    ```
    The table name assumes the default `prefab_` prefix (and, for Postgres, a
    schema on the search path).
+
+   **Magic links are single use.** Redeeming a link records its ID in the
+   same blocklist until the link expires, and only the request that records it
+   is logged in; a replayed or concurrent second request is rejected. If the
+   redemption cannot be recorded, the login fails. The guarantee is as wide as
+   the blocklist: per process with the in-memory default, across instances with
+   a shared one. With the in-memory default a restart also forgets which links
+   were redeemed, so a redeemed link that has not expired yet works again
+   after one; a stored blocklist does not have that gap. Magic-link tokens and
+   identity tokens are typed differently and signed with different keys (the
+   server refuses to start if `auth.magiclink.signingKey` is the same HMAC key
+   as `auth.signingKey`, which includes the same bytes with trailing NULs), so
+   neither is accepted in place of the other. Keep `auth.magiclink.expiration`
+   short.
+
+   **Magic links are redeemed by POST, never by GET.** Mail scanners, link
+   previews and browser prefetchers fetch the links in a message; a
+   single-use link that logged in whoever fetched it would be spent before
+   the user clicked. The emailed link therefore opens a confirmation page
+   served by the plugin (`/api/auth/magiclink/confirm?token=...`) with a
+   "Sign in" button. Fetching the page changes nothing; submitting its form
+   redeems the link, sets the identity cookie and redirects to the path of
+   the server `address`. The page has no script, is sent with `no-store`,
+   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
+   `Content-Security-Policy` that allows only its own inline style and a form
+   post to the same origin. `GET /api/auth/login?provider=magiclink&creds[token]=...`
+   is rejected and leaves the link unused.
+
+   The POST must come from the page, in the browser the page was shown in.
+   Otherwise a page on another site could submit an attacker's own link and
+   sign the visitor in to the attacker's account (login CSRF). Two checks
+   apply:
+
+   - The page sets a random cookie and repeats its value in a hidden form
+     field, and the POST is redeemed only when the two match. This is checked
+     on every POST. The cookie is `HttpOnly`, `SameSite=Strict` and lasts ten
+     minutes. When cookies are `Secure` it is named `__Host-pf-ml-confirm`
+     with `Path=/` (the prefix requires that path, and is what stops a sibling
+     subdomain from planting a cookie it knows the value of); on a plain-http
+     development server it is `pf-ml-confirm` with `Path` set to the
+     confirmation page. A POST without a matching cookie redeems nothing and
+     shows the page again, with a new cookie: a user who left the page open
+     too long presses the button once more, and a visitor sent there by
+     another site sees whose account the link is for.
+   - The POST is refused outright when the browser reports that it came from
+     somewhere else: `Sec-Fetch-Site` other than `same-origin`, or, where
+     that header is absent, an `Origin` that is not the scheme and host of
+     the server `address` (or that scheme and the host the request was sent
+     to). An absent or `null` `Origin` proves nothing either way, which is
+     why the cookie is always required.
+
+   If the page is reached through a host other than `address`, set `address`
+   to the public URL: the scheme is always taken from it.
+
+   If you pass `redirect_uri` when requesting the link, the email points at
+   your frontend with the token in a `token` query parameter, and the same
+   rule is yours to keep: exchange the token with a `POST` to
+   `/api/auth/login` when the user presses a button, never from a GET link
+   or a GET request, and then remove the token from the address bar with
+   `history.replaceState`. A frontend that posts the token as soon as its
+   page loads is still exposed to scanners that run scripts.
+   `examples/magiclinkauth/static/index.html` shows the pattern.
 
 4. **Use HTTPS in production** to protect tokens and cookies, and set `address`
    to the public `https://` URL so cookies are issued `Secure` with the

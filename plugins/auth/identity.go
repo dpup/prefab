@@ -17,6 +17,9 @@ import (
 // Leeway for JWT expiration checks.
 const jwtLeeway = 5 * time.Second
 
+// identityTokenType is the `typ` header of identity tokens.
+const identityTokenType = "JWT"
+
 type Identity struct {
 
 	// Unique identifier for the session that authenticated the identity. Maps to
@@ -193,6 +196,14 @@ func verifyIdentityToken(ctx context.Context, tokenString string, checkRevoked b
 	}
 	if err != nil {
 		return Identity{}, nil, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
+	}
+
+	// Identity tokens are typed "JWT" (or, from other issuers of the same
+	// shape, untyped). A token that declares itself to be something else, such
+	// as a magic-link token ("magiclink+jwt"), is not an identity token even
+	// if its signature, issuer and audience would pass.
+	if typ, present := token.Header["typ"]; present && typ != identityTokenType {
+		return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("not an identity token")
 	}
 
 	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
