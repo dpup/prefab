@@ -65,6 +65,8 @@ prefab.WithGRPCInterceptors(myUnaryInterceptor, myStreamInterceptor)
 
 `WithGRPCInterceptor` registers a unary interceptor only. If streaming methods exist, the server logs one startup warning that names each such interceptor (by function name, and by plugin when a plugin registered it) and lists the streaming methods, because whatever those interceptors enforce is not enforced on streams. If an interceptor really has nothing to do for streams, pass `prefab.StreamPassthrough` as the stream half.
 
+With the authz plugin, consider [strict mode](authz.md#strict-mode-require-annotations) (`authz.RequireAnnotations()`), which denies any RPC that has neither an authz annotation nor an explicit public marker.
+
 **CSRF on streams.** The same `csrf_mode` rules apply, through one shared code path. In `auto` mode verification is skipped only when the request has no `pf-http-method` metadata at all (a native gRPC client) or exactly one value that is `GET`, `HEAD` or `OPTIONS`. Any other method, and a duplicated, empty or unrecognised value, is verified.
 
 **Panics.** A panic in a unary or streaming handler (or in an interceptor behind the logging interceptor) is recovered. The client receives `Internal` with the fixed message `internal server error`, over gRPC, the Gateway and SSE alike; the panic value and stack trace are written to the server log (`error.panic`, `error.message`, `error.stack_trace`) and never sent to the client.

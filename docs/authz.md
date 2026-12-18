@@ -146,6 +146,16 @@ message GetDocumentRequest {
 - `[(prefab.authz.id) = true]` - Marks the field containing the resource identifier
 - `[(prefab.authz.scope) = true]` - Marks the field containing the scope identifier (optional)
 
+**A method with `(prefab.authz.resource)` must identify the object.** Its request type needs exactly one field tagged `(prefab.authz.id)`, and the value must be non-empty:
+
+- If the request type has no such field, the server **fails to start** with an error naming the method and request type (and the method rejects every call with `Internal` if it is reached anyway). Either tag the field that identifies the object, or annotate the method with the resource the request does identify. For example, a `CreateDocument` RPC has no document yet: use `resource = "org"` with the id on `org_id`.
+- If the field is unset, the call is rejected with `InvalidArgument` before the object fetcher, role describer or handler runs. "Unset" follows proto field presence: a plain proto3 field cannot tell its zero value from unset, so `""` and `0` are rejected; a field declared `optional` (or any field with explicit presence) is unset only when the client did not send it, so an explicitly sent `0` is a valid id. Use `optional` if `0` is a real id in your application.
+- A method with `(prefab.authz.resource)` but **no** `(prefab.authz.action)` is also a startup error (and `Internal` if reached anyway): without an action nothing would be authorized and the resource would be silently ignored.
+
+All annotation problems are reported together, in one startup error that lists every affected method. The check runs after every plugin has been initialized, immediately before the server starts listening, so services that a plugin registers from its `Init` are included.
+
+Methods with an action but no resource ("action-only", e.g. `self.inspect`) do not need an id: the `"*"` fetcher is called with a `nil` key.
+
 ### Complete Proto Example
 
 ```protobuf
@@ -654,6 +664,39 @@ authz.WithRoleDescriber("*", func(ctx context.Context, identity auth.Identity, o
     return []authz.Role{authz.RoleUser}, nil
 })
 ```
+
+## Strict Mode (Require Annotations)
+
+By default a method without `option (prefab.authz.action)` is not authorized at all: it is open to every caller, including anonymous ones. That makes "add an RPC and forget the annotation" a silent hole. **Strict mode** closes it: every RPC, unary or streaming, must either be annotated or be explicitly marked public, and anything else is denied with `PermissionDenied`.
+
+```go
+authz.Plugin(
+    authz.RequireAnnotations(),
+    authz.WithPublicMethods(
+        "/acme.StatusService/Ping",   // one method
+        "/grpc.health.v1.Health/*",   // every method of a service
+    ),
+    // policies, fetchers, describers ...
+)
+```
+
+or in configuration:
+
+```yaml
+authz:
+  requireAnnotations: true
+```
+
+- **Public methods** are listed by full gRPC method name (`/package.Service/Method`) or as every method of a service (`/package.Service/*`). No broader pattern exists, and malformed entries panic at startup. No proto changes are needed.
+- **Annotations always win.** Marking an annotated method public does not skip its authorization.
+- **Built-in services are public by default**, because they perform their own checks: `prefab.MetaService` (client config and CSRF token, needed before login) and `prefab.auth.AuthService` (`Login`, `Logout`, `Identity`, and `AssumeIdentity`, which authorizes itself through the delegation check).
+- **Nothing else is public by default.** In particular gRPC reflection (`/grpc.reflection.v1.ServerReflection/*`) and health checks must be listed if they should be reachable.
+- At startup, strict mode logs the methods it will deny, so you can see what still needs an annotation or a public marker.
+- At startup the plugin also warns about `WithPublicMethods` entries that match no registered method or service (usually a typo or a renamed service; such an entry marks nothing public).
+- A method registered without a proto descriptor (hand-written `grpc.ServiceDesc`) cannot carry annotations, so strict mode denies it unless it is listed as public.
+- Strict mode covers gRPC methods, including calls through the gateway and SSE endpoints. It does not cover plain HTTP handlers (`WithHTTPHandler`, uploads, OAuth endpoints), which have their own checks.
+
+Strict mode is **off by default in v0.7** and will become the default in a later release. Until you choose, the plugin logs a one-line notice at startup. To stay non-strict deliberately and silence the notice, set `authz.requireAnnotations: false` or pass `authz.WithRequireAnnotations(false)`.
 
 ## Streaming RPCs
 

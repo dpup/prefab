@@ -244,6 +244,10 @@ func (s *Server) Start() error {
 	if err := s.plugins.Init(ctx); err != nil {
 		return err
 	}
+	// Everything is registered now, including whatever plugins added in Init.
+	if err := s.plugins.ValidateStart(ctx); err != nil {
+		return err
+	}
 	s.warnOnUnprotectedStreams()
 
 	addr := fmt.Sprintf("%s:%d", s.host, s.port)
@@ -375,4 +379,21 @@ func listenerEndpoint(ln net.Listener) (host string, port int, endpoint string) 
 	default:
 		return "", 0, ln.Addr().String()
 	}
+}
+
+// ServerFromContext returns the Server that is being started. It is available
+// from the context passed to a plugin's Init, which lets a plugin inspect what
+// has been registered with the server (see GRPCServiceInfo) and validate its
+// own configuration against it at startup.
+func ServerFromContext(ctx context.Context) (*Server, bool) {
+	s, ok := ctx.Value(ctxKey{}).(*Server)
+	return s, ok && s != nil
+}
+
+// GRPCServiceInfo returns the GRPC services registered with the server and
+// their methods, keyed by service name. A plugin initialized later can still
+// register services from its Init, so the result is only final when called from
+// StartValidatorPlugin.ValidateStart (or once the server is serving).
+func (s *Server) GRPCServiceInfo() map[string]grpc.ServiceInfo {
+	return s.grpcServer.GetServiceInfo()
 }

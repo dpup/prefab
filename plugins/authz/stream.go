@@ -46,11 +46,15 @@ import (
 //     stream, never as "no object" or "every object".
 //
 // An annotated method whose request type cannot be resolved is rejected rather
-// than run unauthorized.
+// than run unauthorized. In strict mode (RequireAnnotations) a streaming method
+// without an annotation is denied unless it is public, as for unary methods.
 func (ap *AuthzPlugin) StreamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	objectKey, action, defaultEffect := MethodOptionsByName(info.FullMethod)
 	if action == "" {
-		// No policies to enforce.
+		// No policies to enforce, unless strict mode requires an annotation.
+		if err := ap.checkUnannotated(ss.Context(), info.FullMethod); err != nil {
+			return err
+		}
 		return handler(srv, ss)
 	}
 
@@ -64,6 +68,10 @@ func (ap *AuthzPlugin) StreamInterceptor(srv any, ss grpc.ServerStream, info *gr
 	methodDesc, ok := serverutil.MethodDescriptor(info.FullMethod)
 	if !ok {
 		return errors.Codef(codes.Internal, "authz error: no method descriptor for %s", info.FullMethod)
+	}
+
+	if err := checkObjectIDField(objectKey, info.FullMethod, methodDesc.Input()); err != nil {
+		return err
 	}
 
 	if !hasAuthzFields(methodDesc.Input()) {
@@ -137,7 +145,7 @@ func (s *authorizedStream) authorize(msg proto.Message) error {
 		// the object that was last authorized.
 		return nil
 	}
-	objectID, scope, err := FieldOptions(msg)
+	objectID, scope, err := requestObject(s.base.ObjectKey, s.base.Info, msg)
 	if err != nil {
 		return err
 	}

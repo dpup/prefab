@@ -80,6 +80,19 @@
 // client-credentials tokens, have no Subject and so never own anything; grant
 // them roles explicitly (for example with StaticRole on the Provider).
 //
+// # Strict Mode
+//
+// By default an RPC without an action annotation is not authorized at all.
+// RequireAnnotations (or the config key "authz.requireAnnotations") turns on
+// strict mode, in which every RPC must be annotated or listed with
+// WithPublicMethods, and is denied otherwise. Strict mode will become the
+// default in a future release.
+//
+// An annotation that names a resource requires the request to identify the
+// object: the request type must have exactly one field tagged
+// (prefab.authz.id), which is checked at startup, and a request with an empty
+// ID is rejected with InvalidArgument.
+//
 // # Streaming RPCs
 //
 // The same annotations are enforced on streaming RPCs by StreamInterceptor,
