@@ -37,6 +37,7 @@ Common server options:
 
 - `prefab.WithPort(port)` - Set the server port
 - `prefab.WithListener(ln)` - Serve on a `net.Listener` you opened (tests, socket activation); host and port are then taken from it
+- `prefab.WithShutdownGracePeriod(d)` - Time `Shutdown` allows in-flight HTTP requests, and then again plugins, to finish (default 2s; config `server.shutdownGracePeriod`)
 - `prefab.WithHTTPHandler(path, handler)` - Add custom HTTP handler
 - `prefab.WithStaticFiles(prefix, dir)` - Serve static files
 - `prefab.WithPlugin(plugin)` - Add a plugin

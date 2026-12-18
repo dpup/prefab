@@ -2,6 +2,7 @@ package prefab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -136,23 +137,26 @@ func (r *Registry) ValidateStart(ctx context.Context) error {
 
 // Shutdown any plugins that implement the shutdown interface.
 // Plugins are shut down in reverse initialization order to ensure that
-// dependencies are still available when a plugin shuts down.
+// dependencies are still available when a plugin shuts down. A plugin that
+// fails does not stop the others from being shut down; the errors are
+// returned joined (see errors.Join).
 func (r *Registry) Shutdown(ctx context.Context) error {
 	if r.plugins == nil {
 		return nil
 	}
+	var errs []error
 
 	// Iterate in reverse initialization order
 	for i := len(r.initOrder) - 1; i >= 0; i-- {
 		key := r.initOrder[i]
 		if p, ok := r.plugins[key].(ShutdownPlugin); ok {
 			if err := p.Shutdown(ctx); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // Walks the plugin dependency graph and ensures that deps are registered and that

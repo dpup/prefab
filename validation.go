@@ -212,6 +212,13 @@ func validateHTTPServerConfig() []ValidationError {
 			}
 		}
 	}
+	if key := "server.shutdownGracePeriod"; configIsSet(key) {
+		if d, err := validateDurationValue(key); err != nil {
+			errors = append(errors, ValidationError{Key: key, Message: err.Error()})
+		} else if d == 0 {
+			errors = append(errors, ValidationError{Key: key, Message: "must be positive, got: 0"})
+		}
+	}
 	if configIsSet("server.maxHeaderBytes") {
 		if err := validateMaxHeaderBytesValue("server.maxHeaderBytes"); err != nil {
 			errors = append(errors, ValidationError{Key: "server.maxHeaderBytes", Message: err.Error()})
