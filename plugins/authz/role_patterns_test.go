@@ -348,3 +348,108 @@ func TestRealWorldScenario(t *testing.T) {
 		assert.Equal(t, []authz.Role{authz.RoleViewer}, roles)
 	})
 }
+
+// Identities without a subject (anonymous callers, OAuth client-credentials
+// tokens) must never match ownership or membership patterns, and an empty owner
+// must never match anyone.
+func TestOwnershipPatterns_EmptySubjectAndOwner(t *testing.T) {
+	machine := auth.Identity{Provider: "oauth:cli", SessionID: "sess", Email: "svc@example.com"}
+	user := auth.Identity{Subject: "user123", Provider: "test"}
+	unowned := testDoc{id: "1", ownerID: "", orgID: "org1"}
+	owned := testDoc{id: "2", ownerID: "user123", orgID: "org1"}
+	require.NotEqual(t, auth.Identity{}, machine)
+
+	t.Run("OwnershipRole", func(t *testing.T) {
+		describer := authz.OwnershipRole(authz.RoleOwner, func(d testDoc) string { return d.ownerID })
+		for name, tc := range map[string]struct {
+			id   auth.Identity
+			doc  testDoc
+			want bool
+		}{
+			"machine identity, unowned object": {machine, unowned, false},
+			"machine identity, owned object":   {machine, owned, false},
+			"anonymous, unowned object":        {auth.Identity{}, unowned, false},
+			"user, unowned object":             {user, unowned, false},
+			"user, own object":                 {user, owned, true},
+		} {
+			t.Run(name, func(t *testing.T) {
+				roles, err := describer(t.Context(), tc.id, tc.doc, "")
+				require.NoError(t, err)
+				if tc.want {
+					assert.Equal(t, []authz.Role{authz.RoleOwner}, roles)
+				} else {
+					assert.Empty(t, roles)
+				}
+			})
+		}
+	})
+
+	t.Run("OwnershipRole through Compose and the interceptor path", func(t *testing.T) {
+		describer := authz.Compose(
+			authz.OwnershipRole(authz.RoleOwner, func(d testDoc) string { return d.ownerID }),
+		)
+		roles, err := describer.DescribeRoles(t.Context(), machine, testDoc{id: "1"}, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+	})
+
+	t.Run("IdentityOwnershipRole", func(t *testing.T) {
+		resolved := ""
+		calls := 0
+		describer := authz.IdentityOwnershipRole(authz.RoleOwner,
+			func(_ context.Context, _ auth.Identity, _ testDoc) (string, error) {
+				calls++
+				return resolved, nil
+			},
+			func(d testDoc) string { return d.ownerID },
+		)
+
+		roles, err := describer(t.Context(), machine, unowned, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+		roles, err = describer(t.Context(), auth.Identity{}, unowned, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+		assert.Zero(t, calls, "resolver must not be called without a subject")
+
+		// Resolver returns an empty user ID for an object with no owner.
+		roles, err = describer(t.Context(), user, unowned, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles, "empty resolved user must not match empty owner")
+
+		resolved = "user123"
+		roles, err = describer(t.Context(), user, unowned, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+
+		roles, err = describer(t.Context(), user, owned, "")
+		require.NoError(t, err)
+		assert.Equal(t, []authz.Role{authz.RoleOwner}, roles)
+	})
+
+	t.Run("MembershipRoles", func(t *testing.T) {
+		calls := 0
+		describer := authz.MembershipRoles(
+			func(d testDoc) string { return d.orgID },
+			func(_ context.Context, _ string, _ auth.Identity) ([]authz.Role, error) {
+				calls++
+				return []authz.Role{authz.RoleAdmin}, nil
+			},
+		)
+
+		roles, err := describer(t.Context(), machine, owned, "org1")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+		assert.Zero(t, calls, "role lookup must not be called without a subject")
+
+		// Object without a scope, request without a scope: not a member of anything.
+		roles, err = describer(t.Context(), user, testDoc{id: "3"}, "")
+		require.NoError(t, err)
+		assert.Empty(t, roles)
+		assert.Zero(t, calls, "role lookup must not be called for an empty scope")
+
+		roles, err = describer(t.Context(), user, owned, "org1")
+		require.NoError(t, err)
+		assert.Equal(t, []authz.Role{authz.RoleAdmin}, roles)
+	})
+}

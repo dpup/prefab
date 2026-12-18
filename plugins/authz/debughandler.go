@@ -2,6 +2,7 @@ package authz
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -47,11 +48,38 @@ func (ap *AuthzPlugin) DebugHandler(resp http.ResponseWriter, req *http.Request)
 	resp.Write([]byte("\n\n\nPolicies\n"))
 	resp.Write([]byte("--------\n\n"))
 
+	ap.writePolicies(resp)
+}
+
+// writePolicies renders the policy table in a stable order. Wildcard policies
+// apply to every action, so they are listed first and labelled.
+func (ap *AuthzPlugin) writePolicies(resp http.ResponseWriter) {
+	actions := make([]Action, 0, len(ap.policies))
+	for action := range ap.policies {
+		if action != ActionWildcard {
+			actions = append(actions, action)
+		}
+	}
+	slices.Sort(actions)
+	if _, ok := ap.policies[ActionWildcard]; ok {
+		actions = append([]Action{ActionWildcard}, actions...)
+	}
+
 	padding := 20
-	for action, policy := range ap.policies {
-		resp.Write([]byte("  " + pad(string(action), padding) + "\n"))
-		for role, effect := range policy {
-			resp.Write([]byte("    " + effect.String() + " " + string(role) + "\n"))
+	for _, action := range actions {
+		policy := ap.policies[action]
+		label := pad(string(action), padding)
+		if action == ActionWildcard {
+			label += " (wildcard: applies to every action; deny always wins)"
+		}
+		resp.Write([]byte("  " + label + "\n"))
+		roles := make([]Role, 0, len(policy))
+		for role := range policy {
+			roles = append(roles, role)
+		}
+		slices.Sort(roles)
+		for _, role := range roles {
+			resp.Write([]byte("    " + policy[role].String() + " " + string(role) + "\n"))
 		}
 		resp.Write([]byte("\n"))
 	}

@@ -145,7 +145,11 @@ func GlobalRole[T any](role Role, predicate func(context.Context) bool) TypedRol
 
 // OwnershipRole grants a role if the subject owns the object.
 // This is a common pattern for granting elevated permissions to resource creators.
-// Returns no roles for anonymous users (zero-value Identity).
+//
+// The role is never granted when the identity has an empty Subject (anonymous
+// callers and machine identities such as OAuth client-credentials tokens) or
+// when the object has an empty owner ID, so an unowned object is not "owned" by
+// every caller that lacks a subject.
 //
 // Example:
 //
@@ -154,17 +158,22 @@ func GlobalRole[T any](role Role, predicate func(context.Context) bool) TypedRol
 //	})
 func OwnershipRole[T any](role Role, getOwnerID func(T) string) TypedRoleDescriber[T] {
 	return StaticRole(role, func(_ context.Context, subject auth.Identity, object T, _ Scope) bool {
-		if subject == (auth.Identity{}) {
+		if subject.Subject == "" {
 			return false
 		}
-		return getOwnerID(object) == subject.Subject
+		ownerID := getOwnerID(object)
+		return ownerID != "" && ownerID == subject.Subject
 	})
 }
 
 // IdentityOwnershipRole grants a role when the identity resolves to the object's owner.
 // This pattern handles cases where identity-to-user mapping is workspace-scoped and requires
 // async resolution (e.g., database lookup).
-// Returns no roles for anonymous users (zero-value Identity).
+//
+// The role is never granted when the identity has an empty Subject (anonymous
+// callers and machine identities; resolveUserID is not called for them), when
+// resolveUserID returns an empty user ID, or when the object has an empty owner
+// ID.
 //
 // Unlike OwnershipRole which does simple string comparison (identity.Subject == ownerID),
 // this pattern:
@@ -196,7 +205,7 @@ func IdentityOwnershipRole[T any](
 	getOwnerID func(T) string,
 ) TypedRoleDescriber[T] {
 	return func(ctx context.Context, subject auth.Identity, object T, scope Scope) ([]Role, error) {
-		if subject == (auth.Identity{}) {
+		if subject.Subject == "" {
 			return []Role{}, nil
 		}
 
@@ -209,7 +218,7 @@ func IdentityOwnershipRole[T any](
 			return nil, err
 		}
 
-		if userID == getOwnerID(object) {
+		if userID != "" && userID == getOwnerID(object) {
 			return []Role{role}, nil
 		}
 		return []Role{}, nil
@@ -219,7 +228,11 @@ func IdentityOwnershipRole[T any](
 // MembershipRoles returns roles based on membership in a scope (e.g., organization, workspace).
 // The scope ID is extracted from the object and MUST match the authorization scope parameter
 // for security. Returns an error if scope doesn't match, preventing scope confusion attacks.
-// Returns no roles for anonymous users (zero-value Identity).
+//
+// No roles are returned, and getRoles is not called, when the identity has an
+// empty Subject (anonymous callers and machine identities such as OAuth
+// client-credentials tokens) or when the object has an empty scope ID: nobody
+// is a member of "no scope".
 //
 // This pattern is useful when roles are inherited from a parent resource
 // (e.g., organization membership grants roles on all org documents).
@@ -241,13 +254,16 @@ func IdentityOwnershipRole[T any](
 //	)
 func MembershipRoles[T any](getScopeID func(T) string, getRoles func(context.Context, string, auth.Identity) ([]Role, error)) TypedRoleDescriber[T] {
 	return func(ctx context.Context, subject auth.Identity, object T, scope Scope) ([]Role, error) {
-		if subject == (auth.Identity{}) {
+		if subject.Subject == "" {
 			return []Role{}, nil
 		}
 		scopeID := getScopeID(object)
 		// Validate scope matches for security
 		if string(scope) != scopeID {
 			return nil, errors.Codef(codes.Internal, "authz: scope mismatch: expected %s, got %s", scopeID, scope)
+		}
+		if scopeID == "" {
+			return []Role{}, nil
 		}
 		// Mark that we validated scope for audit logging
 		ctx = MarkScopeValidated(ctx)

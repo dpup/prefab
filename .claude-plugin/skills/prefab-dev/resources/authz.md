@@ -107,12 +107,31 @@ Policies are evaluated in AWS IAM order:
 3. **Default Effect** - Applied if no matching policy
 
 ```go
-// Deny always wins
-authz.WithPolicy(authz.Deny, roleGuest, authz.Action("admin.*"))
+// Deny always wins, including over a wildcard allow
+authz.WithPolicy(authz.Deny, roleGuest, authz.Action("admin.delete"))
 
-// Allow for specific roles
+// Wildcard: applies to every action (authz.ActionWildcard == authz.Action("*"))
 authz.WithPolicy(authz.Allow, roleAdmin, authz.Action("*"))
+authz.WithPolicy(authz.Deny, roleSuspended, authz.ActionWildcard)
 ```
+
+Wildcard and action-specific policies are evaluated together, across the caller's
+roles and every role they inherit; any matching Deny wins (`Deny "*"` cannot be
+overridden by a specific Allow). Only the exact action `"*"` is a wildcard:
+patterns like `"documents.*"` are not supported and panic at startup.
+
+Every annotated action needs a policy of its own or a wildcard **Allow**
+somewhere; otherwise the call fails with `Internal` ("no policies configured"),
+whatever the method's `default_effect`. A wildcard Deny alone does not count, so
+a mistyped action on a `default_effect: allow` method stays an error.
+
+Hand-written role describers must guard the empty subject themselves
+(`identity.Subject != "" && owner == identity.Subject`); prefer `OwnershipRole`.
+
+**Identities without a subject:** `OwnershipRole`, `IdentityOwnershipRole` and
+`MembershipRoles` never match an identity with an empty `Subject` (anonymous
+callers, OAuth client-credentials tokens) or an empty owner/scope ID. Grant
+machine identities roles explicitly, e.g. `StaticRole` on `identity.Provider`.
 
 ## Complete Example
 
@@ -122,7 +141,8 @@ s := prefab.New(
     prefab.WithPlugin(authz.Plugin(
         // Policies
         authz.WithPolicy(authz.Allow, "member", authz.Action("documents.view")),
-        authz.WithPolicy(authz.Allow, "owner", authz.Action("documents.*")),
+        authz.WithPolicy(authz.Allow, "owner", authz.Action("documents.view")),
+        authz.WithPolicy(authz.Allow, "owner", authz.Action("documents.edit")),
         authz.WithPolicy(authz.Allow, "admin", authz.Action("*")),
 
         // Fetcher

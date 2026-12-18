@@ -62,6 +62,24 @@
 // might be configured to allow all users to view it, except those on mobile
 // devices.
 //
+// # Wildcard Actions
+//
+// A policy for ActionWildcard ("*") applies to every action. Wildcard and
+// action-specific policies are evaluated together and an explicit Deny from
+// either always wins, so a wildcard Deny cannot be overridden by a more
+// specific Allow (and a wildcard Allow does not override a specific Deny):
+//
+//	authz.WithPolicy(authz.Allow, authz.RoleAdmin, authz.ActionWildcard)
+//	authz.WithPolicy(authz.Deny, roleSuspended, authz.ActionWildcard)
+//
+// # Identities Without a Subject
+//
+// The ownership and membership patterns (OwnershipRole, IdentityOwnershipRole,
+// MembershipRoles) never grant a role to an identity whose Subject is empty,
+// and never match an empty owner ID. Machine identities, such as OAuth
+// client-credentials tokens, have no Subject and so never own anything; grant
+// them roles explicitly (for example with StaticRole on the Provider).
+//
 // # Protocol Buffer Annotations
 //
 // To use authorization, you need to annotate your protocol buffer definitions:
@@ -205,6 +223,12 @@ type Role string
 
 type Action string
 
+// ActionWildcard is the action used in a policy to make it apply to every
+// action, e.g. WithPolicy(Allow, RoleAdmin, ActionWildcard) or
+// WithPolicy(Deny, "suspended", ActionWildcard). It is only meaningful in
+// policies; an RPC should be annotated with a concrete action.
+const ActionWildcard = Action("*")
+
 // Scope defines the context in which authorization occurs (e.g., organization, workspace).
 type Scope string
 
@@ -235,6 +259,9 @@ type effectList []Effect
 type PolicyEvaluation struct {
 	Role   Role
 	Effect Effect
+	// Action is the action of the policy that matched: either the requested
+	// action or ActionWildcard.
+	Action Action
 }
 
 // AuthzDecision captures the complete authorization decision context.

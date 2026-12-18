@@ -150,6 +150,18 @@ finished. More breaking changes will be added to this list before it ships.
   error; keys reached through a prefix entry are skipped when their name or value looks like a
   credential; only plain values (strings, numbers, booleans, lists and string-keyed maps) are
   exposed. Previously any template could read signing keys, SMTP passwords and OAuth secrets.
+- **authz: wildcard action policies are now evaluated.** Policies for `authz.Action("*")` were
+  documented but never matched, so `Deny role "*"` denied nothing and `Allow role "*"` granted
+  nothing (or produced an `Internal` error). Wildcard policies are now evaluated together with
+  action-specific policies for every role the caller holds or inherits; any matching Deny wins,
+  so a wildcard Deny cannot be overridden by a specific Allow. An action with no policy of its
+  own is authorized only when a wildcard Allow exists; with a wildcard Deny alone it remains an
+  `Internal` "no policies configured" error.
+- **authz: ownership and membership patterns never match an empty subject or owner.**
+  `OwnershipRole`, `IdentityOwnershipRole` and `MembershipRoles` only rejected the zero-value
+  identity, so an identity with no `Subject` (an OAuth client-credentials token) was treated as
+  the owner of any object whose owner ID is empty. They now require a non-empty `Subject` and a
+  non-empty owner, resolved user and scope ID.
 
 ### Added
 
@@ -199,6 +211,8 @@ finished. More breaking changes will be added to this list before it ships.
   configuration keys templates can read. `templates.Plugin` now accepts options.
 - `Secret` field on `prefab.ConfigKeyInfo` to register a config key as a credential. prefab sets
   it for the signing keys, the Google client secret and the SMTP password.
+- `authz.ActionWildcard` (`Action("*")`), and `PolicyEvaluation.Action`, which records whether
+  an action-specific or wildcard policy matched.
 
 ### Changed
 
@@ -243,6 +257,13 @@ finished. More breaking changes will be added to this list before it ships.
   `{{index .Config "app.version"}}`) fails to load, with an error naming the template and the key.
   Inside `{{define}}` blocks the same finding is logged as a warning.
 - `templates`: a warning is logged at startup when `templates.alwaysParse` is enabled. It is a development-only setting; the default remains `false`.
+- **Breaking:** `authz.DefinePolicy` / `WithPolicy` panic for an empty action or an action that
+  contains `*` but is not exactly `"*"` (for example `"documents.*"`). Such patterns were never
+  supported and never matched.
+- **Breaking:** `MembershipRoles` returns no roles, without calling the lookup, when the object's
+  scope ID is empty.
+- The `/debug/authz` output lists wildcard policies first and prints actions and roles in a
+  stable, sorted order.
 
 ### Deprecated
 
@@ -290,6 +311,8 @@ finished. More breaking changes will be added to this list before it ships.
 - Corrected the template docs: `.Config` is a flat map keyed by the full dotted name
   (`{{index .Config "app.version"}}`), not a nested structure.
 - Documented `templates.alwaysParse` as development-only (docs, plugin skill resource, sample `prefab.yaml`) and the concurrency guarantees of `Render` and `Load`.
+- `docs/authz.md`: precedence of wildcard, action-specific and inherited policies; machine
+  identities (OAuth client credentials) have no subject and never match ownership roles.
 
 ## [0.6.2] - 2026-12-17
 
