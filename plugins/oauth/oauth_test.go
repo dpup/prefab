@@ -608,11 +608,11 @@ func TestOAuthPlugin_TokenRevocation(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	// Verify token exists
-	_, err = plugin.tokenStore.store.GetByAccess(ctx, "test-access-token-revoke")
+	_, err = rawKeyed(plugin).GetByAccess(ctx, "test-access-token-revoke")
 	require.NoError(t, err)
 
 	handler := plugin.revokeHandler()
@@ -632,7 +632,7 @@ func TestOAuthPlugin_TokenRevocation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Verify token was removed
-	_, err = plugin.tokenStore.store.GetByAccess(ctx, "test-access-token-revoke")
+	_, err = rawKeyed(plugin).GetByAccess(ctx, "test-access-token-revoke")
 	assert.Error(t, err)
 }
 
@@ -708,7 +708,7 @@ func TestOAuthPlugin_TokenIntrospection(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.introspectHandler()
@@ -758,7 +758,7 @@ func TestOAuthPlugin_TokenIntrospection_ExpiredToken(t *testing.T) {
 		AccessCreateAt:  time.Now().Add(-2 * time.Hour),
 		AccessExpiresIn: time.Hour, // Expired 1 hour ago
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.introspectHandler()
@@ -861,7 +861,7 @@ func TestOAuthPlugin_TokenRevocation_OwnershipValidation(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.revokeHandler()
@@ -881,7 +881,7 @@ func TestOAuthPlugin_TokenRevocation_OwnershipValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Token should still exist
-	_, err = plugin.tokenStore.store.GetByAccess(ctx, "token-owned-by-client-a")
+	_, err = rawKeyed(plugin).GetByAccess(ctx, "token-owned-by-client-a")
 	require.NoError(t, err, "token should not have been revoked by wrong client")
 
 	// Now client-a revokes its own token - should work
@@ -895,7 +895,7 @@ func TestOAuthPlugin_TokenRevocation_OwnershipValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Token should be gone now
-	_, err = plugin.tokenStore.store.GetByAccess(ctx, "token-owned-by-client-a")
+	_, err = rawKeyed(plugin).GetByAccess(ctx, "token-owned-by-client-a")
 	assert.Error(t, err, "token should have been revoked by owning client")
 }
 
@@ -927,7 +927,7 @@ func TestOAuthPlugin_TokenIntrospection_OwnershipValidation(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.introspectHandler()
@@ -988,7 +988,7 @@ func TestOAuthPlugin_RefreshTokenIntrospection(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.introspectHandler()
@@ -1039,7 +1039,7 @@ func TestOAuthPlugin_RevokeRefreshToken(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.revokeHandler()
@@ -1059,7 +1059,7 @@ func TestOAuthPlugin_RevokeRefreshToken(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Refresh token should be gone
-	_, err = plugin.tokenStore.store.GetByRefresh(ctx, "refresh-token-to-revoke")
+	_, err = rawKeyed(plugin).GetByRefresh(ctx, "refresh-token-to-revoke")
 	assert.Error(t, err)
 }
 
@@ -1150,7 +1150,7 @@ func TestOAuthPlugin_FormEncodedClientCredentials(t *testing.T) {
 		AccessCreateAt:  time.Now(),
 		AccessExpiresIn: time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.introspectHandler()
@@ -1194,7 +1194,7 @@ func TestOAuthPlugin_PublicClientRevocation(t *testing.T) {
 		AccessCreateAt:  time.Now(),
 		AccessExpiresIn: time.Hour,
 	}
-	err := plugin.tokenStore.store.Create(ctx, tokenInfo)
+	err := rawKeyed(plugin).Create(ctx, tokenInfo)
 	require.NoError(t, err)
 
 	handler := plugin.revokeHandler()
@@ -1213,7 +1213,7 @@ func TestOAuthPlugin_PublicClientRevocation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 
 	// Token should be revoked
-	_, err = plugin.tokenStore.store.GetByAccess(ctx, "public-client-token")
+	_, err = rawKeyed(plugin).GetByAccess(ctx, "public-client-token")
 	assert.Error(t, err)
 }
 
@@ -1242,7 +1242,7 @@ func TestOAuthPlugin_RefreshToken_RequiresClientAuth(t *testing.T) {
 		RefreshCreateAt:  time.Now(),
 		RefreshExpiresIn: 24 * time.Hour,
 	}
-	require.NoError(t, plugin.tokenStore.store.Create(ctx, tokenInfo))
+	require.NoError(t, rawKeyed(plugin).Create(ctx, tokenInfo))
 
 	handler := plugin.tokenHandler()
 
@@ -1291,7 +1291,7 @@ func TestOAuthPlugin_RefreshToken_RequiresClientAuth(t *testing.T) {
 			Build()
 
 		crossCtx := context.Background()
-		require.NoError(t, crossPlugin.tokenStore.store.Create(crossCtx, TokenInfo{
+		require.NoError(t, rawKeyed(crossPlugin).Create(crossCtx, TokenInfo{
 			ClientID:         "victim",
 			UserID:           "user-1",
 			Access:           "victim-access",
@@ -1350,7 +1350,7 @@ func TestOAuthPlugin_RefreshToken_MalformedBodyBypass(t *testing.T) {
 		Build()
 
 	ctx := context.Background()
-	require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+	require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 		ClientID:         "confidential",
 		UserID:           "user-1",
 		Access:           "access-token",
@@ -1422,7 +1422,7 @@ func TestOAuthPlugin_RefreshScopeEscalation(t *testing.T) {
 		Build()
 
 	ctx := context.Background()
-	require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+	require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 		ClientID:         "confidential",
 		UserID:           "user-1",
 		Scope:            "read",
@@ -1486,7 +1486,7 @@ func TestOAuthPlugin_EmptySecretConfidentialClient_Rejected(t *testing.T) {
 			RedirectURIs: []string{"http://localhost/callback"},
 		}
 		plugin.clientStore = newClientStoreAdapter(raw)
-		require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+		require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 			ClientID:        "misconfigured",
 			UserID:          "user-1",
 			Access:          "a1",
@@ -1561,7 +1561,7 @@ func TestOAuthPlugin_RevokeInvalidatesFullGrant(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("revoking access also removes paired refresh", func(t *testing.T) {
-		require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+		require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 			ClientID:         "c",
 			UserID:           "u",
 			Access:           "pair1-access",
@@ -1582,14 +1582,14 @@ func TestOAuthPlugin_RevokeInvalidatesFullGrant(t *testing.T) {
 		plugin.revokeHandler().ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code)
 
-		_, err := plugin.tokenStore.store.GetByAccess(ctx, "pair1-access")
+		_, err := rawKeyed(plugin).GetByAccess(ctx, "pair1-access")
 		require.Error(t, err)
-		_, err = plugin.tokenStore.store.GetByRefresh(ctx, "pair1-refresh")
+		_, err = rawKeyed(plugin).GetByRefresh(ctx, "pair1-refresh")
 		require.Error(t, err, "revoking access token must also remove paired refresh token")
 	})
 
 	t.Run("revoking refresh also removes paired access", func(t *testing.T) {
-		require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+		require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 			ClientID:         "c",
 			UserID:           "u",
 			Access:           "pair2-access",
@@ -1610,9 +1610,9 @@ func TestOAuthPlugin_RevokeInvalidatesFullGrant(t *testing.T) {
 		plugin.revokeHandler().ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code)
 
-		_, err := plugin.tokenStore.store.GetByRefresh(ctx, "pair2-refresh")
+		_, err := rawKeyed(plugin).GetByRefresh(ctx, "pair2-refresh")
 		require.Error(t, err)
-		_, err = plugin.tokenStore.store.GetByAccess(ctx, "pair2-access")
+		_, err = rawKeyed(plugin).GetByAccess(ctx, "pair2-access")
 		require.Error(t, err, "revoking refresh token must also remove paired access token")
 	})
 }
@@ -1632,7 +1632,7 @@ func TestOAuthPlugin_InjectOAuthContext_RejectsExpiredToken(t *testing.T) {
 		Build()
 
 	ctx := context.Background()
-	require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+	require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 		ClientID:        "c",
 		UserID:          "u",
 		Scope:           "read write",
@@ -1685,7 +1685,7 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 		Build()
 
 	ctx := context.Background()
-	require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+	require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 		ClientID:        "demo",
 		UserID:          "user-1",
 		Access:          "good-access",
@@ -1725,7 +1725,7 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 	})
 
 	t.Run("expired opaque bearer returns ErrInvalidToken", func(t *testing.T) {
-		require.NoError(t, plugin.tokenStore.store.Create(ctx, TokenInfo{
+		require.NoError(t, rawKeyed(plugin).Create(ctx, TokenInfo{
 			ClientID:        "demo",
 			UserID:          "user-1",
 			Access:          "expired-access",
@@ -1872,4 +1872,52 @@ func TestClientValidateReasonIsPresentable(t *testing.T) {
 
 	// The sentinel itself still has only its own message.
 	assert.Equal(t, "invalid_client", errors.ClientStatus(ErrInvalidClient).Message())
+}
+
+// rawKeyed gives tests a view of the plugin's token store that is addressed
+// by raw token, the way callers address the OAuth endpoints. It applies
+// TokenDigest on the way in, as the plugin's adapter does, so tests can seed
+// and inspect records without spelling out digests.
+func rawKeyed(p *OAuthPlugin) TokenStore {
+	return digestingStore{p.tokenStore.store}
+}
+
+type digestingStore struct{ store TokenStore }
+
+func digestOrEmpty(v string) string {
+	if v == "" {
+		return ""
+	}
+	return TokenDigest(v)
+}
+
+func (d digestingStore) Create(ctx context.Context, info TokenInfo) error {
+	info.Code = digestOrEmpty(info.Code)
+	info.Access = digestOrEmpty(info.Access)
+	info.Refresh = digestOrEmpty(info.Refresh)
+	return d.store.Create(ctx, info)
+}
+
+func (d digestingStore) RemoveByCode(ctx context.Context, v string) error {
+	return d.store.RemoveByCode(ctx, TokenDigest(v))
+}
+
+func (d digestingStore) RemoveByAccess(ctx context.Context, v string) error {
+	return d.store.RemoveByAccess(ctx, TokenDigest(v))
+}
+
+func (d digestingStore) RemoveByRefresh(ctx context.Context, v string) error {
+	return d.store.RemoveByRefresh(ctx, TokenDigest(v))
+}
+
+func (d digestingStore) GetByCode(ctx context.Context, v string) (TokenInfo, error) {
+	return d.store.GetByCode(ctx, TokenDigest(v))
+}
+
+func (d digestingStore) GetByAccess(ctx context.Context, v string) (TokenInfo, error) {
+	return d.store.GetByAccess(ctx, TokenDigest(v))
+}
+
+func (d digestingStore) GetByRefresh(ctx context.Context, v string) (TokenInfo, error) {
+	return d.store.GetByRefresh(ctx, TokenDigest(v))
 }
