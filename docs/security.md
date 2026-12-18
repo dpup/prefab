@@ -1257,9 +1257,7 @@ Limits:
 This section tracks the crypto hardening work of
 [issue #51](https://github.com/dpup/prefab/issues/51): what has shipped, what
 in prefab is and is not resistant to an attacker with a large quantum computer,
-and what is left as future work. It describes prefab v0.7.0, plus the
-unreleased changes marked as such in the table, built with the Go toolchain in
-`go.mod` (Go 1.26).
+and what is left as future work. It describes prefab v0.8.0 built with the Go toolchain in `go.mod` (Go 1.26).
 
 ### Status
 
@@ -1273,11 +1271,11 @@ unreleased changes marked as such in the table, built with the Go toolchain in
 | Google OAuth `state` is signed with a key derived from the client secret (HKDF-SHA256 with a fixed label), not with the secret itself | Shipped in 0.7.0 |
 | Argon2id is the default password hasher (`pwdauth.DefaultHasher`); bcrypt hashes still verify and are replaced on the next login when the account store implements `pwdauth.PasswordUpdater` | Shipped in 0.7.0 |
 | `gopkg.in/gomail.v2` replaced by `github.com/wneessen/go-mail`; mail is only sent over verified TLS unless `email.smtp.requireTLS` is `false` | Shipped in 0.7.0 |
-| The negotiated TLS version and key exchange group are reported for connections prefab terminates: `tls.version` and `tls.group` on the request log, and `prefab.TLSInfoFromContext` | Unreleased, planned for 0.8.0 |
-| TLS 1.3 is the default minimum for TLS prefab terminates; TLS 1.2 is an opt-in (`server.tls.minVersion: "1.2"`, `prefab.WithTLSMinVersion(tls.VersionTLS12)`) | Unreleased, planned for 0.8.0 |
+| The negotiated TLS version and key exchange group are reported for connections prefab terminates: `tls.version` and `tls.group` on the request log, and `prefab.TLSInfoFromContext` | Shipped in 0.8.0 |
+| TLS 1.3 is the default minimum for TLS prefab terminates; TLS 1.2 is an opt-in (`server.tls.minVersion: "1.2"`, `prefab.WithTLSMinVersion(tls.VersionTLS12)`) | Shipped in 0.8.0 |
 | HS256 stays the default for identity tokens | Decided, see below |
-| Signing key rotation: every signing key has a list form (the first key signs, all verify), and identity and magic-link tokens carry a `kid` (see [Rotating a signing key](#rotating-a-signing-key)) | Unreleased, planned for 0.8.0 |
-| Signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`), with HS256 as the default implementation | Unreleased, planned for 0.8.0 |
+| Signing key rotation: every signing key has a list form (the first key signs, all verify), and identity and magic-link tokens carry a `kid` (see [Rotating a signing key](#rotating-a-signing-key)) | Shipped in 0.8.0 |
+| Signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`), with HS256 as the default implementation | Shipped in 0.8.0 |
 | Opt-in asymmetric signing as an implementation of that interface, with a post-quantum algorithm as the target | Future work, not scheduled |
 
 Related hardening that shipped in 0.7.0 outside the issue's list:
