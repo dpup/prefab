@@ -383,18 +383,29 @@ To have Prefab terminate TLS, set `server.tls.certFile` and `server.tls.keyFile`
 
 Prefab's own TLS config inherits Go's default key exchange, which includes the hybrid post-quantum group `X25519MLKEM768` (Go 1.24+). It is only negotiated on TLS 1.3 connections, so require TLS 1.3 if all clients support it. If you build a custom `tls.Config`, leave `CurvePreferences` unset, or include `tls.X25519MLKEM768` in it, so the hybrid key exchange stays enabled.
 
+**Checking the negotiated key exchange.** Nothing fails when a connection falls back to a classical key exchange. For connections Prefab terminates, the gRPC request log (`finished call`; unary and streaming, direct or through the Gateway or SSE) carries `tls.version` (`1.3` / `1.2`) and `tls.group` (for example `X25519MLKEM768` for a hybrid post-quantum exchange, `X25519` or `CurveP256` for a classical one, `none` for a legacy RSA key exchange). No log line is added. In code:
+
+```go
+if info, ok := prefab.TLSInfoFromContext(ctx); ok && !info.HybridPostQuantum() {
+    // info.Version, info.Group, info.VersionName(), info.GroupName()
+}
+```
+
+Pass `r.Context()` in plain HTTP handlers. For a Gateway call it describes the client's connection, not the Gateway's loopback connection. `ok` is false and the log fields are absent when Prefab does not terminate TLS (plain HTTP, including behind a TLS-terminating proxy that forwards plain HTTP). Behind any TLS-terminating proxy the client's key exchange is decided by the proxy: check the proxy's logs. If the proxy re-encrypts to a Prefab server with TLS enabled, the values describe the proxy's connection to Prefab, not the client's. The metadata key `prefab-gateway-tls` is reserved for the Gateway's loopback connection.
+
 ## Cryptography Roadmap and Post-Quantum Readiness
 
 Status of the crypto hardening work (issue #51) as of v0.7.0, Go 1.26 toolchain. Full table in `docs/security.md`.
 
 - **Shipped in 0.6.2:** HS256-only token parsing; TLS defaults guarded against narrowing; `sslmode=verify-full` in the Postgres examples.
 - **Shipped in 0.7.0:** signing keys under 32 bytes, blank or placeholder are a startup error with no generated fallback; `go` directive at Go 1.26; Google OAuth `state` signed with an HKDF-derived key; Argon2id as the default password hasher (bcrypt still verifies and is rehashed on login); `go-mail` with mandatory TLS; `server.tls.minVersion`; identity tokens with an audience (`auth.audience`) and required `sub`/`jti`; revocation on by default; OAuth codes and tokens stored as SHA-256 digests.
+- **Unreleased, planned for 0.8.0:** the negotiated TLS version and key exchange group are reported (`tls.version` / `tls.group` on the request log, `prefab.TLSInfoFromContext`).
 - **Future work, not scheduled:** opt-in asymmetric signing behind a signer/verifier interface; TLS 1.3 as the default minimum; signing key rotation (today each key is a single value and changing `auth.signingKey` signs everyone out).
 
 What is and is not quantum-safe in prefab:
 
 - **Safe:** everything prefab signs itself is symmetric HMAC-SHA256 (HS256 identity and magic-link tokens, CSRF tokens, Google OAuth `state`, OAuth consent forms). Stored passwords (Argon2id) and OAuth token digests (SHA-256) are hashes, in the same position.
-- **Safe only under conditions:** TLS 1.3 key exchange. Prefab leaves `CurvePreferences` unset, so Go's default hybrid groups are offered (`X25519MLKEM768` since Go 1.24; `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` added in Go 1.26). A connection uses one only if **all** of these hold: prefab terminates TLS itself (not a proxy in front of it); the connection is TLS 1.3 and the peer offers a hybrid group; the process is not run with `GODEBUG=tlsmlkem=0` (removes all hybrid groups from the defaults) or `GODEBUG=tlssecpmlkem=0` (removes the two added in Go 1.26); and any `tls.Config` the application builds itself leaves `CurvePreferences` unset or lists a hybrid group. Otherwise the handshake silently uses a classical key exchange. Do not describe a prefab deployment as "post-quantum secure".
+- **Safe only under conditions:** TLS 1.3 key exchange. Prefab leaves `CurvePreferences` unset, so Go's default hybrid groups are offered (`X25519MLKEM768` since Go 1.24; `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` added in Go 1.26). A connection uses one only if **all** of these hold: prefab terminates TLS itself (not a proxy in front of it); the connection is TLS 1.3 and the peer offers a hybrid group; the process is not run with `GODEBUG=tlsmlkem=0` (removes all hybrid groups from the defaults) or `GODEBUG=tlssecpmlkem=0` (removes the two added in Go 1.26); and any `tls.Config` the application builds itself leaves `CurvePreferences` unset or lists a hybrid group. Otherwise the handshake silently uses a classical key exchange; check `tls.group` in the request log or `prefab.TLSInfoFromContext` to see what clients actually get. Do not describe a prefab deployment as "post-quantum secure".
 - **Not safe:** TLS 1.2 connections (hybrid key exchange is TLS 1.3 only, and prefab accepts TLS 1.2 unless `server.tls.minVersion` is `"1.3"`); TLS certificates, which are still RSA/ECDSA, so a current Go release protects recorded TLS 1.3 traffic but not authentication; tokens signed by third parties; a TLS-terminating proxy in front of the server.
 
 Decisions to follow when writing code against prefab:

@@ -7,6 +7,18 @@ may change between minor versions).
 
 ## [Unreleased]
 
+### Added
+
+- The negotiated TLS version and key exchange group are reported for connections prefab terminates, so a deployment can check whether clients get a hybrid post-quantum key exchange. The gRPC request log carries `tls.version` and `tls.group` (unary and streaming calls, direct or through the Gateway or SSE), and `prefab.TLSInfoFromContext` returns the same values as a `prefab.TLSInfo` in gRPC and HTTP handlers. No log line is added, and a server without TLS reports nothing. See [Checking the negotiated key exchange](docs/security.md#checking-the-negotiated-key-exchange).
+
+### Changed
+
+- The request header and gRPC metadata key `prefab-gateway-tls` is reserved for the Gateway's loopback connection. It is removed from incoming requests, and a `Grpc-Metadata-Prefab-Gateway-Tls` entry in `server.incomingHeaders` / `WithIncomingHeaders` is a startup error.
+
+### Documentation
+
+- `docs/security.md` and the plugin's security resource explain how to check what key exchange clients negotiate.
+
 ## [0.7.0] - 2026-12-18
 
 A breaking, security-hardening release.

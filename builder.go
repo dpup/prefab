@@ -168,9 +168,11 @@ type builder struct {
 	tlsMinVersion   uint16
 	// Error from parsing server.tls.minVersion; cleared by WithTLSMinVersion.
 	tlsMinVersionErr error
-	maxMsgSizeBytes  int
-	csrfSigningKey   []byte
-	errorPresenter   errorPresenter
+	// Set by buildGatewayOpts when the server terminates TLS.
+	tlsForwarder    *tlsForwarder
+	maxMsgSizeBytes int
+	csrfSigningKey  []byte
+	errorPresenter  errorPresenter
 
 	// Limits for the HTTP server, see WithReadHeaderTimeout and friends.
 	readHeaderTimeout time.Duration
@@ -217,7 +219,6 @@ func (b *builder) build() *Server {
 		b.host, b.port, endpoint = listenerEndpoint(b.listener)
 	}
 
-	gatewayOpts := b.buildGatewayOpts()
 	gateway := runtime.NewServeMux(
 		// The real HTTP method is recorded in metadata and drives CSRF "auto"
 		// mode. Do not let a client rewrite it: with the override enabled a
@@ -304,11 +305,12 @@ func (b *builder) build() *Server {
 		httpMux:     http.NewServeMux(),
 		unaryOnly:   b.unaryOnlyInterceptors,
 		grpcServer:  grpc.NewServer(b.buildGRPCOpts()...),
-		gatewayOpts: gatewayOpts,
+		gatewayOpts: b.buildGatewayOpts(),
 		grpcGateway: gateway,
 		plugins:     b.plugins,
 	}
 	s.csrfSigningKey = b.csrfSigningKey // For plugins, see CSRFSigningKeyFromContext.
+	s.tlsForwarder = b.tlsForwarder     // Set by buildGatewayOpts.
 
 	for _, fn := range b.serverBuilders {
 		fn(s)
@@ -342,6 +344,7 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 			b.errorPresenter.unaryInterceptor,
 			configInterceptor(b.configInjectors),
 			logging.Interceptor(),
+			tlsInfoInterceptor,
 			csrfInterceptor(b.csrfSigningKey),
 		},
 		b.interceptors...)
@@ -364,7 +367,12 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 func (b *builder) buildGatewayOpts() []grpc.DialOption {
 	opts := []grpc.DialOption{grpc.WithChainStreamInterceptor(gatewayStreamInterceptor)}
 	if b.isSecure() {
-		opts = append(opts, grpc.WithTransportCredentials(clientTLSFromFile(b.certFile, b.tlsMinVersion)))
+		// Tell the gRPC server what the client negotiated, see tlsForwardHeader.
+		b.tlsForwarder = newTLSForwarder()
+		opts = append(opts,
+			grpc.WithTransportCredentials(clientTLSFromFile(b.certFile, b.tlsMinVersion)),
+			grpc.WithChainUnaryInterceptor(b.tlsForwarder.unaryClientInterceptor),
+			grpc.WithChainStreamInterceptor(b.tlsForwarder.streamClientInterceptor))
 	} else {
 		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}

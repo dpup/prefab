@@ -63,6 +63,7 @@ func (b *builder) buildStreamInterceptors() []grpc.StreamServerInterceptor {
 		[]grpc.StreamServerInterceptor{
 			configStreamInterceptor(b.configInjectors),
 			logging.StreamInterceptor(),
+			tlsInfoStreamInterceptor,
 			csrfStreamInterceptor(b.csrfSigningKey),
 		},
 		b.streamInterceptors...)

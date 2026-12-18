@@ -109,6 +109,10 @@ type Server struct {
 	// DialOptions passed when registering GRPC Gateway handlers.
 	gatewayOpts []grpc.DialOption
 
+	// Carries the client's TLS parameters across the Gateway's loopback
+	// connection. Nil unless the server terminates TLS.
+	tlsForwarder *tlsForwarder
+
 	// Plugins tied to the lifecycle of the server.
 	plugins *Registry
 
@@ -299,7 +303,11 @@ func (s *Server) Start() error {
 	grpcHandler := s.grpcServer
 	httpHandler := gziphandler.GzipHandler(s.httpMux)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 2 && isGRPCContentType(r.Header.Get("Content-Type")) {
+		// Record the negotiated TLS version and key exchange group for
+		// TLSInfoFromContext and the request log.
+		isGRPC := r.ProtoMajor == 2 && isGRPCContentType(r.Header.Get("Content-Type"))
+		r = s.tlsForwarder.requestWithTLSInfo(r, isGRPC)
+		if isGRPC {
 			grpcHandler.ServeHTTP(w, r)
 		} else {
 			// Handlers that must send their bytes unchanged (byte ranges, strong

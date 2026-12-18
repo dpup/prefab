@@ -99,6 +99,9 @@ var (
 		"host":              true,
 		"te":                true,
 		"connection":        true,
+		// Carries the client's TLS parameters from the Gateway to the gRPC
+		// server, see prefab.TLSInfoFromContext.
+		"prefab-gateway-tls": true,
 	}
 )
 
