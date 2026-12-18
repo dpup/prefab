@@ -41,6 +41,17 @@
 // headers. Startup fails unless one of them is an http(s) origin (scheme,
 // host and optional port, no path).
 //
+// # Scopes
+//
+// A client is granted only the scopes listed in its Scopes field. A client
+// with no Scopes is granted none: a request that names a scope fails with
+// invalid_scope, and a request that names none yields a token with no scopes.
+// Client.AllowAnyScope is the explicit opt-in to "any scope". WithDefinedScopes
+// optionally declares the full set of scopes the server issues. The rule is
+// the same for the authorization code, client credentials and refresh grants,
+// and a refresh can neither widen a grant nor keep a scope the client has
+// since lost.
+//
 // # Scope-Based Authorization
 //
 // OAuth tokens carry scopes that can be used in authorization decisions:
@@ -63,10 +74,11 @@ import (
 func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
-			Key:         "oauth.enforcePkce",
-			Description: "Require PKCE (Proof Key for Code Exchange) for public OAuth clients",
-			Type:        "bool",
-			Default:     "true",
+			Key: "oauth.enforcePkce",
+			Description: "Require PKCE (Proof Key for Code Exchange) for public OAuth clients. Accepts true/false, 1/0, " +
+				"t/f, yes/no, on/off; any other value is a startup error",
+			Type:    "bool",
+			Default: "true",
 		},
 		prefab.ConfigKeyInfo{
 			Key: "oauth.issuer",

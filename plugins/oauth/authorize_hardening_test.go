@@ -169,7 +169,7 @@ func TestToken_CodeSingleUseAcrossInstances(t *testing.T) {
 		clients := newMemoryClientStore()
 		instance := func() *OAuthPlugin {
 			return NewBuilder().
-				WithClient(Client{ID: "fp2", Secret: "fp2-secret", Trusted: true, RedirectURIs: []string{testRedirectURI}}).
+				WithClient(Client{ID: "fp2", Secret: "fp2-secret", Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}}).
 				WithIssuer("https://auth.example.com").WithEnforcePKCE(true).
 				WithTokenStore(shared).WithClientStore(clients).Build()
 		}
@@ -367,7 +367,7 @@ func TestRedirectURI_Registration(t *testing.T) {
 				continue
 			}
 			clients := newMemoryClientStore()
-			clients.clients["sloppy"] = &Client{ID: "sloppy", Secret: "s", Trusted: true, RedirectURIs: []string{u}}
+			clients.clients["sloppy"] = &Client{ID: "sloppy", Secret: "s", Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{u}}
 			p := NewBuilder().WithIssuer("https://auth.example.com").WithEnforcePKCE(true).WithClientStore(clients).Build()
 			q := authorizeQuery("sloppy")
 			q.Set("redirect_uri", u)
@@ -397,8 +397,8 @@ func TestAuthorize_RedirectKeepsTheRegisteredURI(t *testing.T) {
 		"http://127.0.0.1:51004/cb",
 	} {
 		p := NewBuilder().
-			WithClient(Client{ID: "fp", Secret: "s", Trusted: true, RedirectURIs: []string{registered}}).
-			WithClient(Client{ID: "tp", Secret: "s", RedirectURIs: []string{registered}}).
+			WithClient(Client{ID: "fp", Secret: "s", Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{registered}}).
+			WithClient(Client{ID: "tp", Secret: "s", Scopes: []string{"read", "write"}, RedirectURIs: []string{registered}}).
 			WithIssuer("https://auth.example.com").WithEnforcePKCE(true).WithConsentSigningKey(testConsentKey).Build()
 
 		wantPrefix := registered

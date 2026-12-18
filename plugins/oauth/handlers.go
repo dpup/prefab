@@ -3,7 +3,9 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/dpup/prefab/errors"
@@ -36,7 +38,21 @@ func (p *OAuthPlugin) tokenHandler() http.Handler {
 		// partial parses still populate r.Form with the values we need, and
 		// gating on err==nil would let a malformed field like `x=%ZZ` skip
 		// the entire auth check.
-		_ = r.ParseForm()
+		if !limitRequestForm(w, r) {
+			return
+		}
+		// One scope parameter at most (RFC 6749 section 3.1): with two, the
+		// copy that is checked and the copy that is granted could differ.
+		if len(r.Form["scope"]) > 1 {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The scope parameter is repeated")
+			return
+		}
+		// Refused by length before anything looks inside it, and before the
+		// client is authenticated. See MaxScopeLength.
+		if len(r.FormValue("scope")) > MaxScopeLength {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_scope", "The scope parameter is too long")
+			return
+		}
 		if r.FormValue("grant_type") == grantTypeRefreshToken {
 			if err := p.authenticateRefreshGrant(r); err != nil {
 				switch {
@@ -47,6 +63,10 @@ func (p *OAuthPlugin) tokenHandler() http.Handler {
 					logger.Error("refresh token refused: token store lookup failed", "error", err)
 					writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
 						"The authorization server could not verify the refresh token")
+				case errors.Is(err, ErrInvalidScope):
+					// Logged with the client and the reason by authenticateRefreshGrant.
+					writeOAuthError(w, http.StatusBadRequest, "invalid_scope",
+						"The requested scope is invalid, or exceeds what the client may be granted")
 				case errors.Is(err, errBlocklistUnavailable):
 					logger.Error("refresh token refused: blocklist check failed", "error", err)
 					writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable",
@@ -75,8 +95,9 @@ var (
 )
 
 // authenticateRefreshGrant verifies that the request is authenticated as the
-// same client that owns the supplied refresh token, and that the grant has
-// not been blocked.
+// same client that owns the supplied refresh token, that the grant has not
+// been blocked, and that the scope of the new token is one the grant and the
+// client both still allow (see refreshScope; failure is ErrInvalidScope).
 //
 // A grant is blocked when the session of its current access token is on the
 // auth plugin's blocklist (see SessionIDForTokenDigest). Without this check
@@ -108,19 +129,75 @@ func (p *OAuthPlugin) authenticateRefreshGrant(r *http.Request) error {
 		return ErrInvalidClient
 	}
 
-	if info.Access == "" {
-		return nil
+	if info.Access != "" {
+		blocked, err := auth.IsBlocked(r.Context(), SessionIDForTokenDigest(info.Access))
+		if err != nil {
+			return errors.Wrap(errBlocklistUnavailable, 0).Append(err.Error())
+		}
+		if blocked {
+			_ = p.tokenStore.store.RemoveByRefresh(r.Context(), key)
+			_ = p.tokenStore.store.RemoveByAccess(r.Context(), info.Access)
+			return errors.Mark(errRefreshGrantBlocked, 0)
+		}
 	}
-	blocked, err := auth.IsBlocked(r.Context(), SessionIDForTokenDigest(info.Access))
+
+	// The scope of the new token is the grant's scope, cut down to what the
+	// client may be granted today and to what the request asks for. It is
+	// written back into the request so that go-oauth2 issues, and stores,
+	// exactly that: left alone, go-oauth2 treats a refresh that names no
+	// scope as "keep the grant's scope", which would carry forward scopes
+	// the client has since lost. An empty result is only possible for a
+	// grant that had no scope to begin with.
+	res, err := p.refreshScope(client, info.Scope, r.FormValue("scope"))
+	p.logRefreshScope(r.Context(), client.ID, res, err)
 	if err != nil {
-		return errors.Wrap(errBlocklistUnavailable, 0).Append(err.Error())
+		return err
 	}
-	if blocked {
-		_ = p.tokenStore.store.RemoveByRefresh(r.Context(), key)
-		_ = p.tokenStore.store.RemoveByAccess(r.Context(), info.Access)
-		return errors.Mark(errRefreshGrantBlocked, 0)
-	}
+	setFormScope(r, res.scope)
 	return nil
+}
+
+// setFormScope replaces the request's scope parameter.
+func setFormScope(r *http.Request, scope string) {
+	for _, form := range []url.Values{r.Form, r.PostForm} {
+		if form == nil {
+			continue
+		}
+		if scope == "" {
+			form.Del("scope")
+		} else {
+			form.Set("scope", scope)
+		}
+	}
+}
+
+// maxRequestFormBytes bounds the body of a request to the token,
+// authorization, revocation and introspection endpoints. Their parameters
+// are a handful of short strings; the limit keeps any one of them from
+// being megabytes, whatever is later done with it.
+const maxRequestFormBytes = 64 << 10
+
+// limitRequestForm caps the request body at maxRequestFormBytes and parses
+// the form. It returns false, having answered 413, when the body is larger.
+// Other parse errors are left to the caller's own checks: a partial parse
+// still populates r.Form, and the handlers validate what they read from it.
+func limitRequestForm(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestFormBytes)
+	}
+	// ParseForm reads a urlencoded body; ParseMultipartForm reads a
+	// multipart one, and is what FormValue would otherwise call later.
+	// Parsing both here, under the limit, means nothing reads more. (They
+	// are checked separately because ParseMultipartForm reports "not
+	// multipart" in place of an error from ParseForm.)
+	var tooLarge *http.MaxBytesError
+	for _, parse := range []func() error{r.ParseForm, func() error { return r.ParseMultipartForm(maxRequestFormBytes) }} {
+		if err := parse(); stderrors.As(err, &tooLarge) {
+			writeOAuthError(w, http.StatusRequestEntityTooLarge, "invalid_request", "The request body is too large")
+			return false
+		}
+	}
+	return true
 }
 
 // writeOAuthError writes a standard OAuth2 error response.
@@ -174,6 +251,10 @@ func (p *OAuthPlugin) metadataHandler() http.Handler {
 			"code_challenge_methods_supported":              pkceMethods,
 		}
 
+		if p.definedScopes != nil {
+			metadata["scopes_supported"] = p.definedScopes
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(metadata); err != nil {
 			http.Error(w, "failed to encode metadata", http.StatusInternalServerError)
@@ -193,6 +274,10 @@ func (p *OAuthPlugin) revokeHandler() http.Handler {
 
 		if r.Method != http.MethodPost {
 			writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "Method not allowed")
+			return
+		}
+
+		if !limitRequestForm(w, r) {
 			return
 		}
 
@@ -287,6 +372,10 @@ func (p *OAuthPlugin) introspectHandler() http.Handler {
 
 		if r.Method != http.MethodPost {
 			writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "Method not allowed")
+			return
+		}
+
+		if !limitRequestForm(w, r) {
 			return
 		}
 

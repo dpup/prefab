@@ -128,9 +128,9 @@ func authorizeTestPlugin(store TokenStore, mod func(*Builder)) *OAuthPlugin {
 			RedirectURIs: []string{testRedirectURI, otherRedirectURI},
 			Scopes:       []string{"read", "write"},
 		}).
-		WithClient(Client{ID: "other", Secret: "other-secret", RedirectURIs: []string{testRedirectURI}}).
-		WithClient(Client{ID: "spa", Public: true, RedirectURIs: []string{testRedirectURI}}).
-		WithClient(Client{ID: "first-party", Secret: "fp-secret", Trusted: true, RedirectURIs: []string{testRedirectURI}}).
+		WithClient(Client{ID: "other", Secret: "other-secret", Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}}).
+		WithClient(Client{ID: "spa", Public: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}}).
+		WithClient(Client{ID: "first-party", Secret: "fp-secret", Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}}).
 		WithIssuer("https://auth.example.com").
 		WithConsentSigningKey(testConsentKey).
 		WithEnforcePKCE(true). // the default once prefab.New has loaded config defaults
@@ -244,13 +244,17 @@ func TestAuthorize_ConsentPageEscapesClientAndRequestData(t *testing.T) {
 	const evil = `"><script>alert(1)</script><img src=x onerror=alert(2)>'&`
 	p := authorizeTestPlugin(nil, nil)
 	require.NoError(t, p.AddClient(Client{
-		ID: "evil", Secret: "s", Name: "</title><script>alert('name')</script>",
+		ID: "evil", Secret: "s", Name: "</title><script>alert('name')</script>", AllowAnyScope: true,
 		RedirectURIs: []string{"https://evil.example/cb?x=\"><script>alert('uri')</script>"},
 	}))
 
 	q := authorizeQuery("evil")
 	q.Set("redirect_uri", "https://evil.example/cb?x=\"><script>alert('uri')</script>")
-	q.Set("scope", evil)
+	// A scope cannot contain a space, a double quote or a backslash; every
+	// other printable character can reach the page through a client that is
+	// allowed any scope.
+	const evilScope = `<script>alert(1)</script><img/src=x/onerror=alert(2)>'&`
+	q.Set("scope", evilScope)
 	q.Set("state", evil)
 	w := authorizeGET(p, `user"><script>alert('user')</script>`, q)
 	assertConsentPage(t, w)
@@ -263,7 +267,7 @@ func TestAuthorize_ConsentPageEscapesClientAndRequestData(t *testing.T) {
 	// Escaping is lossless: the browser submits back exactly what was sent.
 	fields := consentForm(t, w)
 	assert.Equal(t, evil, fields.Get("state"))
-	assert.Equal(t, evil, fields.Get("scope"))
+	assert.Equal(t, evilScope, fields.Get("scope"))
 
 	res := submitConsent(p, `user"><script>alert('user')</script>`, fields, ConsentApprove, w.Result().Cookies())
 	require.Equal(t, http.StatusSeeOther, res.Code, res.Body.String())
@@ -744,7 +748,7 @@ func TestAuthorize_ConsentSigningKey(t *testing.T) {
 	t.Run("without a key nothing is asked and nothing is issued", func(t *testing.T) {
 		store := newRecordingStore()
 		p := NewBuilder().
-			WithClient(Client{ID: "web", Secret: "web-secret", RedirectURIs: []string{testRedirectURI}}).
+			WithClient(Client{ID: "web", Secret: "web-secret", Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}}).
 			WithIssuer("https://auth.example.com").WithEnforcePKCE(true).WithTokenStore(store).
 			Build() // Init, which resolves the key, has not run.
 		w := authorizeGET(p, "user-1", authorizeQuery("web"))
@@ -934,7 +938,7 @@ func TestAuthorize_UserAuthorizationHandler(t *testing.T) {
 func TestAuthorize_NeverRedirectsToUnregisteredURI(t *testing.T) {
 	p := authorizeTestPlugin(nil, nil)
 	require.NoError(t, p.AddClient(Client{
-		ID: "query-client", Secret: "s", RedirectURIs: []string{"https://app.example.com/cb?tenant=1"},
+		ID: "query-client", Secret: "s", Scopes: []string{"read"}, RedirectURIs: []string{"https://app.example.com/cb?tenant=1"},
 	}))
 
 	cases := map[string]url.Values{
@@ -1085,7 +1089,7 @@ func TestAuthorize_PKCE(t *testing.T) {
 	// the consent round trip.
 	withPublicTrusted := func(enforce *bool) *OAuthPlugin {
 		return authorizeTestPlugin(nil, func(b *Builder) {
-			b.WithClient(Client{ID: "spa-fp", Public: true, Trusted: true, RedirectURIs: []string{testRedirectURI}})
+			b.WithClient(Client{ID: "spa-fp", Public: true, Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}})
 			if enforce != nil {
 				b.WithEnforcePKCE(*enforce)
 			}
@@ -1186,10 +1190,10 @@ func TestToken_CodeIsBoundAndSingleUse(t *testing.T) {
 	newPlugin := func(store TokenStore) *OAuthPlugin {
 		return authorizeTestPlugin(store, func(b *Builder) {
 			b.WithClient(Client{
-				ID: "fp2", Secret: "fp2-secret", Trusted: true,
+				ID: "fp2", Secret: "fp2-secret", Trusted: true, Scopes: []string{"read"},
 				RedirectURIs: []string{testRedirectURI, otherRedirectURI},
 			})
-			b.WithClient(Client{ID: "spa-fp", Public: true, Trusted: true, RedirectURIs: []string{testRedirectURI}})
+			b.WithClient(Client{ID: "spa-fp", Public: true, Trusted: true, Scopes: []string{"read", "write"}, RedirectURIs: []string{testRedirectURI}})
 		})
 	}
 	redeem := func(p *OAuthPlugin, clientID, secret string, form url.Values) (*httptest.ResponseRecorder, map[string]any) {

@@ -99,9 +99,18 @@ func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
 		WithClient(oauth.Client{ID: "third", Secret: "third-secret", Name: "Third Party",
 			RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read", "write", "admin"}}).
 		WithClient(oauth.Client{ID: "first-spa", Public: true, Trusted: true, Name: "Our SPA",
+			RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read", "write", "admin"}}).
+		WithClient(oauth.Client{ID: "bare", Secret: "bare-secret", Name: "Registered Without Scopes",
 			RedirectURIs: []string{e2eRedirect}}).
 		WithIssuer(s.base)
 	s.plugin = b.Build()
+
+	// An endpoint whose authorization boundary is an OAuth scope.
+	adminOnly := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := oauth.RequireScope(r.Context(), "admin"); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+		}
+	})
 
 	blockToken := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info, err := s.plugin.GetTokenStore().GetByAccess(r.Context(), oauth.TokenDigest(r.FormValue("token")))
@@ -120,6 +129,7 @@ func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
 		prefab.WithPlugin(fakeauth.Plugin()),
 		prefab.WithPlugin(s.plugin),
 		prefab.WithHTTPHandler("/admin/block-token", blockToken),
+		prefab.WithHTTPHandler("/scoped/admin", adminOnly),
 	}, opts...)...)
 	go func() { _ = srv.Start() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
@@ -395,7 +405,7 @@ func TestE2E_AuthorizeRefusesTokenHolders(t *testing.T) {
 	for name, hdr := range carriers {
 		t.Run("minting through a trusted client/"+name, func(t *testing.T) {
 			resp, body := s.do(t, e2eClient(t), http.MethodGet,
-				"/oauth/authorize?"+e2eAuthorizeQuery("first-spa", "anything").Encode(), nil, hdr)
+				"/oauth/authorize?"+e2eAuthorizeQuery("first-spa", "admin").Encode(), nil, hdr)
 			requireRefused(t, resp, body)
 		})
 	}
@@ -440,7 +450,7 @@ func TestE2E_AuthorizeRefusesTokenHolders(t *testing.T) {
 	// Control: the same requests from a signed-in browser work.
 	t.Run("a browser session is still accepted", func(t *testing.T) {
 		browser := s.browser(t)
-		code := s.authorizeInBrowser(t, browser, "first-spa", "anything")
+		code := s.authorizeInBrowser(t, browser, "first-spa", "admin")
 		status, tok := s.exchange(t, "first-spa", "", code)
 		require.Equal(t, http.StatusOK, status, "%v", tok)
 	})
@@ -486,7 +496,7 @@ func TestE2E_ConsentKeyFollowsWithCSRFSigningKey(t *testing.T) {
 // the grant outlives that session's logout, and /oauth/revoke ends it.
 func TestE2E_SessionCookieIsABearerCredential(t *testing.T) {
 	s := startE2E(t)
-	authorize := "/oauth/authorize?" + e2eAuthorizeQuery("first-spa", "anything").Encode()
+	authorize := "/oauth/authorize?" + e2eAuthorizeQuery("first-spa", "read").Encode()
 	codeIn := func(resp *http.Response) string {
 		loc, err := url.Parse(resp.Header.Get("Location"))
 		require.NoError(t, err)
@@ -573,4 +583,64 @@ func TestE2E_SessionCookieIsABearerCredential(t *testing.T) {
 		url.Values{"token": {scriptAccess}, "client_id": {"first-spa"}}, nil)
 	require.Equal(t, http.StatusOK, resp.StatusCode, body)
 	assert.NotEqual(t, http.StatusOK, s.whoami(t, scriptAccess))
+}
+
+// A client registered without Scopes must not be able to obtain a scope that
+// an endpoint treats as its authorization boundary, by any grant.
+func TestE2E_ClientWithoutScopesGetsNoScopes(t *testing.T) {
+	s := startE2E(t)
+	clientCredentials := func(clientID, scope string) (int, map[string]any) {
+		form := url.Values{"grant_type": {"client_credentials"}, "client_id": {clientID}, "client_secret": {clientID + "-secret"}}
+		if scope != "" {
+			form.Set("scope", scope)
+		}
+		return s.token(t, form)
+	}
+	adminStatus := func(access string) int {
+		resp, _ := s.do(t, e2eClient(t), http.MethodGet, "/scoped/admin", nil, map[string]string{"Authorization": "Bearer " + access})
+		return resp.StatusCode
+	}
+
+	t.Run("client credentials", func(t *testing.T) {
+		status, body := clientCredentials("bare", "admin")
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Equal(t, "invalid_scope", body["error"])
+		assert.NotContains(t, body, "access_token")
+
+		status, body = clientCredentials("bare", "")
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		assert.NotContains(t, body, "scope")
+		access, _ := body["access_token"].(string)
+		assert.Equal(t, http.StatusForbidden, adminStatus(access), "a token with no scopes must not pass RequireScope")
+	})
+
+	t.Run("authorization code", func(t *testing.T) {
+		browser := s.browser(t)
+		resp, body := s.do(t, browser, http.MethodGet, "/oauth/authorize?"+e2eAuthorizeQuery("bare", "admin").Encode(), nil, nil)
+		assert.NotContains(t, resp.Header.Get("Location"), "code=", body)
+		assert.Nil(t, e2eConsentForm(body), "no consent page is offered for a scope that cannot be granted")
+		assert.Contains(t, resp.Header.Get("Location"), "error=invalid_scope")
+	})
+
+	t.Run("control: a client that lists the scope gets it, and only what it lists", func(t *testing.T) {
+		status, body := clientCredentials("third", "admin")
+		require.Equal(t, http.StatusOK, status, "%v", body)
+		assert.Equal(t, "admin", body["scope"])
+		access, _ := body["access_token"].(string)
+		assert.Equal(t, http.StatusOK, adminStatus(access))
+
+		status, body = clientCredentials("third", "admin superuser")
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Equal(t, "invalid_scope", body["error"])
+	})
+
+	t.Run("refresh cannot add a scope the client is allowed but the user did not grant", func(t *testing.T) {
+		access, refresh := s.grant(t) // scope=read
+		assert.Equal(t, http.StatusForbidden, adminStatus(access))
+		status, body := s.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh},
+			"scope": {"read admin"}, "client_id": {"third"}, "client_secret": {"third-secret"}})
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Equal(t, "invalid_scope", body["error"])
+		assert.NotContains(t, body, "access_token")
+	})
 }

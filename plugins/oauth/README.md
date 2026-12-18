@@ -37,7 +37,8 @@ Before going to production, make sure you've done the following:
 
 - [ ] **Set `oauth.issuer`** to your public HTTPS origin (e.g., `https://api.example.com`): scheme, host and optional port, no path. It falls back to the server's `address`, never to request headers, and startup fails if neither is such a URL (see [Issuer](#issuer)).
 - [ ] **Register every redirect URI exactly** — no wildcards, and clients must send `redirect_uri` on every authorization request. URIs that are relative, contain spaces or control characters, carry a fragment, or use the `javascript:`, `data:`, `vbscript:` or `file:` scheme are rejected at registration (`WithClient` will panic).
-- [ ] **Keep `oauth.enforcePkce` enabled** (the default). It requires public clients to use `S256` PKCE and rejects the `plain` method (which provides no protection). Only disable it if you have a specific reason and understand the authorization-code interception risk.
+- [ ] **Keep `oauth.enforcePkce` enabled** (the default). It requires public clients to use `S256` PKCE and rejects the `plain` method (which provides no protection). Only disable it if you have a specific reason and understand the authorization-code interception risk. The value may be `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no` or `on`/`off` (any case); only one that says off turns it off. Anything else, including an empty value, stops the server at startup.
+- [ ] **List each client's `Scopes`.** A client is granted only the scopes it lists, and a client with no `Scopes` is granted none (see [Scopes](#scopes)). Avoid `AllowAnyScope`. Consider `WithDefinedScopes` so a misspelt scope fails at startup.
 - [ ] **Use a persistent `TokenStore`** (see [Storage](#storage)). The default in-memory store loses all tokens on restart and doesn't scale past a single instance.
 - [ ] **Mark only your own clients `Trusted`.** Every other client gets a consent prompt on each authorization request (see [Consent](#consent)). Never set `Trusted` from user input or for a client a third party registered.
 - [ ] **Share the consent signing key across instances**: set `server.csrfSigningKey` / `prefab.WithCSRFSigningKey`, or a dedicated `oauth.consentSigningKey` / `WithConsentSigningKey`, otherwise an approval rendered by one instance is rejected by another.
@@ -133,7 +134,7 @@ curl -X POST http://localhost:8000/oauth/token \
   -d "client_secret=secret-key"
 ```
 
-The refreshed token's scope is capped at the original grant's scope — clients cannot escalate scope via refresh. Omitting `scope` retains the original scope; passing a subset is allowed.
+The refreshed token's scope is capped at the original grant's scope — clients cannot escalate scope via refresh. Omitting `scope` retains the grant's scope; passing a subset is allowed, and the grant keeps that narrower scope from then on. A scope the client may no longer be granted is dropped from the grant at the next refresh: see [Scopes](#scopes) for what happens when a client's `Scopes` are reduced.
 
 Refresh tokens rotate on use (the old refresh token is invalidated and a new one is issued). A `refresh_token` in the response replaces any previous one; revoking either the access or refresh token invalidates both.
 
@@ -149,6 +150,7 @@ oauth.NewBuilder().
     WithAuthCodeExpiry(10 * time.Minute).           // Default: 10 minutes
     WithIssuer("https://api.example.com").          // Public base URL; see "Issuer"
     WithEnforcePKCE(true).                          // Require PKCE for public clients
+    WithDefinedScopes("read", "write").             // Optional: the only scopes the server issues
     WithClientStore(customStore).                   // Custom client storage
     WithTokenStore(customStore).                    // Custom token storage
     WithLegacyRawTokenLookup(false).                // Migration aid, see "Tokens at rest"
@@ -162,7 +164,7 @@ oauth.NewBuilder().
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `oauth.enforcePkce` | bool | `true` | Require PKCE (`S256`) for public clients |
+| `oauth.enforcePkce` | bool | `true` | Require PKCE (`S256`) for public clients. Accepts `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no`, `on`/`off` in any case. A missing key enforces; any other value is a startup error naming the key (only a logged warning when `WithEnforcePKCE` is used, which always wins) |
 | `oauth.issuer` | string | `address` config | Public origin of the OAuth server: the issuer and the prefix of every metadata endpoint URL. Must be `http(s)://host[:port]` with no path |
 | `oauth.consentSigningKey` | string | derived from the server's CSRF signing key | Key that authenticates consent forms. Share it between instances. See [Consent](#consent) |
 | `oauth.legacyRawTokenLookup` | bool | `false` | Migration aid: also look up codes and tokens by raw value, for token stores written before v0.7.0. See [Tokens at rest](#tokens-at-rest) |
@@ -175,6 +177,7 @@ oauth.NewBuilder().
 - Confidential clients (`Public: false`) must have a non-empty `Secret`.
 - Public clients (`Public: true`) must not have a `Secret`.
 - `Trusted` defaults to `false`, which means the user is asked for consent. See [Consent](#consent).
+- Each `Scopes` entry must be one scope name: printable ASCII with no space, `"` or `\`. `Scopes: []string{"read write"}` is rejected; write `[]string{"read", "write"}`. A client must not set both `Scopes` and `AllowAnyScope`. With `WithDefinedScopes`, `Build` panics if a client lists a scope outside the defined set. See [Scopes](#scopes).
 - Each `RedirectURIs` entry must be an absolute URI with a scheme. It must not contain spaces or control characters, must not have a fragment (`#`), must not use the `javascript:`, `data:`, `vbscript:` or `file:` scheme, and must not already carry one of the query parameters the authorization response sets (`code`, `state`, `error`, `error_description`, `error_uri`, `iss`). Custom application schemes (`myapp://callback`, `com.example.app:/oauth`) and `http://` URIs, including loopback addresses for native apps, are accepted. `Client.Validate` enforces this; `WithClient` panics on a violation, and a URI that would fail it is not redirected to even if a `ClientStore` returns it.
 - The authorization response is appended to the registered URI as text: an existing query is kept byte for byte, in order, and `code`/`state` (or `error`/…) are added after it.
 
@@ -206,6 +209,7 @@ err = oauthPlugin.AddClient(oauth.Client{
     ID:           "partner-app",
     Secret:       stored, // "sha256:" + base64url(SHA-256(secret))
     RedirectURIs: []string{"https://partner.example.com/callback"},
+    Scopes:       []string{"read"},
 })
 ```
 
@@ -236,6 +240,67 @@ Public clients:
 - Cannot authenticate with a client secret
 - Should use PKCE when `oauth.enforcePkce` is enabled
 - Tokens are still secure when PKCE is used correctly
+
+## Scopes
+
+A client is granted a scope only if the scope is in its `Scopes` list. The rule is the same for every grant type, and a request either succeeds with exactly the scope it asked for or fails with `invalid_scope`; nothing is dropped or added silently.
+
+| Client registration | `scope` requested | Result |
+|---|---|---|
+| `Scopes: []string{"read", "write"}` | `read` | token with `read` |
+| | `read admin` | `invalid_scope` (not a token with `read`) |
+| | none | token with no scopes |
+| no `Scopes` | any | `invalid_scope` |
+| | none | token with no scopes |
+| `AllowAnyScope: true` | any well-formed scope | token with that scope |
+
+**An empty `Scopes` list means "no scopes", not "any scope".** (Before v0.7.0 it meant any scope.) A token with no scopes still authenticates its client or user; it fails every `RequireScope`, `RequireAnyScope` and `HasScope` check.
+
+`AllowAnyScope` is the explicit opt-in to the old behaviour:
+
+```go
+oauth.Client{
+    ID:            "internal-tooling",
+    Secret:        stored,
+    AllowAnyScope: true, // may be granted any scope it asks for
+}
+```
+
+Such a client can obtain every scope your application checks, including scopes you add later, so prefer listing `Scopes`. When upgrading from 0.6.x, give every client that has no `Scopes` either its list or `AllowAnyScope` **before** deploying: until it has one, refreshes of its existing grants that carry scopes are refused with `invalid_scope`, and many client libraries discard a refresh token on any 400. The plugin logs a warning at startup for each `WithClient` client that sets it. The zero value is the safe one: a `ClientStore` that does not persist the field returns clients limited to their `Scopes`. Never set it from user input. Setting both `Scopes` and `AllowAnyScope` is rejected by `Client.Validate`; if a `ClientStore` returns both, `Scopes` wins.
+
+### Scope syntax
+
+The `scope` parameter follows RFC 6749 §3.3:
+
+- Scopes are separated by the space character only. Leading, trailing and repeated spaces are ignored, and a scope named twice is granted once. The token response, introspection and the stored grant all carry the normalised form (`"read  read write"` becomes `"read write"`).
+- A scope name is printable ASCII without space, `"` or `\`. A request containing anything else (a tab, a newline, a non-breaking space, any non-ASCII character) fails with `invalid_scope`; those characters are never treated as separators.
+- A comma is an ordinary character: `read,write` is one scope with that name, so it fails unless the client lists exactly that.
+- Scopes are case-sensitive and matched exactly. `Read` is not `read`, and there are no wildcards or prefixes: `*` and `read:all` are just names.
+- A token request with more than one `scope` parameter is refused with `invalid_request`.
+- The `scope` parameter may be at most 1,000 bytes long (`oauth.MaxScopeLength`) and name at most 50 distinct scopes (`oauth.MaxScopeItems`). Beyond either the request fails with `invalid_scope`. The length is checked before the value is parsed and before the client or user is known, and it applies to every client, `AllowAnyScope` included. The limits are fixed; a client's `Scopes` list may be longer than 50, but one request cannot name more than 50 of them.
+- Request bodies sent to `/oauth/token`, `/oauth/authorize`, `/oauth/revoke` and `/oauth/introspect` are limited to 64 KB; a larger one gets `413` with `invalid_request`.
+- These rules are for requests. The scope of a grant that is already stored is read leniently when it is refreshed (any whitespace separates, and an item that is not a valid scope name is dropped), so grants written by 0.6.x, which stored the parameter as it arrived, can still be refreshed. The refreshed grant is stored in the normal form.
+
+### Defining the server's scopes
+
+By default the plugin has no list of valid scopes; each client's `Scopes` is the only limit. `WithDefinedScopes` declares the full set:
+
+```go
+oauth.NewBuilder().
+    WithDefinedScopes("read", "write", "admin").
+    WithClient(oauth.Client{ID: "app", Secret: stored, Scopes: []string{"read", "amdin"}}). // Build panics: "amdin" is not defined
+    Build()
+```
+
+- A scope outside the set is never granted, to any client. For an `AllowAnyScope` client, "any" then means any defined scope.
+- `Build` panics if a `WithClient` client lists an undefined scope, which catches a misspelt scope at startup. Clients in a `ClientStore` are not checked when they are registered; their undefined scopes are refused when requested.
+- The set is advertised as `scopes_supported` in the server metadata.
+
+### Each grant type
+
+- **Authorization code.** The scope is validated before the user is asked. The consent page lists exactly the scopes that will be granted, the approval is bound to that scope, and the scope is validated again when the form is submitted. The token issued for the code carries that scope.
+- **Client credentials.** The requested scope is validated against the client's `Scopes`.
+- **Refresh.** What a refresh can carry is the grant's scope cut down to what the client may be granted *now*. The new access and refresh token get exactly that, or the requested scope when the request names one. So if you remove a scope from a client (or from `WithDefinedScopes`), the client's next refresh succeeds without it: the grant is downscoped, not refused, and the response's `scope` says what is left. The downscoped scope is what the new grant stores, so giving the scope back to the client later does **not** return it to existing grants; the user has to authorize again. A refresh is refused with `invalid_scope` only when the request names a scope outside that intersection (a scope the grant never had, or one the client has lost), when the requested scope is malformed or over the limits, or when the grant had scopes and none of them can be granted any more; a token with no scope is never issued in place of one that had some. In particular, a client registered with no `Scopes` and without `AllowAnyScope` cannot refresh a grant that has scopes. A refused refresh leaves the grant as it was. Each refusal and each downscoping is logged with `client_id` and the reason: as a warning the first time it happens for a client in a process, at info level after that. Access tokens already issued keep their scopes until they expire (one hour by default): to cut a scope off immediately, revoke the tokens or block their sessions (see [Token Management](#token-management)). An authorization code issued before the change (valid for ten minutes) is redeemed with the scope the user approved.
 
 ## Consent
 
@@ -407,7 +472,9 @@ oauth.HasAllScopes(ctx, "read", "write") // Check all scopes present
 oauth.IsOAuthRequest(ctx)                // Check if OAuth token was used
 ```
 
-Scopes are space-separated strings, per RFC 6749 §3.3.
+Each argument is one scope name, matched exactly and case-sensitively: `HasScope(ctx, "read write")` is false for a token holding `read` and `write` (use `HasAllScopes`). All of these fail closed on an empty or missing scope set: a request with no OAuth token, or a token with no scopes, has no scope; an empty scope name never matches; and `HasAnyScope(ctx)`, `HasAllScopes(ctx)` and `RequireAnyScope(ctx)` called with no scopes are false (or an error), so a required-scope list that turns out to be empty denies rather than allows.
+
+Scopes are space-separated strings, per RFC 6749 §3.3. See [Scopes](#scopes) for how requests are validated.
 
 ## Token Management
 
@@ -511,7 +578,7 @@ OAuth errors are returned as JSON following RFC 6749 §5.2:
 | `invalid_request` | Malformed request, missing required parameter, unsupported grant type |
 | `invalid_client` | Unknown client, wrong secret, public client misconfigured with a secret |
 | `invalid_grant` | Bad/expired authorization code, invalid refresh token, PKCE verifier mismatch |
-| `invalid_scope` | Requested scope not permitted for the client; refresh tried to escalate scope |
+| `invalid_scope` | Requested scope is malformed, not in the client's `Scopes` (always, for a client with none), or not a defined scope; longer than 1,000 bytes or more than 50 scopes; refresh named a scope outside the grant or one the client is no longer allowed, or none of the grant's scopes can be granted to the client any more |
 | `access_denied` | User denied consent, or is not signed in |
 | `unauthorized_client` | Client not allowed to use this grant type |
 
@@ -669,7 +736,7 @@ Then visit http://localhost:8000 to test the OAuth flows.
 - **PKCE**: Enable `oauth.enforcePkce` for public clients. Only the S256 method is accepted when enforcement is on.
 - **Redirect URIs**: Whitelist exact URIs, never use wildcards. Relative URLs, spaces and control characters, fragments and the `javascript:`, `data:`, `vbscript:` and `file:` schemes are rejected at registration.
 - **HTTPS**: Use HTTPS in production for all OAuth endpoints. Set `oauth.issuer` to a stable https URL. The issuer and metadata URLs come from configuration only; `Host` and `X-Forwarded-*` headers are ignored.
-- **Scopes**: Grant minimum necessary scopes for each client. Scope allowlists are enforced on all grant types; refresh tokens cannot escalate scope beyond the original grant.
+- **Scopes**: Grant minimum necessary scopes for each client. Scope allowlists are enforced on all grant types, and a client with no `Scopes` is granted none; refresh tokens cannot escalate scope beyond the original grant, and a scope removed from a client is dropped from its grants at their next refresh. Avoid `AllowAnyScope`.
 - **Consent**: Untrusted clients always get a consent prompt, protected against CSRF, replay and clickjacking. Mark a client `Trusted` only if you operate it, and never from user input.
 - **Session cookie only**: `/oauth/authorize` refuses requests that carry an `Authorization` header or a delegated identity, so the holder of an access token or API key cannot authorize on the user's behalf. Whoever holds the user's session cookie can, like the user's browser, and grants made that way outlive the session until revoked.
 - **Token expiry**: Use short-lived access tokens and longer refresh tokens. Revoking either side of a grant invalidates both.
