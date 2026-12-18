@@ -14,12 +14,19 @@ may change between minor versions).
 ### Added
 
 - The negotiated TLS version and key exchange group are reported for connections prefab terminates, so a deployment can check whether clients get a hybrid post-quantum key exchange. The gRPC request log carries `tls.version` and `tls.group` (unary and streaming calls, direct or through the Gateway or SSE), and `prefab.TLSInfoFromContext` returns the same values as a `prefab.TLSInfo` in gRPC and HTTP handlers. No log line is added, and a server without TLS reports nothing. See [Checking the negotiated key exchange](docs/security.md#checking-the-negotiated-key-exchange).
+- Signing key rotation for identity tokens. The new config key `auth.signingKeys` (a list in a config file, comma-separated in `PF__AUTH__SIGNING_KEYS`) and `auth.WithSigningKeys` take several keys: the first key signs and every key verifies. Every entry is validated like a single key; an empty list, an empty entry, a key listed twice, more than `prefab.MaxSigningKeys` (8) keys, or both `auth.signingKey` and `auth.signingKeys` set, stop the server from starting. `auth.signingKey` / `PF__AUTH__SIGNING_KEY` is still exactly one key: a comma in it is part of the key.
+- A startup warning when a single signing key looks like a comma-separated list of keys, naming the plural config key and variable.
+- Identity tokens carry a `kid` header derived from the signing key. A `kid` that names a configured key is verified against that key only; a token without one (issued by 0.7.0 or earlier), or with a `kid` prefab did not derive, is tried against each configured key. 0.7.0 accepts the new tokens with the same key.
+- `auth.TokenSigner` and `auth.WithTokenSigner`: identity tokens are signed and verified through an interface, with HS256 as the default implementation. Prefab validates expiry, issuer, audience, token type, `sub`, `jti`, `auth_time`, delegation claims and revocation after the signer returns, whatever the implementation.
+- `prefab.ConfigSigningKeys`, `prefab.ResolveSigningKeys`, `prefab.ValidateSigningKeys`, `prefab.MaxSigningKeys` and `SigningKeySpec.SigningKeysConfigKey`, for plugins whose own signing key should be rotatable.
 
 ### Changed
 
 - The request header and gRPC metadata key `prefab-gateway-tls` is reserved for the Gateway's loopback connection. It is removed from incoming requests, and a `Grpc-Metadata-Prefab-Gateway-Tls` entry in `server.incomingHeaders` / `WithIncomingHeaders` is a startup error.
 - **Breaking:** TLS 1.3 is the default minimum version for TLS that prefab terminates (`server.tls.minVersion` now defaults to `"1.3"`). Clients that can only speak TLS 1.2 fail the handshake with a `protocol_version` alert. To keep accepting them, set `server.tls.minVersion: "1.2"` or `prefab.WithTLSMinVersion(tls.VersionTLS12)`; the server then logs a warning at startup. Servers without TLS are not affected, including behind a proxy that forwards plain HTTP; behind a proxy that re-encrypts to prefab, the minimum applies to the proxy's backend connection.
 - The Gateway's loopback connection to the gRPC server always requires TLS 1.3, whatever minimum is configured for clients.
+- `AuthPlugin.UsesSigningKey` reports true for any key in the signing key list, not only the first.
+- A YAML list or map under a signing key's singular config key (`auth.signingKey`) is a startup error that names the list key (`auth.signingKeys`). 0.7.0 started with such a value, using its text form (`[a b]`) as the key.
 
 ### Documentation
 

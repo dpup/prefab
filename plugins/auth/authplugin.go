@@ -2,8 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"log"
 	"strings"
 	"sync"
@@ -11,6 +9,7 @@ import (
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
+	"github.com/dpup/prefab/internal/keyring"
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/storage"
 	"google.golang.org/grpc/codes"
@@ -34,7 +33,41 @@ type AuthOption func(*AuthPlugin)
 // Config key: `auth.signingKey`.
 func WithSigningKey(signingKey string) AuthOption {
 	return func(p *AuthPlugin) {
-		p.jwtSigningKey = []byte(signingKey)
+		p.jwtSigningKeys = [][]byte{[]byte(signingKey)}
+		p.jwtSigningKeySet = true
+	}
+}
+
+// WithSigningKeys sets the keys identity tokens are signed and verified with,
+// so that the signing key can be rotated without signing every user out. The
+// first key signs new tokens; a token signed with any of the keys is accepted.
+// WithSigningKeys(key) is the same as WithSigningKey(key).
+//
+// To rotate: add the new key after the current one and deploy that to every
+// instance; then move the new key to the front and deploy; then, once the
+// tokens signed with the old key have expired (`auth.expiration`), remove the
+// old key. The first step matters when there is more than one instance: an
+// instance must be able to verify the new key before any instance signs with
+// it. See docs/security.md.
+//
+// Every key must pass prefab.ValidateSigningKey, the list must not be empty
+// or hold more than prefab.MaxSigningKeys keys, and no key may be listed
+// twice: the server refuses to start otherwise. Like WithSigningKey this
+// overrides the configuration.
+//
+// Tokens name the key that signed them in a `kid` header, which is derived
+// from the key. A token whose `kid` is the ID of a configured key is checked
+// against that key only; a token without a `kid` (issued by v0.7.0 or
+// earlier), or with one prefab did not derive, against each key in turn.
+//
+// Config key: `auth.signingKeys` (PF__AUTH__SIGNING_KEYS, comma-separated in
+// the environment). `auth.signingKey` is always a single key.
+func WithSigningKeys(signingKeys ...string) AuthOption {
+	return func(p *AuthPlugin) {
+		p.jwtSigningKeys = make([][]byte, len(signingKeys))
+		for i, key := range signingKeys {
+			p.jwtSigningKeys[i] = []byte(key)
+		}
 		p.jwtSigningKeySet = true
 	}
 }
@@ -164,7 +197,7 @@ func Plugin(opts ...AuthOption) *AuthPlugin {
 	ap := &AuthPlugin{
 		authService: &impl{},
 		// The signing key, token lifetime and audience are not read here: Init
-		// resolves each from its option or from config, see resolveSigningKey,
+		// resolves each from its option or from config, see resolveSigningKeys,
 		// resolveExpiration and resolveAudience.
 		identityExtractors: []IdentityExtractor{
 			identityFromAuthHeader,
@@ -198,22 +231,29 @@ func Plugin(opts ...AuthOption) *AuthPlugin {
 type AuthPlugin struct {
 	authService *impl
 
-	// The key passed to WithSigningKey, if any. It takes precedence over
-	// `auth.signingKey`.
-	jwtSigningKey    []byte
+	// The keys passed to WithSigningKey or WithSigningKeys, if any. They take
+	// precedence over `auth.signingKey`.
+	jwtSigningKeys   [][]byte
 	jwtSigningKeySet bool
+	// The signer passed to WithTokenSigner, if any. It replaces the HS256
+	// keys altogether.
+	tokenSigner      TokenSigner
+	tokenSignerSet   bool
 	jwtExpiration    time.Duration
 	jwtExpirationSet bool
 	// The audience passed to WithAudience, if any. It takes precedence over
 	// `auth.audience`.
 	audience    string
 	audienceSet bool
-	// The key that tokens are signed with, set by Init once the option or
-	// config value has been validated (or replaced by an ephemeral key). The
+	// What tokens are signed and verified with, set by Init once the option or
+	// config value has been validated (or replaced by an ephemeral key):
+	// resolvedSigner, and for the default HS256 signer its keys, of which the
+	// first signs. resolvedSigningKeys is nil with WithTokenSigner. The
 	// resolved lifetime and audience are guarded by the same mutex.
-	signingKeyMu       sync.RWMutex
-	resolvedSigningKey []byte
-	resolvedAudience   string
+	signingKeyMu        sync.RWMutex
+	resolvedSigner      TokenSigner
+	resolvedSigningKeys *keyring.Ring
+	resolvedAudience    string
 
 	blocklist Blocklist
 	// The blocklist that requests use, set by Init. Guarded by signingKeyMu,
@@ -258,7 +298,7 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	// Fail closed on a missing or weak signing key. Nothing is signed or
 	// verified until this has succeeded: the key only reaches request contexts
 	// through injectSigningKey, which reads the resolved value.
-	key, err := ap.resolveSigningKey(ctx)
+	signer, ring, err := ap.resolveTokenSigner(ctx)
 	if err != nil {
 		return err
 	}
@@ -280,7 +320,8 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	}
 
 	ap.signingKeyMu.Lock()
-	ap.resolvedSigningKey = key
+	ap.resolvedSigner = signer
+	ap.resolvedSigningKeys = ring
 	ap.jwtExpiration = expiration
 	ap.resolvedAudience = audience
 	ap.signingKeyMu.Unlock()
@@ -306,22 +347,58 @@ func (ap *AuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	return nil
 }
 
-// resolveSigningKey returns the key identity tokens are signed with: the one
-// passed to WithSigningKey, or else `auth.signingKey`.
+// resolveTokenSigner returns what identity tokens are signed and verified
+// with: the signer passed to WithTokenSigner, or else the default HS256
+// signer over the configured keys, which are returned as well.
+func (ap *AuthPlugin) resolveTokenSigner(ctx context.Context) (TokenSigner, *keyring.Ring, error) {
+	if ap.tokenSignerSet {
+		if isNilTokenSigner(ap.tokenSigner) {
+			return nil, nil, errors.NewC("auth: auth.WithTokenSigner was called with a nil signer", codes.FailedPrecondition)
+		}
+		if ap.jwtSigningKeySet {
+			return nil, nil, errors.NewC("auth: auth.WithTokenSigner cannot be combined with auth.WithSigningKey or "+
+				"auth.WithSigningKeys: the token signer replaces the HS256 signing keys. Remove one of them",
+				codes.FailedPrecondition)
+		}
+		for _, key := range []string{signingKeySpec.ConfigKey, signingKeySpec.SigningKeysConfigKey()} {
+			if prefab.ConfigExists(key) {
+				logging.Warn(logging.EnsureLogger(ctx), "auth: "+key+" is set but not used, because identity tokens "+
+					"are signed and verified by the signer passed to auth.WithTokenSigner")
+			}
+		}
+		return ap.tokenSigner, nil, nil
+	}
+	keys, err := ap.resolveSigningKeys(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	signer, err := newHS256TokenSigner(keys...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return signer, signer.ring, nil
+}
+
+// resolveSigningKeys returns the keys identity tokens are signed and verified
+// with: those passed to WithSigningKey or WithSigningKeys, or else
+// `auth.signingKey` (or its list form `auth.signingKeys`). The first signs.
 //
 // The config is read here, during Init, and not in Plugin. The ephemeral
 // opt-in is also read during Init, and an application may load its config
 // after constructing the plugin (prefab.LoadConfigFile, LoadConfigDefaults).
 // Reading the key earlier than the opt-in would let such an application start
 // on a random key while a real one sat in its config file.
-func (ap *AuthPlugin) resolveSigningKey(ctx context.Context) ([]byte, error) {
-	key, isSet := ap.jwtSigningKey, ap.jwtSigningKeySet
+func (ap *AuthPlugin) resolveSigningKeys(ctx context.Context) ([][]byte, error) {
+	keys, isSet := ap.jwtSigningKeys, ap.jwtSigningKeySet
 	if !isSet {
-		// ConfigExists is true for a key that is present but empty, which is an
-		// error rather than "not configured".
-		key, isSet = []byte(prefab.ConfigString("auth.signingKey")), prefab.ConfigExists("auth.signingKey")
+		// A key that is present but empty counts as set, which is an error
+		// rather than "not configured".
+		var err error
+		if keys, isSet, err = prefab.ConfigSigningKeys(signingKeySpec); err != nil {
+			return nil, err
+		}
 	}
-	return prefab.ResolveSigningKey(ctx, signingKeySpec, key, isSet)
+	return prefab.ResolveSigningKeys(ctx, signingKeySpec, keys, isSet)
 }
 
 // initBlocklist decides which blocklist revokes tokens. There always is one:
@@ -453,10 +530,12 @@ func (ap *AuthPlugin) ServerOptions() []prefab.ServerOption {
 	}
 }
 
-// UsesSigningKey reports whether key signs the same tokens as the key
-// identity tokens are signed with. It lets a plugin that signs its own tokens
-// refuse to share the identity token key, without the key itself being handed
-// out. It reports false before the auth plugin has been initialized.
+// UsesSigningKey reports whether key signs the same tokens as one of the keys
+// identity tokens are signed or verified with (every key of a list, not only
+// the first). It lets a plugin that signs its own tokens refuse to share an
+// identity token key, without the keys themselves being handed out. It
+// reports false before the auth plugin has been initialized, and always with
+// WithTokenSigner, which has no HS256 keys.
 //
 // The comparison is on what HMAC-SHA256 does with a key, not on the bytes:
 // HMAC pads a key shorter than its block size with zero bytes and replaces a
@@ -466,26 +545,10 @@ func (ap *AuthPlugin) ServerOptions() []prefab.ServerOption {
 func (ap *AuthPlugin) UsesSigningKey(key []byte) bool {
 	ap.signingKeyMu.RLock()
 	defer ap.signingKeyMu.RUnlock()
-	if len(ap.resolvedSigningKey) == 0 || len(key) == 0 {
+	if ap.resolvedSigningKeys == nil || len(key) == 0 {
 		return false
 	}
-	a, b := hmacSHA256Key(ap.resolvedSigningKey), hmacSHA256Key(key)
-	return hmac.Equal(a[:], b[:])
-}
-
-// hmacSHA256Key returns the block HMAC-SHA256 derives from a key before
-// mixing in the pads (RFC 2104): the key itself, or its digest if it is longer
-// than a block, padded with zero bytes to the block size. Two keys sign
-// identically exactly when these blocks are equal.
-func hmacSHA256Key(key []byte) [sha256.BlockSize]byte {
-	var block [sha256.BlockSize]byte
-	if len(key) > sha256.BlockSize {
-		sum := sha256.Sum256(key)
-		copy(block[:], sum[:])
-	} else {
-		copy(block[:], key)
-	}
-	return block
+	return ap.resolvedSigningKeys.Contains(key)
 }
 
 // AddLoginHandler can be called by other plugins to register login handlers.
@@ -524,17 +587,21 @@ func (ap *AuthPlugin) PrependIdentityExtractor(provider IdentityExtractor) {
 	ap.identityExtractors = append([]IdentityExtractor{provider}, ap.identityExtractors...)
 }
 
-// injectSigningKey adds the signing key that Init resolved to the request
-// context. Before Init has succeeded there is no key, so nothing is added and
-// token operations fail with ErrNoSigningKey.
+// injectSigningKey adds the token signer that Init resolved to the request
+// context, and for the default signer the key it signs with (see
+// SigningKeyFromContext). Before Init has succeeded there is neither, so
+// nothing is added and token operations fail with ErrNoSigningKey.
 func (ap *AuthPlugin) injectSigningKey(ctx context.Context) context.Context {
 	ap.signingKeyMu.RLock()
-	key := ap.resolvedSigningKey
+	signer, ring := ap.resolvedSigner, ap.resolvedSigningKeys
 	ap.signingKeyMu.RUnlock()
-	if len(key) == 0 {
+	if signer == nil {
 		return ctx
 	}
-	return injectSigningKey(key)(ctx)
+	if ring != nil {
+		ctx = context.WithValue(ctx, signingKey{}, ring.SigningKey())
+	}
+	return injectTokenSigner(signer)(ctx)
 }
 
 // minTokenExpiration is the shortest identity token lifetime the plugin

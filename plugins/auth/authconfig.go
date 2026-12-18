@@ -33,8 +33,14 @@ func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
 			Key:         "auth.signingKey",
-			Description: "JWT signing key for identity tokens (at least 32 random bytes)",
+			Description: "JWT signing key for identity tokens (at least 32 random bytes). Always a single key; see auth.signingKeys for a list",
 			Type:        "string",
+			Secret:      true,
+		},
+		prefab.ConfigKeyInfo{
+			Key:         "auth.signingKeys",
+			Description: "List form of auth.signingKey, for rotating the key: a list, or comma-separated in the environment. The first key signs, all verify. Set only one of the two",
+			Type:        "[]string",
 			Secret:      true,
 		},
 		prefab.ConfigKeyInfo{
@@ -81,6 +87,8 @@ const defaultTokenExpiration = 24 * time.Hour
 
 type signingKey struct{}
 
+type tokenSignerKey struct{}
+
 type tokenExpiration struct{}
 
 type tokenAudience struct{}
@@ -100,10 +108,40 @@ func audienceFromContext(ctx context.Context) string {
 	return serverutil.AddressFromContext(ctx)
 }
 
+// injectSigningKey adds a single HS256 signing key to the context, and the
+// default TokenSigner for it. An empty key adds no signer, so token
+// operations fail with ErrNoSigningKey.
 func injectSigningKey(key []byte) prefab.ConfigInjector {
-	return func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, signingKey{}, key)
+	var signer TokenSigner
+	if len(key) > 0 {
+		if s, err := newHS256TokenSigner(key); err == nil {
+			signer = s
+		}
 	}
+	return func(ctx context.Context) context.Context {
+		ctx = context.WithValue(ctx, signingKey{}, key)
+		if signer == nil {
+			return ctx
+		}
+		return injectTokenSigner(signer)(ctx)
+	}
+}
+
+// injectTokenSigner adds the TokenSigner that signs and verifies identity
+// tokens to the context.
+func injectTokenSigner(signer TokenSigner) prefab.ConfigInjector {
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, tokenSignerKey{}, signer)
+	}
+}
+
+// tokenSignerFromContext returns the signer for identity tokens. A context
+// without one is an error: there is no fallback signer or key.
+func tokenSignerFromContext(ctx context.Context) (TokenSigner, error) {
+	if v, ok := ctx.Value(tokenSignerKey{}).(TokenSigner); ok && v != nil {
+		return v, nil
+	}
+	return nil, errors.Mark(ErrNoSigningKey, 0)
 }
 
 func injectExpiration(d time.Duration) prefab.ConfigInjector {
@@ -125,6 +163,12 @@ func signingKeyFromContext(ctx context.Context) ([]byte, error) {
 // SigningKeyFromContext returns the identity token signing key from the
 // context, for plugins that need to create their own tokens. It returns
 // ErrNoSigningKey if the context has no key; there is no fallback.
+//
+// When several keys are configured (WithSigningKeys) this is the first one,
+// the key that signs. Tokens made with it stop verifying against it once
+// the key is rotated out of first place, so prefer IdentityToken and
+// ParseIdentityToken, which use every configured key. With WithTokenSigner
+// there is no HS256 key and ErrNoSigningKey is returned.
 func SigningKeyFromContext(ctx context.Context) ([]byte, error) {
 	return signingKeyFromContext(ctx)
 }
@@ -145,7 +189,7 @@ func WithSigningKeyForTest(ctx context.Context) context.Context {
 	if bl, ok := ctx.Value(blocklistKey{}).(Blocklist); !ok || bl == nil {
 		ctx = WithBlockist(ctx, NewMemoryBlocklist())
 	}
-	if _, err := signingKeyFromContext(ctx); err == nil {
+	if _, err := tokenSignerFromContext(ctx); err == nil {
 		return ctx
 	}
 	return injectSigningKey(testSigningKey())(ctx)

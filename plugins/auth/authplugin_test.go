@@ -23,7 +23,7 @@ func TestPlugin(t *testing.T) {
 	)
 	require.NotNil(t, p)
 	assert.Equal(t, PluginName, p.Name())
-	assert.Equal(t, []byte("test-signing-key"), p.jwtSigningKey)
+	assert.Equal(t, [][]byte{[]byte("test-signing-key")}, p.jwtSigningKeys)
 	assert.Equal(t, 24*time.Hour, p.jwtExpiration)
 	assert.Len(t, p.identityExtractors, 2) // default extractors
 }
@@ -33,7 +33,7 @@ func TestWithSigningKey(t *testing.T) {
 		WithSigningKey("custom-key"),
 		WithExpiration(24*time.Hour),
 	)
-	assert.Equal(t, []byte("custom-key"), p.jwtSigningKey)
+	assert.Equal(t, [][]byte{[]byte("custom-key")}, p.jwtSigningKeys)
 	assert.True(t, p.jwtSigningKeySet)
 }
 

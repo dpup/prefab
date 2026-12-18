@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -131,15 +132,19 @@ func IdentityToken(ctx context.Context, identity Identity) (string, error) {
 		claims.DelegatedAt = identity.Delegation.DelegatedAt
 	}
 
-	key, err := signingKeyFromContext(ctx)
+	signer, err := tokenSignerFromContext(ctx)
 	if err != nil {
 		return "", err
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	ss, err := token.SignedString(key)
+	ss, err := signer.SignToken(ctx, claims)
 	if err != nil {
 		return "", errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
+	}
+	// Whatever signed it, what is issued must be something that
+	// ParseIdentityToken will read as an identity token.
+	if err := checkTokenType(ss); err != nil {
+		return "", errors.NewC("auth: the token signer returned a token that is not a compact JWT of type \"JWT\"", codes.Internal)
 	}
 	return ss, nil
 }
@@ -167,21 +172,28 @@ func verifyIdentityToken(ctx context.Context, tokenString string, checkRevoked b
 
 	// A missing key is a server misconfiguration, not a bad token: report it as
 	// such instead of letting it surface as an unverifiable token.
-	key, err := signingKeyFromContext(ctx)
+	signer, err := tokenSignerFromContext(ctx)
 	if err != nil {
 		return Identity{}, nil, err
 	}
 
-	token, err := jwt.ParseWithClaims(
-		tokenString,
-		&Claims{},
-		func(token *jwt.Token) (interface{}, error) {
-			return key, nil
-		},
-		// Identity tokens are only ever minted with HS256. Pinning the accepted
-		// algorithm guards against algorithm confusion should the key func ever
-		// return a non-HMAC key.
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	// The signer answers one question: was this token signed by a key this
+	// server trusts, and what does it say. The default signer accepts HS256
+	// only, which guards against algorithm confusion. Everything below this
+	// call is checked here, for every implementation of TokenSigner.
+	claims, err := signer.VerifyToken(ctx, tokenString)
+	if errors.Is(err, jwt.ErrTokenExpired) {
+		// A signer that validates claims itself may report expiry first.
+		return Identity{}, nil, errors.Mark(ErrExpired, 0).Append(err.Error())
+	}
+	if err != nil {
+		return Identity{}, nil, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
+	}
+	if claims == nil {
+		return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("invalid claims")
+	}
+
+	err = jwt.NewValidator(
 		jwt.WithIssuer(issuer),
 		jwt.WithAudience(audience),
 		jwt.WithLeeway(jwtLeeway),
@@ -189,73 +201,68 @@ func verifyIdentityToken(ctx context.Context, tokenString string, checkRevoked b
 		jwt.WithIssuedAt(),
 		// A token without `exp` would otherwise never expire.
 		jwt.WithExpirationRequired(),
-	)
-	if errors.Is(err, jwt.ErrTokenExpired) {
-		// Tell clients apart from an invalid token, so they can re-authenticate.
-		return Identity{}, nil, errors.Mark(ErrExpired, 0).Append(err.Error())
-	}
+	).Validate(claims)
 	if err != nil {
+		// The same error the JWT library reports when it validates claims as
+		// part of parsing.
+		err = fmt.Errorf("%w: %w", jwt.ErrTokenInvalidClaims, err)
+		if errors.Is(err, jwt.ErrTokenExpired) {
+			// Tell clients apart from an invalid token, so they can re-authenticate.
+			return Identity{}, nil, errors.Mark(ErrExpired, 0).Append(err.Error())
+		}
 		return Identity{}, nil, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
 	}
 
-	// Identity tokens are typed "JWT" (or, from other issuers of the same
-	// shape, untyped). A token that declares itself to be something else, such
-	// as a magic-link token ("magiclink+jwt"), is not an identity token even
-	// if its signature, issuer and audience would pass.
-	if typ, present := token.Header["typ"]; present && typ != identityTokenType {
-		return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("not an identity token")
+	if err := checkTokenType(tokenString); err != nil {
+		return Identity{}, nil, err
 	}
 
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		if err := claims.Validate(); err != nil {
-			return Identity{}, nil, err
-		}
-		if err := validateRegisteredClaims(claims, issuer, audience); err != nil {
-			return Identity{}, nil, err
-		}
-		// auth_time is dereferenced below; a signed token that omits it is
-		// malformed rather than a reason to panic.
-		if claims.AuthTime == nil {
-			return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("missing auth_time")
-		}
-
-		// Check to see if the token has been revoked or blocked. If that cannot
-		// be established (the blocklist is missing or failing) the token is not
-		// accepted.
-		if checkRevoked {
-			if blocked, err := IsBlocked(ctx, claims.ID); blocked || err != nil {
-				if err != nil {
-					return Identity{}, nil, err
-				}
-				return Identity{}, nil, ErrRevoked
-			}
-		}
-
-		identity := Identity{
-			Provider:      claims.Provider,
-			SessionID:     claims.ID,
-			AuthTime:      claims.AuthTime.Time,
-			Subject:       claims.Subject,
-			Email:         claims.Email,
-			EmailVerified: claims.EmailVerified,
-			Name:          claims.Name,
-		}
-
-		// Extract delegation information if present
-		if claims.DelegatorSub != "" {
-			identity.Delegation = &DelegationInfo{
-				DelegatorSub:       claims.DelegatorSub,
-				DelegatorProvider:  claims.DelegatorProvider,
-				DelegatorSessionId: claims.DelegatorSessionID,
-				Reason:             claims.DelegationReason,
-				DelegatedAt:        claims.DelegatedAt,
-			}
-		}
-
-		return identity, claims, nil
+	if err := claims.Validate(); err != nil {
+		return Identity{}, nil, err
+	}
+	if err := validateRegisteredClaims(claims, issuer, audience); err != nil {
+		return Identity{}, nil, err
+	}
+	// auth_time is dereferenced below; a signed token that omits it is
+	// malformed rather than a reason to panic.
+	if claims.AuthTime == nil {
+		return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("missing auth_time")
 	}
 
-	return Identity{}, nil, errors.Mark(ErrInvalidToken, 0).Append("invalid claims")
+	// Check to see if the token has been revoked or blocked. If that cannot
+	// be established (the blocklist is missing or failing) the token is not
+	// accepted.
+	if checkRevoked {
+		if blocked, err := IsBlocked(ctx, claims.ID); blocked || err != nil {
+			if err != nil {
+				return Identity{}, nil, err
+			}
+			return Identity{}, nil, ErrRevoked
+		}
+	}
+
+	identity := Identity{
+		Provider:      claims.Provider,
+		SessionID:     claims.ID,
+		AuthTime:      claims.AuthTime.Time,
+		Subject:       claims.Subject,
+		Email:         claims.Email,
+		EmailVerified: claims.EmailVerified,
+		Name:          claims.Name,
+	}
+
+	// Extract delegation information if present
+	if claims.DelegatorSub != "" {
+		identity.Delegation = &DelegationInfo{
+			DelegatorSub:       claims.DelegatorSub,
+			DelegatorProvider:  claims.DelegatorProvider,
+			DelegatorSessionId: claims.DelegatorSessionID,
+			Reason:             claims.DelegationReason,
+			DelegatedAt:        claims.DelegatedAt,
+		}
+	}
+
+	return identity, claims, nil
 }
 
 // reservedTokenIDPrefixes are prefixes an identity token's `jti` may not
