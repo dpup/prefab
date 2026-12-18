@@ -7,7 +7,9 @@ may change between minor versions).
 
 ## [Unreleased]
 
-These changes are on `main` for v0.7.0, a breaking, security-hardening release.
+## [0.7.0] - 2026-12-18
+
+A breaking, security-hardening release.
 Defaults that were unsafe now fail closed: several misconfigurations that 0.6.2
 accepted stop the server at startup, and several things clients could do are
 refused.
@@ -925,6 +927,9 @@ Most applications need no code changes, but check each of these:
 See the [releases page](https://github.com/dpup/prefab/releases) and the git
 history for changes prior to 0.4.2.
 
+[Unreleased]: https://github.com/dpup/prefab/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/dpup/prefab/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/dpup/prefab/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/dpup/prefab/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/dpup/prefab/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dpup/prefab/compare/v0.4.2...v0.5.0
