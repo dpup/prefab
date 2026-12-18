@@ -59,6 +59,23 @@
 // and not what protects configuration: it does not see computed keys or
 // .Config reached through a variable, a pipeline, {{with}}, {{range}} or
 // {{template}}. Those read the same filtered map and render as empty.
+//
+// # Concurrency
+//
+// Render, Load and Init may be called from any number of goroutines. Parsing
+// always builds a new template set, which is checked and then published as a
+// whole; a set that has been published is never parsed into again. Render
+// takes the set that is current when it starts and uses only that one, so a
+// concurrent Load neither blocks it nor changes what it renders, and a Load
+// that fails leaves the previous set, and the previous list of directories,
+// in place.
+//
+// With `templates.alwaysParse` every Render reads and parses all the template
+// files into a set of its own, so edits show up without a restart and
+// concurrent renders share nothing. A file that does not parse (or that fails
+// the check above) makes every Render return that error until it is fixed.
+// This costs a directory walk and a full parse per render: it is meant for
+// development, and a warning is logged at startup when it is enabled.
 package templates
 
 import (
@@ -69,8 +86,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
@@ -81,7 +100,7 @@ func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
 			Key:         "templates.alwaysParse",
-			Description: "Whether to reparse templates on every execution",
+			Description: "Whether to re-read and reparse all templates on every render. Development only: leave false in production",
 			Type:        "bool",
 		},
 		prefab.ConfigKeyInfo{
@@ -139,11 +158,37 @@ func Plugin(opts ...TemplateOption) *TemplatePlugin {
 	return p
 }
 
+// alwaysParseWarning is logged once when templates.alwaysParse is enabled.
+const alwaysParseWarning = "templates: templates.alwaysParse is enabled, so every render re-reads and re-parses all template files. " +
+	"This is a development convenience: set templates.alwaysParse to false in production."
+
+// templateSet is one parsed generation of templates. It is built in full by
+// build before any other goroutine can see it and nothing is parsed into it
+// afterwards, so it can be shared freely: executing a html/template set from
+// several goroutines is safe, parsing into one that is in use is not.
+type templateSet struct {
+	// dirs are the directories the set was parsed from. Never modified.
+	dirs []string
+	tmpl *template.Template
+}
+
 // TemplatePlugin exposes utilities for reading and rendering go templates.
+//
+// It is safe for concurrent use. See the package documentation.
 type TemplatePlugin struct {
+	// alwaysParse and dirs come from configuration and are not modified once
+	// the plugin is constructed. dirs is only the starting list: directories
+	// added by Load live in the current templateSet.
 	alwaysParse bool
 	dirs        []string
-	templates   *template.Template
+
+	// current is the published template set, nil until Init or Load succeeds.
+	// It is only ever replaced as a whole.
+	current atomic.Pointer[templateSet]
+	// loadMu serialises Init and Load, which derive the next set from the
+	// current one, so that concurrent calls do not lose each other's
+	// directories. Render does not take it.
+	loadMu sync.Mutex
 
 	// exposed lists the config keys and prefixes that templates may read, in
 	// addition to defaultExposedConfig.
@@ -167,23 +212,87 @@ func (p *TemplatePlugin) Name() string {
 // From prefab.InitializablePlugin.
 func (p *TemplatePlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	// Parse templates on initialization.
-	return p.parseAll()
+	return p.reload(nil)
 }
 
-// finishLoad runs the static check on the parsed templates and writes its
-// warnings, and the list of config keys that the allow-list covers but the
-// filter withholds, to the log. Each notice is written once per plugin.
-func (p *TemplatePlugin) finishLoad() error {
-	warnings, err := p.checkConfigRefs()
+// Load templates (*.tmpl) contained within the provided directories and all
+// their sub-directories, in addition to those already loaded.
+//
+// All directories are parsed again into a new template set, which replaces the
+// current one only if every file parses and passes the configuration check
+// described in the package documentation. On error nothing changes. Load may
+// be called at any time, including while other goroutines call Render: they
+// finish with the set they started with.
+func (p *TemplatePlugin) Load(dirs []string) error {
+	return p.reload(dirs)
+}
+
+// reload parses the current directories plus extra into a new set and
+// publishes it.
+func (p *TemplatePlugin) reload(extra []string) error {
+	if p.configErr != nil {
+		return p.configErr
+	}
+	if p.alwaysParse {
+		p.notify([]string{alwaysParseWarning})
+	}
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	set, err := p.build(slices.Concat(p.activeDirs(p.current.Load()), extra))
 	if err != nil {
 		return err
+	}
+	p.current.Store(set)
+	return nil
+}
+
+// activeDirs returns the directories that set was parsed from, or the
+// configured ones when nothing has been loaded yet. The result must not be
+// modified.
+func (p *TemplatePlugin) activeDirs(set *templateSet) []string {
+	if set != nil {
+		return set.dirs
+	}
+	return p.dirs
+}
+
+// build parses every template under dirs into a new set and runs the static
+// check on it. It reads no mutable state of the plugin and the set it returns
+// is not yet visible to anyone else, so it may run concurrently with anything.
+// On error there is no set.
+func (p *TemplatePlugin) build(dirs []string) (*templateSet, error) {
+	if p.configErr != nil {
+		return nil, p.configErr
+	}
+	tmpl := template.New("").Funcs(template.FuncMap{
+		// template functions can be added here.
+	})
+	for _, dir := range dirs {
+		if err := parseDir(tmpl, dir); err != nil {
+			return nil, err
+		}
+	}
+	// The check reads the parse trees, which html/template rewrites the first
+	// time a template is executed: it has to happen here, before publication.
+	warnings, err := p.checkConfigRefs(tmpl)
+	if err != nil {
+		return nil, err
 	}
 	if report := p.skippedReport(); report != "" {
 		warnings = append(warnings, report)
 	}
+	p.notify(warnings)
+	return &templateSet{dirs: slices.Clone(dirs), tmpl: tmpl}, nil
+}
+
+// notify writes startup notices to the log: the warnings of the static check,
+// the list of config keys that the allow-list covers but the filter
+// withholds, and the alwaysParse warning. Each notice is written once per
+// plugin.
+func (p *TemplatePlugin) notify(notices []string) {
 	p.reportMu.Lock()
 	defer p.reportMu.Unlock()
-	for _, w := range warnings {
+	for _, w := range notices {
 		if p.reported[w] {
 			continue
 		}
@@ -197,24 +306,6 @@ func (p *TemplatePlugin) finishLoad() error {
 			log.Printf("%s", w)
 		}
 	}
-	return nil
-}
-
-// Load templates (*.tmpl) contained within the provided directory and all
-// sub-directories.
-func (p *TemplatePlugin) Load(dirs []string) error {
-	if p.configErr != nil {
-		return p.configErr
-	}
-	p.init()
-	p.dirs = append(p.dirs, dirs...)
-	for _, dir := range p.dirs {
-		if err := p.parse(dir); err != nil {
-			return err
-		}
-	}
-
-	return p.finishLoad()
 }
 
 // Render executes a template by name with the provided data.
@@ -232,23 +323,34 @@ func (p *TemplatePlugin) Load(dirs []string) error {
 //	Hello, {{.Data.Name}}!
 //	Welcome to {{.Config.name}}
 //	App version: {{index .Config "app.version"}}
+//
+// Render is safe to call concurrently, with itself and with Load. Each call
+// uses the template set that is current when it starts. With
+// `templates.alwaysParse` it instead parses the template files into a set of
+// its own first, and returns the error if any of them fails to parse.
 func (p *TemplatePlugin) Render(ctx context.Context, name string, data interface{}) (string, error) {
 	if p.configErr != nil {
 		return "", p.configErr
 	}
+	// The only read of shared state: everything below uses this set.
+	set := p.current.Load()
 	if p.alwaysParse {
-		if err := p.parseAll(); err != nil {
+		// A set of this call's own, from the files as they are now. It is not
+		// published: other renders build theirs, and the directories are still
+		// taken from the set that Init or Load installed.
+		fresh, err := p.build(p.activeDirs(set))
+		if err != nil {
 			return "", err
 		}
+		set = fresh
 	}
-	if p.templates == nil {
+	if set == nil {
 		return "", errors.NewC("no templates have been initialized", codes.Internal)
 	}
 	var b bytes.Buffer
 	w := bufio.NewWriter(&b)
-	err := p.templates.ExecuteTemplate(w, name, TemplateData{Data: data, Config: p.exposedConfig()})
+	err := set.tmpl.ExecuteTemplate(w, name, TemplateData{Data: data, Config: p.exposedConfig()})
 	if err != nil {
-		w.Flush()
 		return "", errors.WrapPrefix(err, "template execution failed (hint: data is wrapped, use .Data.FieldName to access fields)", 0)
 	}
 	w.Flush()
@@ -256,31 +358,11 @@ func (p *TemplatePlugin) Render(ctx context.Context, name string, data interface
 	return b.String(), nil
 }
 
-func (p *TemplatePlugin) init() {
-	if p.templates == nil || p.alwaysParse {
-		p.templates = template.New("").Funcs(template.FuncMap{
-			// template functions can be added here.
-		})
-	}
-}
-
-func (p *TemplatePlugin) parseAll() error {
-	if p.configErr != nil {
-		return p.configErr
-	}
-	p.init()
-	for _, dir := range p.dirs {
-		if err := p.parse(dir); err != nil {
-			return err
-		}
-	}
-	return p.finishLoad()
-}
-
-func (p *TemplatePlugin) parse(dir string) error {
+// parseDir parses the *.tmpl files under dir into tmpl.
+func parseDir(tmpl *template.Template, dir string) error {
 	return filepath.Walk(dir, func(path string, _ os.FileInfo, _ error) error {
 		if strings.HasSuffix(path, ".tmpl") {
-			if _, err := p.templates.ParseFiles(path); err != nil {
+			if _, err := tmpl.ParseFiles(path); err != nil {
 				return err
 			}
 		}

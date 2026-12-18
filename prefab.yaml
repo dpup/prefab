@@ -59,8 +59,11 @@ server:
 
 # Template rendering configuration.
 templates:
-  # Whether to reparse templates everytime they are executed. Should be false in
-  # prod, but true makes dev easier.
+  # Development only: re-read and reparse every template file on each render,
+  # so that edits show up without a restart. This walks the template
+  # directories on every render, and a template that fails to parse fails every
+  # render, so set it to false (the default) in production. A warning is logged
+  # at startup while it is enabled.
   alwaysParse: true
 
   # List of directories to load templates from. Templates can be customized or 

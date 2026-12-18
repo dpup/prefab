@@ -20,7 +20,7 @@ s := prefab.New(
 Via YAML:
 ```yaml
 templates:
-  alwaysParse: false  # Set true for development to reload templates
+  alwaysParse: false  # Development only: true reloads templates on every render
   dirs:
     - ./templates
     - ./emails
@@ -216,9 +216,23 @@ func (s *Server) Init(ctx context.Context, r *prefab.Registry) error {
 
 ## Development Mode
 
-Set `alwaysParse: true` to reload templates on every render (useful for development):
+Set `alwaysParse: true` to reload templates on every render, so that edits show
+up without a restart:
 
 ```yaml
 templates:
-  alwaysParse: true
+  alwaysParse: true  # development only
 ```
+
+This is a development convenience. Every `Render` walks the template
+directories and parses every file, and a file that fails to parse makes every
+`Render` return that error until it is fixed. Leave it `false` (the default) in
+production; a warning is logged at startup when it is enabled.
+
+## Concurrency
+
+`Render` and `Load` are safe to call from any number of goroutines, with or
+without `alwaysParse`. Parsing builds a new template set and swaps it in as a
+whole: a render uses the set that was current when it started, `Load` can be
+called after templates have been rendered, and a `Load` that fails leaves the
+previous templates in place.

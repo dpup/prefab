@@ -157,6 +157,17 @@ variable, `with`, `range`, a pipeline or `{{template}}`) and is not what
 protects configuration: unexposed keys always render as empty. Pass anything
 else a template needs through the data given to `Render`.
 
+`Render` and `Load` are safe to call from any number of goroutines. Templates
+are parsed into a new set that replaces the old one as a whole, so a render
+always uses one complete set, and a `Load` that fails changes nothing.
+
+`templates.alwaysParse: true` is a **development-only** setting (the default is
+`false`): every `Render` re-reads and re-parses all template files, so edits
+show up without a restart. That is a directory walk and a full parse per
+render, and a template file that stops parsing makes every `Render` return the
+error until it is fixed. A warning is logged at startup when it is enabled; do
+not copy it into a production configuration.
+
 ## Creating Custom Plugins
 
 To create a custom plugin:
