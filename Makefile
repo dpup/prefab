@@ -1,6 +1,9 @@
 ROOT_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-GOPATH ?= $(shell go env GOPATH)
+# Generated Go code is written into this checkout, at the path each proto's
+# go_package gives relative to the module path, so the repository does not have
+# to live under GOPATH.
+MODULE := $(shell go list -m)
 
 GEN_OUT := $(ROOT_DIR)/out
 
@@ -88,9 +91,12 @@ gen-proto: gen-proto.touchfile
 gen-proto.touchfile: $(GEN_OUT)/openapiv2 $(PROTO_FILES) tools.touchfile
 	@protoc -I$(ROOT_DIR)/proto \
 		-I$(ROOT_DIR)/proto/third_party/googleapis \
-		--go_out=$(GOPATH)/src/ \
-		--grpc_out=$(GOPATH)/src/ \
-		--grpc-gateway_out $(GOPATH)/src \
+		--go_out=$(ROOT_DIR) \
+		--go_opt=module=$(MODULE) \
+		--grpc_out=$(ROOT_DIR) \
+		--grpc_opt=module=$(MODULE) \
+		--grpc-gateway_out $(ROOT_DIR) \
+		--grpc-gateway_opt module=$(MODULE) \
 		--grpc-gateway_opt logtostderr=true \
 		--grpc-gateway_opt generate_unbound_methods=false \
 		--grpc-gateway_opt omit_package_doc=true \
