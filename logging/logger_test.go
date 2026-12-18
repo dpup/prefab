@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Helper to create an observed logger for testing
@@ -249,7 +250,17 @@ func TestErrorInterceptor(t *testing.T) {
 		resp, err := errorInterceptor(ctx, nil, nil, handler)
 		assert.Nil(t, resp)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "test panic")
+		// The client gets a generic Internal error; the panic text and stack go
+		// to the log only.
+		assert.Equal(t, codes.Internal, errors.Code(err))
+		assert.Equal(t, PanicMessage, status.Convert(err).Message())
+		assert.NotContains(t, err.Error(), "test panic")
+
+		Info(ctx, "probe")
+		fields := obs.All()[len(obs.All())-1].ContextMap()
+		assert.Equal(t, true, fields["error.panic"])
+		assert.Contains(t, fields["error.message"], "test panic")
+		assert.Contains(t, fields, "error.stack_trace")
 	})
 
 	t.Run("Success", func(t *testing.T) {

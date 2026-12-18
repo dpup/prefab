@@ -173,6 +173,23 @@ finished. More breaking changes will be added to this list before it ships.
 - **auth: only identifiable users can delegate.** `AssumeIdentity` rejects callers whose identity
   has no subject, provider or session, since the delegator claims are what mark a token as
   delegated. Whitespace-only target subjects and providers are rejected.
+- **Streaming RPCs now run the interceptor chain.** Server-streaming, client-streaming and
+  bidirectional RPCs previously ran with no interceptors. They now get request config and identity
+  injection, logging with panic recovery, CSRF checks and plugin/application stream interceptors,
+  in the same order as unary calls.
+- **authz: annotations are enforced on streaming methods.** `(prefab.authz.*)` annotations on
+  streaming methods were ignored. The authz plugin now authorizes the caller before a stream
+  handler starts, and on client-streaming and bidirectional methods authorizes every message that
+  names a different object or scope before the handler receives it.
+- **SSE: errors no longer leak internal text.** SSE endpoints wrote raw error strings to the
+  client. They now send only user-presentable, single-line text, and a caller rejected before the
+  first event gets an HTTP error status instead of an event stream.
+- **Panic text is no longer sent to clients.** A recovered panic in a unary or streaming handler
+  was returned to gRPC and Gateway clients as `Unknown` with the panic value as the message. The
+  client now receives `Internal` "internal server error"; the panic value and stack are logged.
+- **CSRF `auto` mode fails closed on ambiguous method metadata** for unary and streaming
+  methods: a duplicated, empty or unrecognised `pf-http-method` value is verified rather than
+  skipped. (Same rule as the gateway-metadata change; list once in the assembled changelog.)
 
 ### Added
 
@@ -227,6 +244,11 @@ finished. More breaking changes will be added to this list before it ships.
 - `authz.AuthzPlugin.AuthorizeAction`, `auth.DelegationReasonUnspecified`.
 - `auth.DelegationGuard`, `auth.WithDelegationGuard` and `AuthPlugin.AddDelegationGuard`: extra
   checks every `AssumeIdentity` call must pass; any error denies.
+- `prefab.WithGRPCStreamInterceptor`, `prefab.WithGRPCInterceptors` (unary and stream together)
+  and `prefab.StreamPassthrough`.
+- `authz.AuthzPlugin.StreamInterceptor`, `authz.MethodOptionsByName`.
+- `logging.StreamInterceptor`, `logging.PanicMessage`, `serverutil.MethodDescriptor`,
+  `serverutil.MethodOptionByName`.
 
 ### Changed
 
@@ -283,6 +305,24 @@ finished. More breaking changes will be added to this list before it ships.
   `Authorize(ctx, params any) error`).
 - **Breaking:** with delegation enabled and no `WithAdminChecker`, a registered plugin named
   `authz` that does not implement `auth.Authorizer` is a startup error (was a warning).
+- **Breaking:** a recovered panic is reported to the client as `Internal` (HTTP 500) with the
+  message "internal server error"; it was `Unknown` (also HTTP 500) with the panic text.
+- **Breaking:** streaming methods reached through the gateway with a non-safe HTTP method are
+  CSRF-checked like unary methods (`csrf_mode` `auto`).
+- **Breaking:** on client-streaming and bidirectional methods whose request type has
+  `(prefab.authz.id)`/`(prefab.authz.scope)` fields and an authz action, the handler does not start
+  until the client has sent its first message.
+- **Breaking:** SSE endpoints return an HTTP error status (from the gRPC code) when the stream
+  fails before its first event, instead of `500 Failed to start stream: ...` or `200` followed by
+  an error comment. Response headers are sent with the first event.
+- The server logs a startup warning when streaming methods are registered and an interceptor was
+  added with `WithGRPCInterceptor` (unary only). It names each interceptor, the plugin that
+  registered it, and the streaming methods.
+- authz: on client-streaming and bidirectional methods, a message after the first with no id and
+  no scope continues the last authorized object ("header then chunks").
+- SSE streams now carry the caller's identity: `auth.IdentityFromContext` works in streaming
+  handlers.
+- Streaming calls are logged by the gRPC logging interceptor, as unary calls are.
 
 ### Deprecated
 
@@ -314,6 +354,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **auth: delegated tokens issued without a reason are valid.** With
   `WithDelegationRequireReason(false)` and no reason, the issued token failed validation. The
   reason is recorded as `auth.DelegationReasonUnspecified`.
+- Unary calls to a method registered without a proto descriptor (hand-written
+  `grpc.ServiceDesc`) no longer panic in the CSRF and authz interceptors.
+  `serverutil.MethodOption` returns "no option" for such methods instead of panicking.
 
 ### Documentation
 
@@ -341,6 +384,8 @@ finished. More breaking changes will be added to this list before it ships.
 - `docs/authz.md`: precedence of wildcard, action-specific and inherited policies; machine
   identities (OAuth client credentials) have no subject and never match ownership roles.
 - `docs/authz.md`: "Identity Delegation (AssumeIdentity)".
+- `docs/security.md`: "Streaming RPCs and SSE" (interceptors, CSRF on streams, CSRF and SSE,
+  identity on SSE). `docs/authz.md`: "Streaming RPCs".
 
 ## [0.6.2] - 2026-12-17
 

@@ -91,6 +91,30 @@ const eventSource = new EventSource(`http://localhost:8080/notes/${noteId}/updat
 const eventSource = new EventSource('http://localhost:8080/notes/123/updates?since=2024-01-01');
 ```
 
+## Authentication and Authorization
+
+The context passed to the starter function carries the caller's credentials
+(identity cookie, `Authorization` header, allow-listed headers), so a stream
+started with it runs as the caller: `auth.IdentityFromContext` works in the
+stream handler and `(prefab.authz.*)` annotations on the streaming method are
+enforced. Always pass that `ctx` to the client call.
+
+```protobuf
+rpc StreamUpdates(StreamRequest) returns (stream Update) {
+  option (prefab.authz.action) = "notes.view";
+  option (prefab.authz.resource) = "note";
+}
+```
+
+A caller rejected before the first event receives a normal HTTP error (`401`,
+`403`, `404`, ...) with a user-presentable message, not an event stream. Errors
+after the first event are sent as an SSE comment (`: error: ...`) with
+user-presentable text only; details are in the server log.
+
+SSE endpoints are `GET`-only and are not CSRF-checked by default, so the
+streaming method must be read-only. For a stream with side effects set
+`option (prefab.csrf_mode) = "on"` and connect with `?csrf-token=<token>`.
+
 ## Complete Example
 
 Server:

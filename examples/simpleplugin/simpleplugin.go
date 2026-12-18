@@ -58,9 +58,14 @@ func (s *samplePlugin) Deps() []string {
 }
 
 // From prefab.OptionProvider, registers an additional interceptor.
+//
+// Interceptors are registered as a pair, so the plugin covers streaming RPCs
+// (and SSE endpoints, which are backed by them) as well as unary ones. A unary
+// interceptor alone does not run for streams. If a concern genuinely does not
+// apply to streams, pass prefab.StreamPassthrough as the second argument.
 func (s *samplePlugin) ServerOptions() []prefab.ServerOption {
 	return []prefab.ServerOption{
-		prefab.WithGRPCInterceptor(s.interceptor),
+		prefab.WithGRPCInterceptors(s.interceptor, s.streamInterceptor),
 	}
 }
 
@@ -93,10 +98,24 @@ func (s *samplePlugin) interceptor(ctx context.Context, req any, info *grpc.Unar
 		}
 	}
 
+	s.count(ctx, info.FullMethod)
+
+	return handler(ctx, req)
+}
+
+// Stream counterpart of interceptor: tracks per-method counts when a stream is
+// opened. There is no single request object to log for a stream.
+func (s *samplePlugin) streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	s.count(ss.Context(), info.FullMethod)
+	return handler(srv, ss)
+}
+
+// count increments the request count for a method and adds it to the logs.
+func (s *samplePlugin) count(ctx context.Context, method string) {
 	// Get the current request count for this method.
 	var stats Stats
-	if err := s.store.Read(ctx, info.FullMethod, &stats); errors.Is(err, storage.ErrNotFound) {
-		stats = Stats{Method: info.FullMethod, Count: 0}
+	if err := s.store.Read(ctx, method, &stats); errors.Is(err, storage.ErrNotFound) {
+		stats = Stats{Method: method, Count: 0}
 	} else if err != nil {
 		logging.Errorw(ctx, "error getting stats", "err", err)
 	}
@@ -109,8 +128,6 @@ func (s *samplePlugin) interceptor(ctx context.Context, req any, info *grpc.Unar
 
 	// Add the request count to the logging context.
 	logging.Track(ctx, "stats.counter", stats.Count)
-
-	return handler(ctx, req)
 }
 
 // Model for storing request counts.

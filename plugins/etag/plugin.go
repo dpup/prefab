@@ -36,7 +36,8 @@ func (p *EtagPlugin) Name() string {
 // ServerOptions implements prefab.OptionProvider, registering the interceptor.
 func (p *EtagPlugin) ServerOptions() []prefab.ServerOption {
 	return []prefab.ServerOption{
-		prefab.WithGRPCInterceptor(Interceptor()),
+		// Conditional responses only apply to unary calls; streams pass through.
+		prefab.WithGRPCInterceptors(Interceptor(), prefab.StreamPassthrough),
 	}
 }
 

@@ -198,14 +198,16 @@ func (ap *AuthzPlugin) Deps() []string {
 	return []string{auth.PluginName}
 }
 
-// From prefab.OptionProvider, registers an additional interceptor.
+// From prefab.OptionProvider, registers the authz interceptors. The unary and
+// stream interceptors are registered as a pair so that annotations are enforced
+// on every kind of RPC.
 //
 // The /debug/authz endpoint exposes the full policy and role configuration and
 // is only registered when explicitly enabled via WithDebugEndpoint, since it
 // would otherwise leak the authorization model to any unauthenticated caller.
 func (ap *AuthzPlugin) ServerOptions() []prefab.ServerOption {
 	opts := []prefab.ServerOption{
-		prefab.WithGRPCInterceptor(ap.Interceptor),
+		prefab.WithGRPCInterceptors(ap.Interceptor, ap.StreamInterceptor),
 	}
 	if ap.debugEnabled {
 		opts = append(opts, prefab.WithHTTPHandlerFunc("/debug/authz", ap.DebugHandler))

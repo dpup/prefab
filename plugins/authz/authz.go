@@ -80,6 +80,14 @@
 // client-credentials tokens, have no Subject and so never own anything; grant
 // them roles explicitly (for example with StaticRole on the Provider).
 //
+// # Streaming RPCs
+//
+// The same annotations are enforced on streaming RPCs by StreamInterceptor,
+// which the plugin registers together with the unary Interceptor. A stream
+// handler never starts before the caller is authorized, and on
+// client-streaming and bidirectional methods every message that names an
+// object is authorized before the handler receives it. See StreamInterceptor.
+//
 // # Protocol Buffer Annotations
 //
 // To use authorization, you need to annotate your protocol buffer definitions:
@@ -217,6 +225,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type Role string
@@ -371,15 +380,29 @@ type TypedRoleDescriber[T any] func(ctx context.Context, subject auth.Identity, 
 // MethodOptions returns Authz related method options from the method descriptor.
 // associated with the given info..
 func MethodOptions(info *grpc.UnaryServerInfo) (objectKey string, action Action, defaultEffect Effect) {
-	if v, ok := serverutil.MethodOption(info, E_Resource); ok {
+	return MethodOptionsByName(info.FullMethod)
+}
+
+// MethodOptionsByName returns Authz related method options for a method given
+// its full name ("/package.Service/Method"), as found in grpc.StreamServerInfo
+// and grpc.UnaryServerInfo. A method without a registered proto descriptor has
+// no options, so its action is empty.
+func MethodOptionsByName(fullMethod string) (objectKey string, action Action, defaultEffect Effect) {
+	return methodOptions(func(ext protoreflect.ExtensionType) (any, bool) {
+		return serverutil.MethodOptionByName(fullMethod, ext)
+	})
+}
+
+func methodOptions(option func(protoreflect.ExtensionType) (any, bool)) (objectKey string, action Action, defaultEffect Effect) {
+	if v, ok := option(E_Resource); ok {
 		objectKey = v.(string)
 	} else {
 		objectKey = "*"
 	}
-	if v, ok := serverutil.MethodOption(info, E_Action); ok {
+	if v, ok := option(E_Action); ok {
 		action = Action(v.(string))
 	}
-	if v, ok := serverutil.MethodOption(info, E_DefaultEffect); ok {
+	if v, ok := option(E_DefaultEffect); ok {
 		switch v.(string) {
 		case "allow":
 			defaultEffect = Allow

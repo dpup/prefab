@@ -282,3 +282,30 @@ func (m *mockServerTransportStream) SendHeader(md metadata.MD) error {
 func (m *mockServerTransportStream) SetTrailer(md metadata.MD) error {
 	panic("Not implemented")
 }
+
+func TestMethodDescriptorAndOptionByName(t *testing.T) {
+	// Names that do not resolve to a method descriptor. The positive path is
+	// covered where services with descriptors exist (prefab and authz tests).
+	for _, name := range []string{
+		"",
+		"/",
+		"/no.such.Service/Method",
+		"no.such.Service/Method",
+		"/google.protobuf.FileDescriptorProto/name", // a field, not a method
+		"/google.protobuf/FileDescriptorProto",      // a message, not a method
+	} {
+		_, ok := MethodDescriptor(name)
+		assert.False(t, ok, "MethodDescriptor(%q)", name)
+		v, ok := MethodOptionByName(name, nil)
+		assert.False(t, ok, "MethodOptionByName(%q)", name)
+		assert.Nil(t, v)
+	}
+}
+
+func TestMethodOption_NoDescriptorDoesNotPanic(t *testing.T) {
+	require.NotPanics(t, func() {
+		v, ok := MethodOption(&grpc.UnaryServerInfo{FullMethod: "/no.such.Service/Method"}, nil)
+		assert.False(t, ok)
+		assert.Nil(t, v)
+	})
+}

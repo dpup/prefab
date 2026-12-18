@@ -53,6 +53,28 @@ Prefab implements CSRF protection in two ways:
    named `__Host-pf-ct` on HTTPS deployments and `pf-ct` on http://localhost
    (see [Cookies](#cookies)); the endpoint works the same in both.
 
+### Streaming RPCs and SSE
+
+Streaming RPCs (server-streaming, client-streaming and bidirectional) run through the same interceptor chain as unary RPCs: request config and identity injection, logging with panic recovery, CSRF, and then the interceptors registered by plugins and the application. In particular the authz plugin enforces `(prefab.authz.*)` annotations on streaming methods (see [authz.md](authz.md#streaming-rpcs)). Before v0.7.0 streaming RPCs ran with no interceptors at all.
+
+When you add your own interceptor, register it for both kinds of RPC:
+
+```go
+prefab.WithGRPCInterceptors(myUnaryInterceptor, myStreamInterceptor)
+```
+
+`WithGRPCInterceptor` registers a unary interceptor only. If streaming methods exist, the server logs one startup warning that names each such interceptor (by function name, and by plugin when a plugin registered it) and lists the streaming methods, because whatever those interceptors enforce is not enforced on streams. If an interceptor really has nothing to do for streams, pass `prefab.StreamPassthrough` as the stream half.
+
+**CSRF on streams.** The same `csrf_mode` rules apply, through one shared code path. In `auto` mode verification is skipped only when the request has no `pf-http-method` metadata at all (a native gRPC client) or exactly one value that is `GET`, `HEAD` or `OPTIONS`. Any other method, and a duplicated, empty or unrecognised value, is verified.
+
+**Panics.** A panic in a unary or streaming handler (or in an interceptor behind the logging interceptor) is recovered. The client receives `Internal` with the fixed message `internal server error`, over gRPC, the Gateway and SSE alike; the panic value and stack trace are written to the server log (`error.panic`, `error.message`, `error.stack_trace`) and never sent to the client.
+
+**Methods without a proto descriptor.** A service registered from a hand-written `grpc.ServiceDesc` has no method options. Its methods, unary or streaming, run CSRF in the default `auto` mode and are unannotated as far as authz is concerned. (Before v0.7.0 a unary call to such a method panicked in the CSRF interceptor.)
+
+**CSRF and SSE.** SSE endpoints (`prefab.WithSSEStream`) only accept `GET`, and `EventSource` cannot set request headers, so SSE streams are not CSRF-checked in the default `auto` mode. This is safe as long as the streaming method behind an SSE endpoint is read-only, like any other `GET`: a cross-site page can at most open the stream, it cannot read it unless your CORS policy allows that origin with credentials, and the identity cookie is `SameSite=Lax` so it is not sent on cross-site `EventSource` requests at all. If opening a stream has side effects, set `csrf_mode = "on"` on the streaming method and have the client pass the double-submit token in the query string (`new EventSource("/events?csrf-token=" + token)`), which is forwarded together with the `pf-ct` cookie.
+
+**Identity on SSE.** An SSE endpoint forwards the caller's credentials (identity cookie, `Authorization` header and the allow-listed headers, exactly what the gateway forwards for `/api/` requests) to the streaming method, provided the stream is started with the context passed to the starter function. The stream is authenticated and authorized as the caller. A caller rejected before the first event gets a normal HTTP error (`401`, `403`, ...) rather than an event stream, and error text sent to SSE clients is limited to user-presentable messages.
+
 ## Cookies
 
 Prefab issues two cookies: the identity cookie (session) and the CSRF cookie.
@@ -270,8 +292,8 @@ Trust model:
   exactly `application/grpc` or `application/grpc+<codec>` (case-insensitive,
   parameters ignored). A content type that merely contains that text, such as
   `text/plain; application/grpc`, is served as ordinary HTTP.
-- The interceptor covers unary RPCs. Use `csrf_mode = "on"` for an RPC that
-  must always be checked, whatever the transport.
+- The same check runs for unary and streaming RPCs. Use `csrf_mode = "on"` for
+  an RPC that must always be checked, whatever the transport.
 
 ### Known limitation: `GET` bindings on login and logout
 

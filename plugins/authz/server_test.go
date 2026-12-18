@@ -93,3 +93,8 @@ func as(ctx context.Context, token string) context.Context {
 	}
 	return metadata.AppendToOutgoingContext(ctx, "authorization", token)
 }
+
+// metadataPairs appends outgoing metadata to the context.
+func metadataPairs(ctx context.Context, kv ...string) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, kv...)
+}

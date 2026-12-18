@@ -38,6 +38,9 @@ const (
 
 	// Length of the CSRF token.
 	csrfTokenLength = 32
+
+	// Default CSRF mode for methods without a csrf_mode option.
+	csrfModeAuto = "auto"
 )
 
 // SendCSRFToken sends a CSRF token in the response cookies and returns the
@@ -254,33 +257,60 @@ func csrfMetadataAnnotator(_ context.Context, r *http.Request) metadata.MD {
 // unrecognized values are verified like an unsafe method.
 func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-		mode := "auto"
-		if v, ok := serverutil.MethodOption(info, E_CsrfMode); ok {
+		mode := csrfModeAuto
+		// By name, as for streams: a method without a proto descriptor has no
+		// csrf_mode option and gets the default ("auto").
+		if v, ok := serverutil.MethodOptionByName(info.FullMethod, E_CsrfMode); ok {
 			mode = strings.ToLower(v.(string))
 		}
-
-		if mode == "off" {
-			logging.Track(ctx, "server.csrf_mode", "off")
-			return handler(ctx, req)
-		}
-
-		if mode == "auto" {
-			if !csrfRequiredForMethods(serverutil.HTTPMethods(ctx)) {
-				logging.Track(ctx, "server.csrf_mode", "auto-off")
-				return handler(ctx, req)
-			}
-			logging.Track(ctx, "server.csrf_mode", "auto-on")
-		} else {
-			logging.Track(ctx, "server.csrf_mode", "on")
-		}
-
-		// If we're here, we need to verify the CSRF token.
-		if err := VerifyCSRF(ctx, signingKey); err != nil {
+		if err := enforceCSRF(ctx, mode, signingKey); err != nil {
 			return nil, err
 		}
-
 		return handler(ctx, req)
 	}
+}
+
+// GRPC interceptor that handles CSRF checks for streaming RPCs. It applies the
+// same rules as the unary interceptor, before the stream handler runs.
+//
+// CSRF only concerns browser requests, which reach streaming methods through
+// the GRPC Gateway or an SSE endpoint. Both record the HTTP method in metadata,
+// so in "auto" mode GET streams (including every SSE stream, which is always a
+// GET) and direct gRPC clients are not checked, and streams opened with a
+// non-safe HTTP method are.
+func csrfStreamInterceptor(signingKey []byte) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		mode := csrfModeAuto
+		if v, ok := serverutil.MethodOptionByName(info.FullMethod, E_CsrfMode); ok {
+			mode = strings.ToLower(v.(string))
+		}
+		if err := enforceCSRF(ss.Context(), mode, signingKey); err != nil {
+			return err
+		}
+		return handler(srv, ss)
+	}
+}
+
+// enforceCSRF applies the CSRF mode of a method to the request in ctx. It is
+// shared by the unary and stream interceptors so the two cannot drift.
+func enforceCSRF(ctx context.Context, mode string, signingKey []byte) error {
+	if mode == "off" {
+		logging.Track(ctx, "server.csrf_mode", "off")
+		return nil
+	}
+
+	if mode == csrfModeAuto {
+		if !csrfRequiredForMethods(serverutil.HTTPMethods(ctx)) {
+			logging.Track(ctx, "server.csrf_mode", "auto-off")
+			return nil
+		}
+		logging.Track(ctx, "server.csrf_mode", "auto-on")
+	} else {
+		logging.Track(ctx, "server.csrf_mode", "on")
+	}
+
+	// If we're here, we need to verify the CSRF token.
+	return VerifyCSRF(ctx, signingKey)
 }
 
 // csrfRequiredForMethods decides whether "auto" mode enforces CSRF, given every

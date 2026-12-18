@@ -144,11 +144,15 @@ type builder struct {
 
 	plugins *Registry
 
-	handlers        []handler
-	interceptors    []grpc.UnaryServerInterceptor
-	serverBuilders  []func(s *Server)
-	configInjectors []ConfigInjector
-	clientConfigs   map[string]string
+	handlers     []handler
+	interceptors []grpc.UnaryServerInterceptor
+	// Stream interceptors, and a description of each unary interceptor that was
+	// registered without a stream counterpart. See streaminterceptors.go.
+	streamInterceptors    []grpc.StreamServerInterceptor
+	unaryOnlyInterceptors []string
+	serverBuilders        []func(s *Server)
+	configInjectors       []ConfigInjector
+	clientConfigs         map[string]string
 }
 
 func (b *builder) build() *Server {
@@ -241,6 +245,7 @@ func (b *builder) build() *Server {
 		maxHeaderBytes:    b.maxHeaderBytes,
 
 		httpMux:     http.NewServeMux(),
+		unaryOnly:   b.unaryOnlyInterceptors,
 		grpcServer:  grpc.NewServer(b.buildGRPCOpts()...),
 		gatewayOpts: gatewayOpts,
 		grpcGateway: gateway,
@@ -279,7 +284,11 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 			csrfInterceptor(b.csrfSigningKey),
 		},
 		b.interceptors...)
-	opts := []grpc.ServerOption{grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(interceptors...))}
+	opts := []grpc.ServerOption{
+		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(interceptors...)),
+		// Streams get the same chain, in the same order, as unary calls.
+		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(b.buildStreamInterceptors()...)),
+	}
 	if b.isSecure() {
 		opts = append(opts, grpc.Creds(serverTLSFromFile(b.certFile, b.keyFile, b.tlsMinVersion)))
 	}
@@ -647,9 +656,17 @@ func WithJSONHandler(prefix string, h JSONHandler) ServerOption {
 
 // WithGRPCInterceptor configures GRPC Unary Interceptors. They will be executed
 // in the order they were added.
+//
+// A unary interceptor does not run for streaming RPCs. If the interceptor
+// protects anything (authentication, authorization, rate limiting, auditing)
+// use WithGRPCInterceptors to register it together with its stream counterpart,
+// otherwise every streaming method bypasses it. The server logs a warning at
+// startup when streaming methods are registered and an interceptor added with
+// this option has no stream counterpart.
 func WithGRPCInterceptor(interceptor grpc.UnaryServerInterceptor) ServerOption {
 	return func(b *builder) {
 		b.interceptors = append(b.interceptors, interceptor)
+		b.unaryOnlyInterceptors = append(b.unaryOnlyInterceptors, funcName(interceptor))
 	}
 }
 
@@ -693,8 +710,14 @@ func WithGRPCGateway(fn func(ctx context.Context, mux *runtime.ServeMux, endpoin
 func WithPlugin(p Plugin) ServerOption {
 	return func(b *builder) {
 		if so, ok := p.(OptionProvider); ok {
+			before := len(b.unaryOnlyInterceptors)
 			for _, opt := range so.ServerOptions() {
 				opt(b)
+			}
+			// Attribute unary-only interceptors to the plugin for the startup
+			// warning.
+			for i := before; i < len(b.unaryOnlyInterceptors); i++ {
+				b.unaryOnlyInterceptors[i] = "plugin \"" + p.Name() + "\": " + b.unaryOnlyInterceptors[i]
 			}
 		}
 		b.plugins.Register(p)
