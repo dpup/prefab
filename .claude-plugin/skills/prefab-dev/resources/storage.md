@@ -32,6 +32,80 @@ s := prefab.New(
 )
 ```
 
+`sqlite.New` panics if the store cannot be set up; `sqlite.SafeNew` returns the
+error instead and is preferred outside of examples. The database file is not
+encrypted: protect it with file permissions and disk encryption.
+
+## PostgreSQL Storage
+
+```go
+import (
+    "github.com/dpup/prefab/plugins/storage/postgres"
+)
+
+store, err := postgres.SafeNew(
+    "postgres://user:password@db.example.com/app?sslmode=verify-full",
+    postgres.WithSchema("myapp"),
+    postgres.WithPrefix("prefab_"),
+)
+if err != nil {
+    return err // Safe to log: no driver text, no part of the connection string.
+}
+s := prefab.New(prefab.WithPlugin(storage.Plugin(store)))
+```
+
+Prefer `SafeNew` to `New` (which panics with the same message).
+
+When the store cannot be opened the error is a `*postgres.ConnectError`. Its
+message is fixed text plus a coarse category, for example
+`failed to connect to PostgreSQL: authentication failed (...)`. The categories
+are `invalid connection string`, `could not resolve host`, `connection refused`,
+`timed out`, `network error`, `authentication failed`, `database does not
+exist`, `permission denied`, `TLS error` and `other`. The driver's own message
+is withheld because it quotes what it failed on, and with a malformed
+connection string (an unescaped `@`, `?`, `#` or space in the password) that
+can be part of the password. To see it while debugging:
+
+```go
+var ce *postgres.ConnectError
+if errors.As(err, &ce) {
+    fmt.Fprintln(os.Stderr, "DEBUG ONLY:", ce.Unredacted()) // may contain credentials
+}
+```
+
+Never log `Unredacted()` in production or return it to a client.
+
+## Table Names and Identifier Rules
+
+The SQL stores keep unregistered models in a shared table and give each model
+registered with `InitModel` its own table, named `<prefix><model name>`. The
+model name is the snake-cased plural of the struct name (`CapitalCity` becomes
+`capital_cities`), or the result of the model's `Name() string` method.
+
+Schema (`postgres.WithSchema`), prefix (`WithPrefix`) and registered model names
+end up in SQL text, so they must be plain identifiers:
+
+- The schema must match `^[A-Za-z_][A-Za-z0-9_]*$` and be at most 63 bytes.
+- The prefix (which may be empty) and the model name may contain only `A-Z`,
+  `a-z`, `0-9` and `_`. The table name they form together must start with a
+  letter or underscore and be at most 63 bytes. So `2fa_codes` is a valid model
+  name behind the prefix `prefab_`, but not with an empty prefix.
+- A model cannot be registered under the name `default` or `<prefix>default`
+  (in any mix of case). That is the shared table, and a model given it as its
+  own table could read and delete every other model's rows.
+- An invalid schema or prefix fails `SafeNew` (and panics `New`); an invalid
+  model name fails `InitModel`. The error wraps `storage.ErrInvalidIdentifier`.
+- PostgreSQL identifiers are lower-cased, as PostgreSQL itself does for
+  unquoted names: `WithPrefix("MyApp_")` uses tables named `myapp_...`.
+
+- A model is only given its own table once `InitModel` has created it; if that
+  fails the model stays in the shared table.
+
+Never build a schema, prefix or `Name()` from request data. Custom `Store`
+implementations that generate SQL should call `storage.ValidateIdentifier`,
+`storage.ValidateTablePrefix` and `storage.ValidateModelTableName` on what they
+build into statements, and quote it.
+
 ## Using Storage
 
 Access storage in your services:

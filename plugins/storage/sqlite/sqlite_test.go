@@ -57,31 +57,31 @@ func TestBuildListQuery(t *testing.T) {
 		{
 			"empty",
 			Vehicle{},
-			"SELECT value FROM custom_default WHERE entity_type = ?",
+			`SELECT value FROM "custom_default" WHERE entity_type = ?`,
 			[]any{"vehicles"},
 		},
 		{
 			"single field filter",
 			Vehicle{Type: "car"},
-			"SELECT value FROM custom_default WHERE entity_type = ? AND json_extract(value, '$.Type') = ?",
+			`SELECT value FROM "custom_default" WHERE entity_type = ? AND json_extract(value, '$.Type') = ?`,
 			[]any{"vehicles", "car"},
 		},
 		{
 			"two field filter",
 			Vehicle{Type: "car", Wheels: 4},
-			"SELECT value FROM custom_default WHERE entity_type = ? AND json_extract(value, '$.Type') = ? AND json_extract(value, '$.Wheels') = ?",
+			`SELECT value FROM "custom_default" WHERE entity_type = ? AND json_extract(value, '$.Type') = ? AND json_extract(value, '$.Wheels') = ?`,
 			[]any{"vehicles", "car", 4},
 		},
 		{
 			"zero pointer filter",
 			Vehicle{Mods: &emptyString},
-			"SELECT value FROM custom_default WHERE entity_type = ? AND json_extract(value, '$.Mods') = ?",
+			`SELECT value FROM "custom_default" WHERE entity_type = ? AND json_extract(value, '$.Mods') = ?`,
 			[]any{"vehicles", &emptyString},
 		},
 		{
 			"dedicated table",
 			Animal{Legs: 3},
-			"SELECT value FROM custom_animals WHERE json_extract(value, '$.Legs') = ?",
+			`SELECT value FROM "custom_animals" WHERE json_extract(value, '$.Legs') = ?`,
 			[]any{3},
 		},
 	}

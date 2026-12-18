@@ -77,6 +77,8 @@ When using the PostgreSQL storage implementation in your application, you can cu
 
 The migration file uses `prefab` as both the schema name and prefix, but these can be adjusted in your application configuration.
 
+The schema must be a plain identifier (`^[A-Za-z_][A-Za-z0-9_]*$`); the prefix and model names may contain only letters, digits and underscores, and prefix plus model name must start with a letter or underscore and be at most 63 bytes. The store rejects anything else, and a model cannot be named `default`. The store refers to tables by their lower-case names, so write migrations with unquoted or lower-case identifiers: a table created as `"MyApp_users"` (quoted, mixed case) will not be found.
+
 ## Using Migrations vs. Auto-Creation
 
 The PostgreSQL storage implementation offers two modes of operation:
@@ -91,7 +93,7 @@ Example:
 
 ```go
 // Production setup using migrations
-store := postgres.New(
+store, err := postgres.SafeNew(
     "postgres://user:password@localhost/dbname?sslmode=disable",
     postgres.WithSchema("prefab"),
     postgres.WithPrefix("myapp_"),

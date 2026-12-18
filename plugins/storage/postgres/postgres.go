@@ -12,12 +12,42 @@
 // ~/.postgresql/root.crt if that file exists and the system trust store
 // otherwise. Only use sslmode=disable for a local development database.
 //
+// # Identifiers
+//
+// The schema (WithSchema), the table prefix (WithPrefix) and the names of
+// models registered with InitModel become part of the SQL text, since
+// identifiers can not be query parameters. The schema must match
+// ^[A-Za-z_][A-Za-z0-9_]*$. The prefix (which may be empty) and model names
+// may contain only A-Z, a-z, 0-9 and _, and the table name they form together
+// must start with a letter or underscore and fit in PostgreSQL's 63 bytes; so
+// a model named "2fa_codes" is fine behind the prefix "prefab_". A model can
+// not be named "default" (in any case): that is the shared table. Anything
+// else is rejected when the store is created or the model is registered.
+//
+// Identifiers are also double-quoted in generated SQL, after being lower-cased.
+// PostgreSQL folds unquoted identifiers to lower case, which is how releases
+// before v0.7.0 created their tables, so the quoted lower-case names refer to
+// exactly the same tables. Tables and schemas created by hand must use
+// lower-case names: a schema created as "CaseSchema" (quoted) can not be
+// selected, rename it with ALTER SCHEMA "CaseSchema" RENAME TO caseschema.
+//
+// # Connection errors
+//
+// When the store can not be opened, SafeNew returns a *ConnectError (and New
+// panics with its message). The message is fixed text and a coarse category
+// such as "authentication failed"; it never contains text from the driver or
+// any part of the connection string. See ConnectError.Unredacted for the
+// detail.
+//
 // Examples:
 //
-//	store := postgres.New(
+//	store, err := postgres.SafeNew(
 //		"postgres://user:password@db.example.com/dbname?sslmode=verify-full&sslrootcert=/path/to/ca.pem",
 //		postgres.WithPrefix("prefab_"),
 //	)
+//	if err != nil {
+//		return err
+//	}
 //
 //	// Use with the storage plugin
 //	server := prefab.New(
@@ -33,6 +63,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/storage"
@@ -42,7 +73,9 @@ import (
 // Option is a functional option for configuring the store.
 type Option func(*store)
 
-// WithPrefix overrides the default prefix for table names.
+// WithPrefix overrides the default prefix for table names. The prefix must be
+// empty or match ^[A-Za-z_][A-Za-z0-9_]*$; New and SafeNew fail otherwise. It
+// is lower-cased when used, as PostgreSQL does for unquoted identifiers.
 func WithPrefix(prefix string) Option {
 	return func(s *store) {
 		s.prefix = prefix
@@ -50,7 +83,9 @@ func WithPrefix(prefix string) Option {
 }
 
 // WithSchema sets the PostgreSQL schema to use for tables.
-// By default, tables are created in the public schema.
+// By default, tables are created in the public schema. The schema must match
+// ^[A-Za-z_][A-Za-z0-9_]*$; New and SafeNew fail otherwise. It is lower-cased
+// when used, as PostgreSQL does for unquoted identifiers.
 func WithSchema(schema string) Option {
 	return func(s *store) {
 		s.schema = schema
@@ -68,7 +103,14 @@ func WithAutoCreateTables(autoCreate bool) Option {
 
 // New returns a store that provides PostgreSQL backed storage, the table will be
 // created optimistically on initialization. Any errors are considered
-// non-recoverable and will panic, unless SafeNew is used instead.
+// non-recoverable and will panic.
+//
+// Prefer SafeNew, which returns the error so that the application can decide
+// how to report it and shut down. The panic value is the message of the error
+// SafeNew returns, which for a connection failure is the fixed text of a
+// ConnectError: it never contains driver output or any part of the connection
+// string. To see the driver's error, call SafeNew and use
+// ConnectError.Unredacted.
 func New(connString string, opts ...Option) storage.Store {
 	store, err := SafeNew(connString, opts...)
 	if err != nil {
@@ -77,22 +119,17 @@ func New(connString string, opts ...Option) storage.Store {
 	return store
 }
 
-// SafeNew is like New but returns errors instead of panicking.
-// This is useful for testing or when you want to handle connection errors.
+// SafeNew is like New but returns errors instead of panicking. It is the
+// preferred constructor.
+//
+// An invalid schema or prefix option is reported before connecting, with an
+// error wrapping storage.ErrInvalidIdentifier that quotes the option value.
+// Every other failure (a connection string that does not parse, a failed
+// connection or login, a failure creating the schema and shared table) is
+// returned as a *ConnectError, whose message has no driver text and no part
+// of the connection string.
 func SafeNew(connString string, opts ...Option) (storage.Store, error) {
-	db, err := sql.Open("postgres", connString)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open PostgreSQL connection: %w", err)
-	}
-
-	// Test the connection
-	if err := db.PingContext(context.Background()); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to connect to PostgreSQL: %w", err)
-	}
-
 	s := &store{
-		db:               db,
 		prefix:           "prefab_",
 		schema:           "public",
 		tables:           map[string]bool{},
@@ -101,10 +138,29 @@ func SafeNew(connString string, opts ...Option) (storage.Store, error) {
 	for _, opt := range opts {
 		opt(s)
 	}
+	// Check the options before touching the database: the schema and prefix
+	// are built into every statement.
+	if err := s.validateConfig(); err != nil {
+		return nil, err
+	}
+
+	connector, err := pq.NewConnector(connString)
+	if err != nil {
+		return nil, newConnStringError(err)
+	}
+	db := sql.OpenDB(connector)
+
+	// Test the connection
+	if err := db.PingContext(context.Background()); err != nil {
+		db.Close()
+		return nil, newConnectError(stageConnect, err)
+	}
+
+	s.db = db
 	if s.autoCreateTables {
 		if err := s.ensureDefaultTable(); err != nil {
 			db.Close()
-			return nil, err
+			return nil, newConnectError(stageSchema, err)
 		}
 	}
 	return s, nil
@@ -114,19 +170,76 @@ type store struct {
 	db               *sql.DB
 	prefix           string
 	schema           string
-	tables           map[string]bool
 	autoCreateTables bool
+
+	mu     sync.RWMutex    // Guards tables.
+	tables map[string]bool // Models with a dedicated table, by storage.Name.
+}
+
+// validateConfig checks the identifiers that come from options.
+func (s *store) validateConfig() error {
+	if err := storage.ValidateIdentifier("PostgreSQL schema (postgres.WithSchema)", s.schema); err != nil {
+		return err
+	}
+	return storage.ValidateTablePrefix(s.prefix)
+}
+
+// quoteIdent returns name as a double-quoted PostgreSQL identifier.
+//
+// The name is lower-cased first. PostgreSQL folds unquoted identifiers to lower
+// case and earlier releases did not quote, so existing tables have lower-case
+// names; quoting without folding would make WithPrefix("MyApp_") look for
+// "MyApp_default" and miss the existing myapp_default. For the ASCII names
+// that pass validation, strings.ToLower is exactly PostgreSQL's folding.
+//
+// Quoting is defence in depth: identifiers are validated before they get here,
+// but a quoted identifier with doubled quotes can not break out of its position
+// in the statement even if validation were bypassed.
+//
+// pq.QuoteIdentifier cuts a name off at a NUL byte, which would silently
+// turn one name into another. Validation rejects NUL, so one here means that
+// validation was bypassed: quoteIdent panics rather than address the wrong
+// table.
+func quoteIdent(name string) string {
+	if strings.IndexByte(name, 0) >= 0 {
+		panic("postgres: NUL byte in an SQL identifier")
+	}
+	return pq.QuoteIdentifier(strings.ToLower(name))
+}
+
+// qualified returns the quoted, schema-qualified name of the table for name.
+func (s *store) qualified(name string) string {
+	return quoteIdent(s.schema) + "." + quoteIdent(s.prefix+name)
+}
+
+// derived returns the quoted name of an index or trigger belonging to the
+// table for name, e.g. derived("idx_", "users", "_value").
+func (s *store) derived(before, name, after string) string {
+	return quoteIdent(before + s.prefix + name + after)
 }
 
 // From ModelInitializer interface. Sets up dedicated table for the model.
 func (s *store) InitModel(model storage.Model) error {
 	name := storage.Name(model)
-	s.tables[name] = true
+	// The name becomes part of a table name, so it is checked here, before the
+	// model is registered or any SQL is built.
+	if err := storage.ValidateModelTableName(s.prefix, name); err != nil {
+		return err
+	}
 
 	// Only create the table if auto-creation is enabled
 	if s.autoCreateTables {
-		return s.ensureTable(name)
+		if err := s.ensureTable(name); err != nil {
+			return err
+		}
 	}
+
+	// Registered only once its table exists: until then, and if creating the
+	// table failed, the model stays in the shared table rather than being
+	// pointed at a table that is not there.
+	s.mu.Lock()
+	s.tables[name] = true
+	s.mu.Unlock()
 	return nil
 }
 
@@ -304,10 +417,13 @@ func (s *store) Exists(ctx context.Context, id string, model storage.Model) (boo
 
 func (s *store) tableName(model storage.Model) (string, bool) {
 	name := storage.Name(model)
-	if _, ok := s.tables[name]; !ok {
-		return s.schema + "." + s.prefix + "default", true
+	s.mu.RLock()
+	dedicated := s.tables[name]
+	s.mu.RUnlock()
+	if !dedicated {
+		return s.qualified(storage.SharedTableName), true
 	}
-	return s.schema + "." + s.prefix + name, false
+	return s.qualified(name), false
 }
 
 func (s *store) insert(ctx context.Context, upsert bool, models ...storage.Model) error {
@@ -377,14 +493,18 @@ func (s *store) insert(ctx context.Context, upsert bool, models ...storage.Model
 
 func (s *store) ensureDefaultTable() error {
 	ctx := context.Background()
+	schema := quoteIdent(s.schema)
+	table := s.qualified(storage.SharedTableName)
+	trigger := s.derived("update_", storage.SharedTableName, "_timestamp")
+
 	// First ensure schema exists
-	_, err := s.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+s.schema+`;`)
+	_, err := s.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schema+`;`)
 	if err != nil {
 		return fmt.Errorf("failed to create schema: %w", err)
 	}
 
 	// Create default table with proper constraints and types
-	_, err = s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+s.schema+`.`+s.prefix+`default (
+	_, err = s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+table+` (
 		id TEXT NOT NULL,
 		entity_type TEXT NOT NULL,
 		value JSONB NOT NULL,
@@ -397,22 +517,22 @@ func (s *store) ensureDefaultTable() error {
 	}
 
 	// Create index on entity_type
-	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_`+s.prefix+`default_entity_type
-		ON `+s.schema+`.`+s.prefix+`default(entity_type);`)
+	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+s.derived("idx_", storage.SharedTableName, "_entity_type")+`
+		ON `+table+`(entity_type);`)
 	if err != nil {
 		return fmt.Errorf("failed to create entity_type index: %w", err)
 	}
 
 	// Create GIN index on JSONB value
-	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_`+s.prefix+`default_value
-		ON `+s.schema+`.`+s.prefix+`default USING GIN (value jsonb_path_ops);`)
+	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+s.derived("idx_", storage.SharedTableName, "_value")+`
+		ON `+table+` USING GIN (value jsonb_path_ops);`)
 	if err != nil {
 		return fmt.Errorf("failed to create JSONB index: %w", err)
 	}
 
 	// Create update timestamp function if it doesn't exist
 	_, err = s.db.ExecContext(ctx, `
-		CREATE OR REPLACE FUNCTION `+s.schema+`.update_timestamp()
+		CREATE OR REPLACE FUNCTION `+schema+`.update_timestamp()
 		RETURNS TRIGGER AS $$
 		BEGIN
 			NEW.updated_at = NOW();
@@ -426,13 +546,13 @@ func (s *store) ensureDefaultTable() error {
 
 	// Create trigger for automatic timestamp updates
 	_, err = s.db.ExecContext(ctx, `
-		DROP TRIGGER IF EXISTS update_`+s.prefix+`default_timestamp
-		ON `+s.schema+`.`+s.prefix+`default;
+		DROP TRIGGER IF EXISTS `+trigger+`
+		ON `+table+`;
 
-		CREATE TRIGGER update_`+s.prefix+`default_timestamp
-		BEFORE UPDATE ON `+s.schema+`.`+s.prefix+`default
+		CREATE TRIGGER `+trigger+`
+		BEFORE UPDATE ON `+table+`
 		FOR EACH ROW
-		EXECUTE FUNCTION `+s.schema+`.update_timestamp();
+		EXECUTE FUNCTION `+schema+`.update_timestamp();
 	`)
 	if err != nil {
 		return fmt.Errorf("failed to create timestamp trigger: %w", err)
@@ -443,14 +563,18 @@ func (s *store) ensureDefaultTable() error {
 
 func (s *store) ensureTable(tableName string) error {
 	ctx := context.Background()
+	schema := quoteIdent(s.schema)
+	table := s.qualified(tableName)
+	trigger := s.derived("update_", tableName, "_timestamp")
+
 	// First ensure schema exists
-	_, err := s.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+s.schema+`;`)
+	_, err := s.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schema+`;`)
 	if err != nil {
 		return errors.Errorf("failed to create schema: %w", err)
 	}
 
 	// Create model-specific table with proper constraints and types
-	_, err = s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+s.schema+`.`+s.prefix+tableName+` (
+	_, err = s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+table+` (
 		id TEXT NOT NULL PRIMARY KEY,
 		value JSONB NOT NULL,
 		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -461,15 +585,15 @@ func (s *store) ensureTable(tableName string) error {
 	}
 
 	// Create GIN index on JSONB value
-	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_`+s.prefix+tableName+`_value
-		ON `+s.schema+`.`+s.prefix+tableName+` USING GIN (value jsonb_path_ops);`)
+	_, err = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+s.derived("idx_", tableName, "_value")+`
+		ON `+table+` USING GIN (value jsonb_path_ops);`)
 	if err != nil {
 		return errors.Errorf("failed to create JSONB index for [%s]: %w", tableName, err)
 	}
 
 	// Ensure the update timestamp function exists
 	_, err = s.db.ExecContext(ctx, `
-		CREATE OR REPLACE FUNCTION `+s.schema+`.update_timestamp()
+		CREATE OR REPLACE FUNCTION `+schema+`.update_timestamp()
 		RETURNS TRIGGER AS $$
 		BEGIN
 			NEW.updated_at = NOW();
@@ -483,13 +607,13 @@ func (s *store) ensureTable(tableName string) error {
 
 	// Create trigger for automatic timestamp updates
 	_, err = s.db.ExecContext(ctx, `
-		DROP TRIGGER IF EXISTS update_`+s.prefix+tableName+`_timestamp
-		ON `+s.schema+`.`+s.prefix+tableName+`;
+		DROP TRIGGER IF EXISTS `+trigger+`
+		ON `+table+`;
 
-		CREATE TRIGGER update_`+s.prefix+tableName+`_timestamp
-		BEFORE UPDATE ON `+s.schema+`.`+s.prefix+tableName+`
+		CREATE TRIGGER `+trigger+`
+		BEFORE UPDATE ON `+table+`
 		FOR EACH ROW
-		EXECUTE FUNCTION `+s.schema+`.update_timestamp();
+		EXECUTE FUNCTION `+schema+`.update_timestamp();
 	`)
 	if err != nil {
 		return errors.Errorf("failed to create timestamp trigger for [%s]: %w", tableName, err)
@@ -519,8 +643,11 @@ func (s *store) buildListQuery(model storage.Model) (string, []interface{}) {
 
 		// Only include fields that are non-nil pointers or are non-zero values.
 		if (field.Kind() == reflect.Ptr && !field.IsNil()) || (!field.IsZero() && field.Kind() != reflect.Ptr) {
+			// The field name is built into the statement as a string literal.
+			// Reflection only yields Go identifiers, which can not contain a
+			// quote; quotes are doubled regardless.
 			// In PostgreSQL, we use the JSON path notation for JSONB fields
-			w := fmt.Sprintf("value->>'%s' = $%d", typeField.Name, paramIdx)
+			w := fmt.Sprintf("value->>'%s' = $%d", strings.ReplaceAll(typeField.Name, "'", "''"), paramIdx)
 			whereClauses = append(whereClauses, w)
 
 			// For postgres, we need to convert the value to string for JSONB comparison

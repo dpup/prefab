@@ -1,14 +1,29 @@
 // Package sqlite provides a SQLite implementation of storage.Store
 // interface.
 //
+// # Identifiers
+//
+// The table prefix (WithPrefix) and the names of models registered with
+// InitModel become part of the SQL text, since identifiers can not be query
+// parameters. The prefix (which may be empty) and model names may contain only
+// A-Z, a-z, 0-9 and _, and the table name they form together must start with a
+// letter or underscore and be at most 63 bytes; so a model named "2fa_codes"
+// is fine behind the prefix "prefab_". A model can not be named "default" (in
+// any case): that is the shared table. Anything else is rejected when the
+// store is created or the model is registered. Identifiers are also double-quoted in
+// generated SQL; SQLite matches table names case-insensitively whether or not
+// they are quoted, so tables created by earlier releases are found as before.
+//
+// # Data at rest
+//
+// The database file is not encrypted. Protect it with file permissions and
+// disk or volume encryption, as you would any file holding application data.
+//
 // Examples:
 //
-//	store := sqlitestore.New(
-//		"file:test.s3db",
-//		sqlitestore.WithTableName("plugin_store"),
-//	)
+//	store, err := sqlite.SafeNew("file:test.s3db", sqlite.WithPrefix("myapp_"))
 //
-//	store := sqlitestore.New(":memory:")
+//	store := sqlite.New(":memory:")
 //
 //nolint:gosec // Reports on G202. SQL string concat used to parameterize table.
 package sqlite
@@ -20,6 +35,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/storage"
@@ -31,7 +47,9 @@ import (
 // Option is a functional option for configuring the store.
 type Option func(*store)
 
-// WithPrefix overides the default prefix for table names.
+// WithPrefix overides the default prefix for table names. The prefix must be
+// empty or match ^[A-Za-z_][A-Za-z0-9_]*$; New panics and SafeNew returns an
+// error otherwise.
 func WithPrefix(prefix string) Option {
 	return func(s *store) {
 		s.prefix = prefix
@@ -40,35 +58,92 @@ func WithPrefix(prefix string) Option {
 
 // New returns a store that provides sqlite backed storage, the table will be
 // created optimistically on initialization. Any errors are considered
-// non-recoverable and will panic.
+// non-recoverable and will panic. Prefer SafeNew, which returns the error.
 func New(conn string, opts ...Option) storage.Store {
-	db, err := sql.Open("sqlite", conn)
+	s, err := SafeNew(conn, opts...)
 	if err != nil {
-		panic("failed to open sqlite connection: " + err.Error())
+		panic(err.Error())
 	}
+	return s
+}
+
+// SafeNew is like New but returns errors instead of panicking. It is the
+// preferred constructor.
+//
+// Errors from opening the database carry the driver's message, which can
+// include the file name and the values of options given in conn (for example
+// `unknown _txlock "..."` or `no such vfs: ...`). An SQLite connection string
+// holds a path and options, not credentials, so these are not hidden; do not
+// put anything secret in it.
+func SafeNew(conn string, opts ...Option) (storage.Store, error) {
 	s := &store{
-		db:     db,
 		prefix: "prefab_",
 		tables: map[string]bool{},
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
-	s.ensureDefaultTable()
-	return s
+	// Check the options before touching the database: the prefix is built into
+	// every statement.
+	if err := storage.ValidateTablePrefix(s.prefix); err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", conn)
+	if err != nil {
+		return nil, errors.Errorf("failed to open sqlite connection: %w", err)
+	}
+	s.db = db
+	if err := s.ensureDefaultTable(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 type store struct {
 	db     *sql.DB
 	prefix string
-	tables map[string]bool
+
+	mu     sync.RWMutex    // Guards tables.
+	tables map[string]bool // Models with a dedicated table, by storage.Name.
+}
+
+// quoteIdent returns name as a double-quoted SQLite identifier. Identifiers
+// are validated before they get here; quoting is defence in depth, so that a
+// name can not break out of its position in the statement even if validation
+// were bypassed. SQLite compares table names case-insensitively with or
+// without quotes, so quoting does not change which table a name refers to.
+//
+// SQLite reads statement text up to the first NUL byte, so a name containing
+// one would be cut short and become a different name. Validation rejects NUL,
+// so one here means that validation was bypassed: quoteIdent panics rather
+// than address the wrong table.
+func quoteIdent(name string) string {
+	if strings.IndexByte(name, 0) >= 0 {
+		panic("sqlite: NUL byte in an SQL identifier")
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // From ModelInitializer interface. Sets up dedicated for the model.
 func (s *store) InitModel(model storage.Model) error {
 	name := storage.Name(model)
+	// The name becomes part of a table name, so it is checked here, before the
+	// model is registered or any SQL is built.
+	if err := storage.ValidateModelTableName(s.prefix, name); err != nil {
+		return err
+	}
+	if err := s.ensureTable(name); err != nil {
+		return err
+	}
+	// Registered only once its table exists: if creating the table failed the
+	// model stays in the shared table rather than being pointed at a table
+	// that is not there.
+	s.mu.Lock()
 	s.tables[name] = true
-	return s.ensureTable(name)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *store) Create(ctx context.Context, models ...storage.Model) error {
@@ -231,10 +306,13 @@ func (s *store) Exists(ctx context.Context, id string, model storage.Model) (boo
 
 func (s *store) tableName(model storage.Model) (string, bool) {
 	name := storage.Name(model)
-	if _, ok := s.tables[name]; !ok {
-		return s.prefix + "default", true
+	s.mu.RLock()
+	dedicated := s.tables[name]
+	s.mu.RUnlock()
+	if !dedicated {
+		return quoteIdent(s.prefix + storage.SharedTableName), true
 	}
-	return s.prefix + name, false
+	return quoteIdent(s.prefix + name), false
 }
 
 func (s *store) insert(ctx context.Context, upsert bool, models ...storage.Model) error {
@@ -284,8 +362,8 @@ func (s *store) insert(ctx context.Context, upsert bool, models ...storage.Model
 	return nil
 }
 
-func (s *store) ensureDefaultTable() {
-	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS `+s.prefix+`default (
+func (s *store) ensureDefaultTable() error {
+	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS `+quoteIdent(s.prefix+storage.SharedTableName)+` (
 		id TEXT,
 		entity_type TEXT,
 		value BLOB,
@@ -294,12 +372,13 @@ func (s *store) ensureDefaultTable() {
 		PRIMARY KEY (id, entity_type)
 	);`)
 	if err != nil {
-		panic("failed to create default table: " + err.Error())
+		return errors.Errorf("failed to create default table: %w", err)
 	}
+	return nil
 }
 
 func (s *store) ensureTable(tableName string) error {
-	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS `+s.prefix+tableName+` (
+	_, err := s.db.ExecContext(context.Background(), `CREATE TABLE IF NOT EXISTS `+quoteIdent(s.prefix+tableName)+` (
 		id TEXT,
 		value BLOB,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -330,7 +409,10 @@ func (s *store) buildListQuery(model storage.Model) (string, []any) {
 
 		// Only include fields that are non-nil pointers or are non-zero values.
 		if (field.Kind() == reflect.Ptr && !field.IsNil()) || (!field.IsZero() && field.Kind() != reflect.Ptr) {
-			w := fmt.Sprintf("json_extract(value, '$.%s') = ?", typeField.Name)
+			// The field name is built into the statement as a string literal.
+			// Reflection only yields Go identifiers, which can not contain a
+			// quote; quotes are doubled regardless.
+			w := fmt.Sprintf("json_extract(value, '$.%s') = ?", strings.ReplaceAll(typeField.Name, "'", "''"))
 			whereClauses = append(whereClauses, w)
 			params = append(params, field.Interface())
 		}
