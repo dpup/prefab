@@ -108,6 +108,55 @@ s := prefab.New(
 )
 ```
 
+Templates are parsed with `html/template` and receive your data as `.Data` and
+a restricted view of configuration as `.Config`. Only `name` and `address` are
+readable by default; expose more with `templates.exposeConfig` or
+`templates.WithExposedConfig`:
+
+```yaml
+templates:
+  exposeConfig:
+    - app            # app.version, app.support.email, ...
+    - auth.expiration
+```
+
+```html
+<p>{{.Config.name}} v{{index .Config "app.version"}}</p>
+```
+
+How an entry is treated depends on whether it names a key or a prefix:
+
+- **Registered secrets are never exposed.** Keys registered with
+  `prefab.ConfigKeyInfo{Secret: true}` (prefab does this for `auth.signingKey`,
+  `auth.magiclink.signingKey`, `auth.google.secret`, `email.smtp.password` and
+  `server.csrfSigningKey`; do it for your own credentials) cannot be listed
+  (startup error) and are skipped under a prefix.
+- **An exact entry (`auth.expiration`) is exposed as it is**, without any check
+  of its name or value. Only list keys whose values may appear in output.
+- **A prefix entry (`app`) exposes the keys beneath it through a conservative
+  filter**: keys whose name looks like a secret (`secret`, `password`, `pass`,
+  `pwd`, `token`, `...Key`, `dsn`, `salt`, `pepper`, `webhook`, `cert`,
+  `...Auth`, ignoring case and separators) or whose value looks like a
+  credential (PEM block, URL with user information, `user:pass@host`,
+  `password=`/`api_key=` parameters, `Basic`/`Bearer` values, common token
+  prefixes) are skipped, and logged by name when templates load. Add an exact
+  entry for a skipped key that is not a secret, such as `app.passwordResetUrl`.
+- Only plain values (strings, numbers, booleans, lists and string-keyed maps of
+  those) are exposed.
+- The allow-list is fixed when the plugin is constructed; values are read on
+  every `Render`.
+
+`.Config` is a flat map keyed by the full dotted name: write
+`{{index .Config "app.version"}}`, not `{{.Config.app.version}}`.
+
+A template file that reads a literal key that is not exposed fails to load with
+an error that names the template and the key; inside a `{{define}}` block this
+is logged as a warning instead, since the dot may be other data. The check is
+best effort (it does not see computed keys, or `.Config` reached through a
+variable, `with`, `range`, a pipeline or `{{template}}`) and is not what
+protects configuration: unexposed keys always render as empty. Pass anything
+else a template needs through the data given to `Render`.
+
 ## Creating Custom Plugins
 
 To create a custom plugin:
@@ -164,6 +213,7 @@ func init() {
             Key:         "myplugin.apiKey",
             Description: "API key for external service",
             Type:        "string",
+            Secret:      true, // never exposed to templates
         },
         prefab.ConfigKeyInfo{
             Key:         "myplugin.timeout",

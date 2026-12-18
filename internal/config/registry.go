@@ -16,6 +16,10 @@ type ConfigKeyInfo struct {
 	Default     interface{} // Optional default value
 	Deprecated  bool        // If true, this key is deprecated
 	ReplacedBy  string      // If deprecated, the new key to use instead
+	// Secret marks a key whose value is a credential (a signing key, password,
+	// client secret, DSN with a password, ...). Secret keys are never exposed
+	// to templates.
+	Secret bool
 }
 
 // registry holds all known configuration keys
@@ -185,4 +189,20 @@ func HasRegisteredPrefix(key string) bool {
 		}
 	}
 	return false
+}
+
+// SecretKeys returns the registered config keys that are marked Secret,
+// sorted alphabetically.
+func SecretKeys() []string {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+
+	var keys []string
+	for k, info := range registry {
+		if info.Secret {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }

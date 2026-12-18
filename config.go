@@ -208,12 +208,17 @@ func applyEnvList(key string) {
 // (RegisterDeprecatedKey) is split as well. Register list keys in an init()
 // function, or otherwise before the first read.
 //
+// Set Secret on keys that hold credentials (signing keys, passwords, client
+// secrets, connection strings with a password). A secret key can never be
+// exposed to templates, whatever `templates.exposeConfig` says.
+//
 // Example:
 //
 //	prefab.RegisterConfigKey(prefab.ConfigKeyInfo{
 //	    Key:         "auth.signingKey",
 //	    Description: "JWT signing key for identity tokens",
 //	    Type:        "string",
+//	    Secret:      true,
 //	})
 func RegisterConfigKey(info ConfigKeyInfo) {
 	config.RegisterConfigKey(info)
@@ -407,6 +412,7 @@ func registerServerAndTLSConfigKeys() {
 			Key:         "server.csrfSigningKey",
 			Description: "Key used to sign CSRF tokens",
 			Type:        "string",
+			Secret:      true,
 		},
 
 		// HTTP server limits
