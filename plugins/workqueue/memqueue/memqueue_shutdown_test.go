@@ -305,9 +305,10 @@ func TestQueue_ShutdownHonoursDeadline(t *testing.T) {
 		queue.Enqueue("queued", i)
 	}
 
+	// Taken before the deadline is set, so the elapsed time cannot read short.
+	begin := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	begin := time.Now()
 	var err error
 	within(t, "Shutdown", func() { err = queue.Shutdown(ctx) })
 	require.Error(t, err)
