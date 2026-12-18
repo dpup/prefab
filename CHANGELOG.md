@@ -562,6 +562,7 @@ finished. More breaking changes will be added to this list before it ships.
 - Google id token validation failures and upload backend failures are logged once instead of twice.
 - `auth.Plugin()` no longer panics with `invalid value: auth.expiration=0s` when `auth.expiration` is not set by a config file or the environment. The 24h default applies regardless of when the plugin is constructed.
 - `memstore`: `List` could deadlock the store when another goroutine wrote at the same time.
+- `Server.Shutdown` can be called before or while `Server.Start` is starting up. It used to crash with a nil pointer dereference in whichever of the two lost the race. A `Start` that runs after `Shutdown` returns nil without serving.
 
 ### Documentation
 

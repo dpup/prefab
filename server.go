@@ -308,31 +308,9 @@ func (s *Server) Start() error {
 		}
 	})
 
-	if s.certFile != "" {
-		srv.Handler = handler
-		srv.TLSConfig = tlsConfigWithMinVersion(s.tlsMinVersion)
-		logging.Infof(s.baseContext, "🚀  Listening for traffic on https://%s\n", addr)
-		if !s.publishHTTPServer(srv) {
-			// Shutdown was called before the server started serving.
-			_ = ln.Close()
-			return nil
-		}
-		err = srv.ServeTLS(ln, s.certFile, s.keyFile)
-	} else {
-		// Enable cleartext HTTP/2 (h2c) alongside HTTP/1.1 so that gRPC traffic
-		// works without TLS. This replaces the deprecated h2c.NewHandler wrapper.
-		protocols := new(http.Protocols)
-		protocols.SetHTTP1(true)
-		protocols.SetUnencryptedHTTP2(true)
-		srv.Handler = handler
-		srv.Protocols = protocols
-		logging.Infof(s.baseContext, "🚀  Listening for traffic on http://%s\n", addr)
-		if !s.publishHTTPServer(srv) {
-			// Shutdown was called before the server started serving.
-			_ = ln.Close()
-			return nil
-		}
-		err = srv.Serve(ln)
+	stopped, err := s.serve(srv, ln, handler, addr)
+	if stopped {
+		return nil
 	}
 
 	if !errors.Is(err, http.ErrServerClosed) {
@@ -341,6 +319,34 @@ func (s *Server) Start() error {
 
 	<-done
 	return nil
+}
+
+// serve publishes srv and serves ln until the server is shut down. stopped is
+// true when Shutdown was called before the server started serving.
+func (s *Server) serve(srv *http.Server, ln net.Listener, handler http.Handler, addr string) (stopped bool, err error) {
+	srv.Handler = handler
+	scheme := "https"
+	if s.certFile != "" {
+		srv.TLSConfig = tlsConfigWithMinVersion(s.tlsMinVersion)
+	} else {
+		// Enable cleartext HTTP/2 (h2c) alongside HTTP/1.1 so that gRPC traffic
+		// works without TLS. This replaces the deprecated h2c.NewHandler wrapper.
+		scheme = "http"
+		srv.Protocols = new(http.Protocols)
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
+	}
+
+	if !s.publishHTTPServer(srv) {
+		// Shutdown was called before the server started serving.
+		_ = ln.Close()
+		return true, nil
+	}
+	logging.Infof(s.baseContext, "🚀  Listening for traffic on %s://%s\n", scheme, addr)
+	if s.certFile != "" {
+		return false, srv.ServeTLS(ln, s.certFile, s.keyFile)
+	}
+	return false, srv.Serve(ln)
 }
 
 // publishHTTPServer makes srv the server that Shutdown stops. It reports false
