@@ -119,13 +119,22 @@ oauth.Client{
 
 - `redirect_uri` is required and must exactly equal a registered URI. Unknown clients and unregistered URIs get a `400`, never a redirect.
 - Other errors are redirected to the validated URI with `error` and `state`.
-- PKCE is enforced by default (`oauth.enforcePkce`): public clients must send an `S256` challenge, and `plain` is refused for every client.
+- PKCE is enforced by default (`oauth.enforcePkce`): public clients must send an `S256` challenge, and `plain` is refused for every client. The value may be `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no`, `on`/`off` (any case); a missing key enforces, and anything else is a startup error naming the key (a warning only when `WithEnforcePKCE` is used, which wins).
 - Codes are single use and bound to client, redirect URI and PKCE verifier. Single use holds across instances only if the `TokenStore` implements the optional `oauth.CodeConsumer` (`ConsumeCode(ctx, digest) (TokenInfo, error)`: atomic delete-and-return, `oauth.ErrInvalidGrant` when absent). A `TokenStore` must report a missing record with `oauth.ErrInvalidGrant`; any other error becomes a 500.
 - Redirect URIs must be absolute, without spaces, control characters or a fragment, and not `javascript:`, `data:`, `vbscript:` or `file:`. Custom app schemes and loopback `http://` are fine. The response is appended to the registered URI; its existing query is kept as is.
 
 ### Scope Validation
 
-Clients can only request scopes listed in their `Scopes` field. If `Scopes` is empty, all scopes are allowed.
+Clients can only be granted scopes listed in their `Scopes` field. **If `Scopes` is empty the client is granted no scopes** (before v0.7.0 an empty list allowed every scope): a request naming a scope fails with `invalid_scope`, and a request with no scope yields a token with no scopes, which fails every `RequireScope` check.
+
+- Always list `Scopes` on a client that needs any. `Scopes: []string{"read write"}` is rejected at registration; list each scope as its own entry.
+- `AllowAnyScope: true` is the explicit opt-in to "any scope". Avoid it: the client can then obtain every scope the application checks. It cannot be combined with `Scopes`, logs a startup warning for `WithClient` clients, and is `false` for clients from a `ClientStore` that does not persist it. Never set it from user input.
+- `WithDefinedScopes("read", "write", ...)` optionally declares the server's full scope set: nothing outside it is ever granted, `Build` panics if a `WithClient` client lists an undefined (e.g. misspelt) scope, and the set is published as `scopes_supported`.
+- A request is granted exactly what it asks for or fails with `invalid_scope`; scopes are never silently dropped. Scopes are separated by spaces only, are case-sensitive and match exactly (no wildcards). Tabs, newlines, non-ASCII, `"` and `\` are rejected; a comma is part of a scope name, not a separator. Duplicates and extra spaces are normalised away.
+- The consent page shows exactly the scopes that will be granted and the approval is bound to them.
+- Refresh: the new token gets the grant's scope cut down to what the client may be granted now (and to the requested scope, if one is sent). After removing a scope from a client its refreshes succeed without that scope (downscoped, logged with `client_id`), and the scope does not come back to existing grants if the client is given it again. `invalid_scope` only when the request names a scope outside that intersection, or when the grant had scopes and none is left: so a client with no `Scopes` and no `AllowAnyScope` cannot refresh a grant that has scopes. Already-issued access tokens keep their scopes until they expire.
+- Limits: `scope` at most 1,000 bytes and 50 distinct scopes (`invalid_scope`), for every client; request bodies to the token, authorize, revoke and introspect endpoints at most 64 KB (`413`).
+- `HasScope`, `HasAnyScope`, `HasAllScopes`, `RequireScope` and `RequireAnyScope` take one scope name per argument and fail closed: no token, no scopes, an empty name or an empty list of names never passes.
 
 ## Issuer
 

@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	stderrors "errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -125,7 +126,15 @@ func (p *OAuthPlugin) validateAuthorizeTarget(w http.ResponseWriter, r *http.Req
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "Method not allowed")
 		return nil, authorizeParams{}, false
 	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestFormBytes)
+	}
 	if err := r.ParseForm(); err != nil {
+		var tooLarge *http.MaxBytesError
+		if stderrors.As(err, &tooLarge) {
+			writeOAuthError(w, http.StatusRequestEntityTooLarge, "invalid_request", "The request body is too large")
+			return nil, authorizeParams{}, false
+		}
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The request could not be parsed")
 		return nil, authorizeParams{}, false
 	}
@@ -177,6 +186,10 @@ func (p *OAuthPlugin) authorize(w http.ResponseWriter, r *http.Request, client *
 		fail("invalid_scope", "The requested scope is not allowed for this client")
 		return
 	}
+	// From here on the request's scope is the validated, normalised one: it
+	// is what the consent page shows, what the approval is bound to and what
+	// the code is issued for.
+	params.Scope = scope
 
 	// 3. Who is the user? Not whoever a token was issued for.
 	if reason := nonSessionCredential(r); reason != "" {
@@ -203,7 +216,7 @@ func (p *OAuthPlugin) authorize(w http.ResponseWriter, r *http.Request, client *
 	ti, err := p.server.GetAuthorizeToken(ctx, &server.AuthorizeRequest{
 		ResponseType:        oauth2.Code,
 		ClientID:            client.ID,
-		Scope:               scope,
+		Scope:               params.Scope,
 		RedirectURI:         params.RedirectURI,
 		State:               params.State,
 		UserID:              userID,

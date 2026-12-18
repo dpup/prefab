@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dpup/prefab"
@@ -47,9 +50,13 @@ type OAuthPlugin struct {
 	enforcePKCE        *bool // nil means use config, non-nil means use this value
 	legacyRawLookup    *bool // nil means use config, non-nil means use this value
 
-	staticClients   []Client
-	userClientStore ClientStore
-	userTokenStore  TokenStore
+	staticClients []Client
+	definedScopes []string // nil means the server does not define a scope set
+	// refreshScopeWarned records the clients a refresh scope warning has
+	// been logged for, see logRefreshScope.
+	refreshScopeWarned sync.Map
+	userClientStore    ClientStore
+	userTokenStore     TokenStore
 
 	// usingMemoryTokenStore is true when no token store was supplied and the
 	// default in-memory store is in use. Tracked so Init can warn operators.
@@ -92,6 +99,35 @@ func (b *Builder) WithClient(client Client) *Builder {
 		client.CreatedAt = time.Now()
 	}
 	b.plugin.staticClients = append(b.plugin.staticClients, client)
+	return b
+}
+
+// WithDefinedScopes declares the complete set of scopes this server issues.
+// It is optional. When it is used:
+//
+//   - a scope outside the set is never granted, to any client, including one
+//     with AllowAnyScope (for which "any" then means any defined scope);
+//   - startup fails if a client passed to WithClient lists a scope outside
+//     the set, which catches a misspelt scope in a registration;
+//   - the set is advertised as scopes_supported in the server metadata.
+//
+// Without it the plugin has no list of valid scopes: each client's Scopes is
+// the only limit, and a misspelt entry there is simply a scope no endpoint
+// checks for. Calls accumulate. Calling it with no scopes defines an empty
+// set, so no scope can be granted at all. Panics on a value that is not a
+// valid scope (see Client.Scopes).
+func (b *Builder) WithDefinedScopes(scopes ...string) *Builder {
+	if b.plugin.definedScopes == nil {
+		b.plugin.definedScopes = []string{}
+	}
+	for _, s := range scopes {
+		if !isScopeToken(s) {
+			panic(fmt.Sprintf("oauth: WithDefinedScopes: %q is not a valid scope", s))
+		}
+		if !slices.Contains(b.plugin.definedScopes, s) {
+			b.plugin.definedScopes = append(b.plugin.definedScopes, s)
+		}
+	}
 	return b
 }
 
@@ -237,6 +273,7 @@ func (b *Builder) Build() *OAuthPlugin {
 	p.clientStore = newClientStoreAdapter(clientStore)
 	p.tokenStore = newTokenStoreAdapter(tokenStore)
 	p.tokenStore.legacyRawLookup = p.shouldLookupLegacyRawTokens
+	p.checkStaticClientScopes()
 	p.registerStaticClients(clientStore)
 
 	p.codeGuard = newCodeRedemptionGuard(p.authCodeExpiry)
@@ -281,6 +318,23 @@ func (p *OAuthPlugin) registerStaticClients(store ClientStore) {
 		if err := store.CreateClient(context.Background(), &client); err != nil {
 			if updateErr := store.UpdateClient(context.Background(), &client); updateErr != nil {
 				panic("oauth: failed to register static client " + client.ID + ": " + updateErr.Error())
+			}
+		}
+	}
+}
+
+// checkStaticClientScopes panics if a statically declared client lists a
+// scope the server does not define (see WithDefinedScopes). It runs in Build
+// so the order of the builder calls does not matter.
+func (p *OAuthPlugin) checkStaticClientScopes() {
+	if p.definedScopes == nil {
+		return
+	}
+	for _, client := range p.staticClients {
+		for _, s := range client.Scopes {
+			if !slices.Contains(p.definedScopes, s) {
+				panic(fmt.Sprintf("oauth: static client %q lists scope %q, which is not one of the scopes "+
+					"passed to WithDefinedScopes (%s)", client.ID, s, strings.Join(p.definedScopes, " ")))
 			}
 		}
 	}
@@ -340,25 +394,39 @@ func (p *OAuthPlugin) buildServer() *server.Server {
 		return r.FormValue("client_id"), r.FormValue("client_secret"), nil
 	})
 
-	// Enforce the client's scope allowlist on every grant that accepts a scope.
+	// Enforce the client's scope allowlist on every grant that accepts a
+	// scope. Each handler also replaces the request's scope with its
+	// normalised form, so what is stored is what was validated.
 	srv.SetAuthorizeScopeHandler(func(w http.ResponseWriter, r *http.Request) (string, error) {
 		return p.validateScopes(r.Context(), r.FormValue("client_id"), r.FormValue("scope"))
 	})
-	// We return (false, nil) on invalid scope so go-oauth2 emits its standard
+	// Client credentials, and a second check when a code is issued. We
+	// return (false, nil) on invalid scope so go-oauth2 emits its standard
 	// invalid_scope response rather than surfacing an internal error.
 	srv.SetClientScopeHandler(func(tgr *oauth2.TokenGenerateRequest) (bool, error) {
-		if _, err := p.validateScopes(tgr.Request.Context(), tgr.ClientID, tgr.Scope); err != nil {
+		scope, err := p.validateScopes(tgrContext(tgr), tgr.ClientID, tgr.Scope)
+		if err != nil {
 			return false, nil //nolint:nilerr // rejection is signalled via allowed=false
 		}
+		tgr.Scope = scope
 		return true, nil
 	})
-	// On refresh, the new scope must be a subset of the original grant —
-	// prevents scope escalation via refresh_token.
+	// Refresh. go-oauth2 calls this only when the request names a scope. The
+	// token handler has already applied the same rule to every refresh (see
+	// authenticateRefreshGrant) and written the resulting scope into the
+	// request, so for a grant that has scopes the request always names one
+	// by the time it gets here, and this is a second check of it.
 	srv.SetRefreshingScopeHandler(func(tgr *oauth2.TokenGenerateRequest, oldScope string) (bool, error) {
-		if tgr.Scope == "" {
-			return true, nil
+		client, err := p.clientStore.store.GetClient(tgrContext(tgr), tgr.ClientID)
+		if err != nil || client == nil {
+			return false, nil //nolint:nilerr // rejection is signalled via allowed=false
 		}
-		return isScopeSubset(tgr.Scope, oldScope), nil
+		res, err := p.refreshScope(client, oldScope, tgr.Scope)
+		if err != nil {
+			return false, nil //nolint:nilerr // rejection is signalled via allowed=false
+		}
+		tgr.Scope = res.scope
+		return true, nil
 	})
 
 	// A TokenStore reports "no such code/token" with ErrInvalidGrant (the
@@ -394,6 +462,14 @@ func (p *OAuthPlugin) buildServer() *server.Server {
 	return srv
 }
 
+// tgrContext returns the context of the HTTP request behind a token request.
+func tgrContext(tgr *oauth2.TokenGenerateRequest) context.Context {
+	if tgr.Request == nil {
+		return context.Background()
+	}
+	return tgr.Request.Context()
+}
+
 // defaultUserAuthorizationHandler resolves the signed-in user's subject from
 // the auth context. It establishes who the user is, not that they agree: the
 // authorize handler asks for consent separately.
@@ -410,21 +486,6 @@ func defaultUserAuthorizationHandler(w http.ResponseWriter, r *http.Request) (st
 		return "", err
 	}
 	return identity.Subject, nil
-}
-
-// isScopeSubset returns true if every scope in requested is present in granted.
-// Scopes are space-separated per RFC 6749 §3.3.
-func isScopeSubset(requested, granted string) bool {
-	allowed := make(map[string]bool)
-	for _, s := range strings.Fields(granted) {
-		allowed[s] = true
-	}
-	for _, s := range strings.Fields(requested) {
-		if !allowed[s] {
-			return false
-		}
-	}
-	return true
 }
 
 // Name returns the plugin name.
@@ -464,6 +525,17 @@ func (p *OAuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 		log.Println("⚠️  WARNING: OAuth token store is in-memory. Tokens are lost " +
 			"on restart and are not shared across instances. Configure a persistent " +
 			"TokenStore via oauth.WithTokenStore for production.")
+	}
+
+	for _, client := range p.staticClients {
+		if client.AllowAnyScope {
+			log.Printf("⚠️  WARNING: OAuth client %q has AllowAnyScope set: it is granted every scope it asks for, "+
+				"including any scope added later. List the scopes it needs in Client.Scopes instead.", client.ID)
+		}
+	}
+
+	if err := p.checkEnforcePKCEConfig(); err != nil {
+		return err
 	}
 
 	issuer, err := resolveIssuer(p.issuer, prefab.Config.String("oauth.issuer"), prefab.Config.String("address"))
@@ -641,7 +713,59 @@ func (p *OAuthPlugin) shouldEnforcePKCE() bool {
 	if p.enforcePKCE != nil {
 		return *p.enforcePKCE
 	}
-	return prefab.Config.Bool("oauth.enforcePkce")
+	enforce, _ := enforcePKCEFromConfig()
+	return enforce
+}
+
+// enforcePKCEConfig is the config key that controls PKCE enforcement.
+const enforcePKCEConfig = "oauth.enforcePkce"
+
+// enforcePKCEFromConfig reads the oauth.enforcePkce config key. Enforcement
+// is the default and only a value that plainly says "off" turns it off:
+//
+//   - A missing key means enforce. The registered default is true, but it is
+//     only present once prefab.New has loaded config defaults, and a plugin
+//     used before or without that must not run unenforced.
+//   - The usual spellings of a boolean are accepted in both directions, in
+//     any case and with surrounding space: true, t, 1, yes, on; false, f, 0,
+//     no, off. (Reading the key with Config.Bool would turn "yes" and "on"
+//     into false, switching enforcement off for a configuration that asks
+//     for it.)
+//   - Anything else, including an empty value, means enforce, and is
+//     returned as an error naming the key so that Init can stop the server.
+func enforcePKCEFromConfig() (bool, error) {
+	if !prefab.Config.Exists(enforcePKCEConfig) {
+		return true, nil
+	}
+	raw := prefab.Config.Get(enforcePKCEConfig)
+	if b, ok := raw.(bool); ok {
+		return b, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(fmt.Sprint(raw))) {
+	case "true", "t", "1", "yes", "on":
+		return true, nil
+	case "false", "f", "0", "no", "off":
+		return false, nil
+	}
+	return true, errors.Errorf("oauth: config key %s must be a boolean (true/false, 1/0, t/f, yes/no, on/off), got %q",
+		enforcePKCEConfig, fmt.Sprint(raw))
+}
+
+// checkEnforcePKCEConfig is the startup check of the oauth.enforcePkce
+// value. A value that cannot be read stops the server, unless
+// WithEnforcePKCE was used: the option decides then, the config value has
+// no effect, and the mistake is only worth a warning.
+func (p *OAuthPlugin) checkEnforcePKCEConfig() error {
+	_, err := enforcePKCEFromConfig()
+	if err == nil {
+		return nil
+	}
+	if p.enforcePKCE != nil {
+		log.Printf("⚠️  WARNING: %v. It is ignored because WithEnforcePKCE(%t) was used; fix or remove the config value.",
+			err, *p.enforcePKCE)
+		return nil
+	}
+	return err
 }
 
 // shouldLookupLegacyRawTokens returns whether lookups may fall back to the
@@ -682,42 +806,6 @@ func (p *OAuthPlugin) GetTokenStore() TokenStore {
 // client configuration is invalid or if the store rejects the registration.
 func (p *OAuthPlugin) AddClient(client Client) error {
 	return p.clientStore.store.CreateClient(context.Background(), &client)
-}
-
-// validateScopes validates that the requested scopes are allowed for the client.
-// Returns the validated scope string or an error if any scope is not allowed.
-func (p *OAuthPlugin) validateScopes(ctx context.Context, clientID, requestedScope string) (string, error) {
-	if requestedScope == "" {
-		return "", nil
-	}
-
-	client, err := p.clientStore.store.GetClient(ctx, clientID)
-	if err != nil {
-		return "", err
-	}
-
-	// If client has no scope restrictions, allow all requested scopes
-	if len(client.Scopes) == 0 {
-		return requestedScope, nil
-	}
-
-	// Build set of allowed scopes for O(1) lookup
-	allowedScopes := make(map[string]bool)
-	for _, s := range client.Scopes {
-		allowedScopes[s] = true
-	}
-
-	// Validate each requested scope
-	requested := strings.Fields(requestedScope)
-	var validated []string
-	for _, s := range requested {
-		if !allowedScopes[s] {
-			return "", ErrInvalidScope
-		}
-		validated = append(validated, s)
-	}
-
-	return strings.Join(validated, " "), nil
 }
 
 // injectOAuthContext injects OAuth-specific values into the request context.
@@ -908,7 +996,16 @@ func OAuthClientIDFromContext(ctx context.Context) string {
 }
 
 // HasScope checks if the current context has the specified OAuth scope.
+//
+// The comparison is exact and case-sensitive: one scope name, not a
+// space-separated list, so HasScope(ctx, "read write") is false for a token
+// holding read and write (use HasAllScopes). It is false for an empty scope
+// name and whenever the request carries no OAuth token, or a token with no
+// scopes.
 func HasScope(ctx context.Context, scope string) bool {
+	if scope == "" {
+		return false
+	}
 	scopes := OAuthScopesFromContext(ctx)
 	for _, s := range scopes {
 		if s == scope {
@@ -919,6 +1016,7 @@ func HasScope(ctx context.Context, scope string) bool {
 }
 
 // HasAnyScope checks if the current context has any of the specified scopes.
+// It is false when called with no scopes.
 func HasAnyScope(ctx context.Context, scopes ...string) bool {
 	for _, scope := range scopes {
 		if HasScope(ctx, scope) {
@@ -929,7 +1027,13 @@ func HasAnyScope(ctx context.Context, scopes ...string) bool {
 }
 
 // HasAllScopes checks if the current context has all of the specified scopes.
+// It is false when called with no scopes: an empty requirement (for example a
+// list read from configuration that turned out to be empty) must not pass
+// every request, including those with no OAuth token at all.
 func HasAllScopes(ctx context.Context, scopes ...string) bool {
+	if len(scopes) == 0 {
+		return false
+	}
 	for _, scope := range scopes {
 		if !HasScope(ctx, scope) {
 			return false
@@ -987,7 +1091,10 @@ func RequireAnyScope(ctx context.Context, scopes ...string) error {
 	return nil
 }
 
-// ParseScopes parses a space-separated scope string into a slice.
+// ParseScopes parses a space-separated scope string into a slice. It is a
+// lenient helper for application code: it splits on any whitespace and keeps
+// duplicates. The token and authorization endpoints do not use it; they
+// accept only the space character as a separator and reject malformed scopes.
 func ParseScopes(scopeStr string) []string {
 	if scopeStr == "" {
 		return nil

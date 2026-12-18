@@ -39,7 +39,12 @@ func main() {
 	// so the plugin shows its consent page before issuing a code. Use
 	// WithConsentPage to render your own page, or set Trusted on first-party
 	// clients to skip the prompt.
+	//
+	// A client is granted only the scopes it lists in Scopes; a client that
+	// lists none is granted none. WithDefinedScopes names every scope this
+	// server issues, so a misspelt scope in a client fails at startup.
 	oauthPlugin := oauth.NewBuilder().
+		WithDefinedScopes("read", "write", "admin").
 		// A confidential client for server-to-server communication
 		WithClient(oauth.Client{
 			ID:           "demo-client",

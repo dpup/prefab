@@ -62,8 +62,11 @@ type ConsentRequest struct {
 	Client Client
 	// UserID is the subject of the signed-in user who is being asked.
 	UserID string
-	// Scopes are the scopes the client is requesting. Empty means the client
-	// asked for none; the resulting token still identifies the user.
+	// Scopes are the scopes the client is requesting, validated against what
+	// the client may be granted and without duplicates: exactly the scopes
+	// of the token that an approval leads to. Empty means the client asked
+	// for none; the resulting token still identifies the user and carries no
+	// scopes.
 	Scopes []string
 	// RedirectURI is where the user agent is sent after the decision.
 	RedirectURI string

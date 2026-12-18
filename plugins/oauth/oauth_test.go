@@ -433,10 +433,16 @@ func TestOAuthPlugin_ScopeValidation(t *testing.T) {
 			Scopes:       []string{"read", "write"}, // Only these scopes allowed
 		}).
 		WithClient(Client{
-			ID:           "unrestricted-client",
+			ID:           "no-scopes-client",
 			Secret:       "secret",
 			RedirectURIs: []string{"http://localhost/callback"},
-			Scopes:       []string{}, // No restrictions
+			Scopes:       []string{}, // May not be granted any scope
+		}).
+		WithClient(Client{
+			ID:            "any-scope-client",
+			Secret:        "secret",
+			RedirectURIs:  []string{"http://localhost/callback"},
+			AllowAnyScope: true, // Explicit opt-in
 		}).
 		Build()
 
@@ -458,8 +464,18 @@ func TestOAuthPlugin_ScopeValidation(t *testing.T) {
 	_, err = plugin.validateScopes(ctx, "restricted-client", "read admin")
 	require.ErrorIs(t, err, ErrInvalidScope)
 
-	// Test unrestricted client - any scope allowed
-	scope, err = plugin.validateScopes(ctx, "unrestricted-client", "anything goes")
+	// A client with no Scopes may not be granted any scope. (Before v0.7.0
+	// this was the fail-open case: an empty list allowed every scope.)
+	_, err = plugin.validateScopes(ctx, "no-scopes-client", "anything goes")
+	require.ErrorIs(t, err, ErrInvalidScope)
+	_, err = plugin.validateScopes(ctx, "no-scopes-client", "read")
+	require.ErrorIs(t, err, ErrInvalidScope)
+	scope, err = plugin.validateScopes(ctx, "no-scopes-client", "")
+	require.NoError(t, err)
+	assert.Empty(t, scope)
+
+	// Any scope is allowed only for a client that opts in.
+	scope, err = plugin.validateScopes(ctx, "any-scope-client", "anything goes")
 	require.NoError(t, err)
 	assert.Equal(t, "anything goes", scope)
 

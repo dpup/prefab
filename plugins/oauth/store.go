@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -1096,8 +1097,30 @@ type Client struct {
 	Name string
 	// RedirectURIs is the list of allowed redirect URIs for authorization code flow.
 	RedirectURIs []string
-	// Scopes is the list of allowed scopes for this client.
+	// Scopes is the complete list of scopes this client may be granted. A
+	// request that names any other scope fails with invalid_scope.
+	//
+	// An empty list means the client may not be granted any scope: it can
+	// still obtain tokens, but only by asking for no scope, and those tokens
+	// carry none. (Before v0.7.0 an empty list meant "any scope".) Each entry
+	// is one scope name as RFC 6749 section 3.3 defines it: printable ASCII
+	// with no space, double quote or backslash, compared case-sensitively.
+	// []string{"read write"} is rejected by Validate; write
+	// []string{"read", "write"}.
 	Scopes []string
+	// AllowAnyScope lets the client be granted any scope it asks for (any
+	// scope in WithDefinedScopes, when that is used). It is the explicit
+	// replacement for the old meaning of an empty Scopes list and must be
+	// set on its own: Validate rejects a client that sets both, and if a
+	// ClientStore returns both, Scopes wins.
+	//
+	// Every scope the application checks with RequireScope, including ones
+	// added later, is then within this client's reach, so prefer listing
+	// Scopes. The zero value is the safe one: a ClientStore that does not
+	// persist this field returns clients that are limited to their Scopes.
+	// Never set it from user input. The plugin logs a warning at startup
+	// for each client passed to WithClient that sets it.
+	AllowAnyScope bool
 	// Public indicates if this is a public client (e.g., mobile/SPA apps without a secret).
 	Public bool
 	// Trusted marks a first-party client: one operated by the same party as
@@ -1121,8 +1144,9 @@ type Client struct {
 }
 
 // Validate checks that the client has a well-formed configuration. It rejects
-// confidential clients with empty secrets and malformed redirect URIs (see
-// validateRedirectURI for the rules).
+// confidential clients with empty secrets, malformed redirect URIs (see
+// validateRedirectURI for the rules), Scopes entries that are not a single
+// valid scope, and a client that sets both Scopes and AllowAnyScope.
 func (c *Client) Validate() error {
 	if c.ID == "" {
 		return invalidClient("client_id is required")
@@ -1143,6 +1167,17 @@ func (c *Client) Validate() error {
 		if err := validateRedirectURI(u); err != nil {
 			return err
 		}
+	}
+	for _, s := range c.Scopes {
+		if !isScopeToken(s) {
+			return errors.Wrap(ErrInvalidScope, 0).Append(fmt.Sprintf(
+				"Scopes entry %q is not a single scope: list each scope as its own entry, using printable "+
+					"ASCII without spaces, double quotes or backslashes", s))
+		}
+	}
+	if c.AllowAnyScope && len(c.Scopes) > 0 {
+		return errors.Wrap(ErrInvalidScope, 0).Append(
+			"client sets both Scopes and AllowAnyScope; list the scopes it may be granted, or allow any, not both")
 	}
 	return nil
 }

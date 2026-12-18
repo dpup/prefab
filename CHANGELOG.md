@@ -226,6 +226,11 @@ finished. More breaking changes will be added to this list before it ships.
 - **PKCE `plain` is refused for all clients when PKCE is enforced.** Only public clients were checked, so a confidential client could send a `plain` challenge. Challenges are also checked against the RFC 7636 syntax.
 - **Authorization codes cannot be redeemed twice by concurrent requests** to the same server process, and, when the `TokenStore` implements the new optional `oauth.CodeConsumer` interface, to different instances sharing a store. A replayed code now returns `invalid_grant` instead of `500`.
 - **Breaking:** **Redirect URIs with a fragment, or with the `javascript:`, `data:`, `vbscript:` or `file:` scheme, are rejected** by `Client.Validate` (so `WithClient` panics) and are not redirected to if a `ClientStore` returns one. Spaces, and a query that already contains `code`, `state`, `error`, `error_description`, `error_uri` or `iss`, are rejected too. Custom application schemes and loopback `http://` URIs are unaffected.
+- **Breaking:** OAuth clients registered without `Scopes` are no longer granted any scope. Previously an empty list allowed every scope, so a registration that omitted the field could obtain scopes checked with `oauth.RequireScope`. A request naming a scope now fails with `invalid_scope`; a request naming none yields a token with no scopes. Set `Client.Scopes`, or opt in with the new `Client.AllowAnyScope`.
+- **Breaking:** A refresh no longer carries forward a scope that has been removed from the client. The refreshed token gets the grant's scope cut down to what the client may be granted now, and the grant keeps that narrower scope from then on; previously a refresh that sent no `scope` kept the removed scopes. A refresh is refused with `invalid_scope` when it names a scope outside that set or when none of the grant's scopes is left, which includes every grant with scopes held by a client registered without `Scopes`. Refusals and downscopes are logged with the client ID.
+- The OAuth `scope` parameter is limited to 1,000 bytes and 50 scopes, checked before it is parsed, and request bodies to `/oauth/token`, `/oauth/authorize`, `/oauth/revoke` and `/oauth/introspect` are limited to 64 KB. An unauthenticated request with a very long `scope` could previously occupy a CPU for seconds.
+- **Breaking:** `oauth.enforcePkce` is enforced unless its value says off. `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no` and `on`/`off` are accepted in any case; a missing key enforces; any other value is a startup error naming the key. Previously `yes`, `on`, any unreadable value and a missing key all disabled PKCE enforcement silently. `oauth.Builder.WithEnforcePKCE` overrides the config, and an unreadable config value is then only a warning.
+- The OAuth consent page lists, and the approval is bound to, the validated and de-duplicated scope that the authorization code is issued for.
 
 ### Added
 
@@ -320,6 +325,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `prefab.CSRFSigningKeyFromContext`, which gives a plugin the server's effective CSRF signing key at `Init` so it can derive a key of its own.
 - A built-in OAuth consent page.
 - `oauth.ErrPKCEInvalidChallenge`.
+- `oauth.Client.AllowAnyScope`: explicit opt-in for a client that may be granted any scope. Logged as a warning at startup for clients passed to `WithClient`.
+- `oauth.MaxScopeLength` and `oauth.MaxScopeItems`: the limits on a request's `scope` parameter.
+- `oauth.Builder.WithDefinedScopes`: optionally declares every scope the server issues. Scopes outside the set are never granted, `Build` panics if a static client lists one, and the set is advertised as `scopes_supported`.
 
 ### Changed
 
@@ -446,6 +454,9 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** authorization request errors other than an invalid client or redirect URI (missing PKCE, unsupported `response_type`, invalid scope, unauthenticated user) are reported by redirecting to the client with `error` and `state`. PKCE errors were previously a `400` JSON body, and an unauthenticated user was reported as `server_error`; it is now `access_denied`.
 - **Breaking:** an authorization request in which any parameter appears more than once is rejected with `400 invalid_request`, and methods other than GET and POST get `405` with `Allow: GET, POST`.
 - `examples/oauthserver` uses the built-in consent page.
+- **Breaking:** The OAuth `scope` parameter is parsed strictly per RFC 6749 §3.3 on every grant. Only the space character separates scopes; tabs, newlines, non-ASCII characters, `"` and `\` are rejected with `invalid_scope`. Extra spaces and duplicate scopes are removed, and the normalised value is what is stored, returned and introspected. A token request with more than one `scope` parameter is rejected with `invalid_request`. The scope of a grant that is already stored is still read leniently on refresh, so grants written by earlier versions with other whitespace separators keep working.
+- **Breaking:** `oauth.Client.Validate` rejects `Scopes` entries that are not a single scope name (for example `"read write"`), and a client that sets both `Scopes` and `AllowAnyScope`. `WithClient` panics on either.
+- **Breaking:** `oauth.HasAllScopes` returns false when called with no scopes, and `oauth.HasScope` returns false for an empty scope name.
 
 ### Deprecated
 
@@ -540,6 +551,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `docs/security.md`, `docs/configuration.md` and the prefab-dev skill (`errors.md`, `security.md`) describe what clients see and the development switch.
 - `plugins/oauth/README.md` and the `oauth-server` skill resource describe hashed token storage, what a custom `TokenStore` must do, the three migration options and what the fallback exposes, hashed client secrets and the reserved `sha256:` prefix, and how to end a token or a grant (`/oauth/revoke`, removing records, blocking the session; not `Logout`).
 - `plugins/oauth/README.md` and the `oauth-server` skill resource cover consent, trusted clients, custom consent pages, who may use the authorization endpoint, authorization request and redirect URI rules, issuer configuration, and what a `TokenStore` shared between instances must do. `docs/plugins.md` and the `plugins` skill resource mention `prefab.CSRFSigningKeyFromContext`.
+- `plugins/oauth/README.md` has a new Scopes section covering the allowlist, scope syntax, `WithDefinedScopes` and per-grant behaviour; the prefab-dev OAuth resource is updated to match.
 
 ## [0.6.2] - 2026-12-17
 
