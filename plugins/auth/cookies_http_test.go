@@ -182,9 +182,11 @@ func TestAuthResponsesAreNoStore(t *testing.T) {
 		assertNoStore(t, r)
 	})
 
-	t.Run("logout error", func(t *testing.T) {
+	// Logging out with no session is not an error: there is nothing to revoke,
+	// so the cookie is cleared and the client redirected.
+	t.Run("logout without a session", func(t *testing.T) {
 		r := do(t, http.MethodGet, base+"/api/auth/logout", "", nil)
-		require.Equal(t, http.StatusUnauthorized, r.status, r.body)
+		require.Equal(t, http.StatusFound, r.status, r.body)
 		assertNoStore(t, r)
 	})
 
@@ -287,8 +289,14 @@ func TestCookieAttributes_secureDeployment(t *testing.T) {
 		r := do(t, http.MethodGet, base+"/api/auth/me", "", map[string]string{"Cookie": "pf-id=" + token})
 		assert.Equal(t, http.StatusUnauthorized, r.status, r.body)
 
+		// Logout does not treat it as a credential either: the session it names
+		// is not revoked, and the cookie that is cleared is the prefixed one.
 		r = do(t, http.MethodGet, base+"/api/auth/logout", "", map[string]string{"Cookie": "pf-id=" + token})
-		assert.Equal(t, http.StatusUnauthorized, r.status, r.body)
+		assert.Equal(t, http.StatusFound, r.status, r.body)
+		assert.Nil(t, r.cookie("pf-id"))
+		assert.NotNil(t, r.cookie("__Host-pf-id"))
+		r = do(t, http.MethodGet, base+"/api/auth/me", "", map[string]string{"Cookie": "__Host-pf-id=" + token})
+		assert.Equal(t, http.StatusOK, r.status, "the session was not revoked through the legacy cookie name: %s", r.body)
 	})
 
 	t.Run("tossed legacy cookie cannot shadow the real one", func(t *testing.T) {

@@ -58,6 +58,7 @@ func requestCtx(t *testing.T, p *AuthPlugin) context.Context {
 	t.Helper()
 	ctx := serverutil.WithAddress(initCtx(t), "http://localhost:8000")
 	ctx = p.injectSigningKey(ctx)
+	ctx = p.injectBlocklist(ctx)
 	return WithIdentityExtractors(ctx, identityFromAuthHeader, identityFromCookie)
 }
 

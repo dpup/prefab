@@ -706,13 +706,68 @@ When using authentication plugins, follow these security practices:
    (HTTP 401). `auth.ErrInvalidToken` carried `InvalidArgument` (HTTP 400)
    before v0.7.0.
 
-3. **Enable token revocation** with a storage plugin:
+3. **Share the token blocklist between instances.** Logout revokes every
+   identity token the request presents (the session cookie and an
+   `Authorization: Bearer` token) by adding its ID to a blocklist that is
+   checked on every request, and keeps the entry until every token for that
+   session has expired. Out of the box the blocklist is in memory: revocations apply to one process and are
+   lost on restart (a startup warning says so). With more than one instance,
+   register a storage plugin backed by a shared database, or pass your own
+   implementation to `auth.WithBlocklist`:
    ```go
    s := prefab.New(
        prefab.WithPlugin(storage.Plugin(store)),
        prefab.WithPlugin(auth.Plugin()),
    )
    ```
+   If a token cannot be revoked, `Logout` retries briefly and then returns
+   `Unavailable` (HTTP 503) without clearing the cookie or redirecting: the
+   client still holds the token and can retry, and success is never reported
+   while a presented token is still valid. With nothing to revoke (no token,
+   or one that is expired or not valid for this server) logout clears the
+   cookie and succeeds, so it is safe to repeat. A token is never accepted
+   when its revocation cannot be checked: `auth.IsBlocked` and
+   `auth.ParseIdentityToken` return `auth.ErrNoBlocklist` on a context that
+   has no blocklist.
+
+   A custom `auth.Blocklist` must make `Block` atomic per key and should
+   expire entries at the `expiresAt` it is given; see the GoDoc. When revoking
+   a session from application code, compute that time with
+   `auth.RevocationExpiry(ctx, tokenExpiry)`: a session can hold a newer token
+   with the same ID and a later expiry (an application that reissues tokens to
+   refresh a session), so the entry has to last one full token lifetime from
+   now, not just until the token in hand expires. Two limits remain. Revoking
+   an admin's token does not revoke tokens that admin obtained through
+   `AssumeIdentity`; those expire on their own (`auth.delegation.expiration`).
+   And a token issued for an already revoked session ID *after* the blocklist
+   entry has expired is valid: do not reissue tokens for a session that has
+   logged out.
+
+   Expired entries are removed in the background. A blocklist that implements
+   `auth.BlocklistPurger` (the storage-backed one does) is purged about 30
+   seconds after startup and then about once an hour, with jitter so that
+   instances do not all run at once, never while handling a request, and the
+   loop stops when the server shuts down. Each run of the storage-backed
+   blocklist deletes at most 1000 entries; a backlog is worked off by further
+   runs about a minute apart. Failures are logged and retried at the next run.
+
+   Records written by 0.6.x have no expiry and are never purged. Once every
+   token that was valid when you upgraded has expired (the statements below
+   keep two days, enough for the default 24h `auth.expiration`; use a longer
+   interval if yours is longer) they can be deleted by hand:
+   ```sql
+   -- SQLite
+   DELETE FROM prefab_blocked_tokens
+   WHERE json_extract(CAST(value AS TEXT), '$.ExpiresAt') IS NULL
+     AND created_at < datetime('now', '-2 days');
+
+   -- Postgres
+   DELETE FROM prefab_blocked_tokens
+   WHERE value->'ExpiresAt' IS NULL
+     AND created_at < NOW() - INTERVAL '2 days';
+   ```
+   The table name assumes the default `prefab_` prefix (and, for Postgres, a
+   schema on the search path).
 
 4. **Use HTTPS in production** to protect tokens and cookies, and set `address`
    to the public `https://` URL so cookies are issued `Secure` with the

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,7 +71,9 @@ func TestAuthPluginInit(t *testing.T) {
 
 		err := p.Init(t.Context(), registry)
 		require.NoError(t, err)
-		assert.Nil(t, p.blocklist) // No blocklist without storage
+		// Without storage the built-in in-memory blocklist is used.
+		assert.IsType(t, &memoryBlocklist{}, p.blocklist)
+		assert.Equal(t, p.blocklist, p.activeBlocklist)
 	})
 
 	t.Run("WithStorage", func(t *testing.T) {
@@ -86,7 +89,7 @@ func TestAuthPluginInit(t *testing.T) {
 		ctx := logging.With(t.Context(), logging.NewDevLogger())
 		err := p.Init(ctx, registry)
 		require.NoError(t, err)
-		assert.NotNil(t, p.blocklist) // Blocklist should be auto-created
+		assert.IsType(t, &basicBlocklist{}, p.blocklist) // Blocklist should be auto-created
 	})
 
 	t.Run("WithExistingBlocklist", func(t *testing.T) {
@@ -154,21 +157,31 @@ func TestInjectBlocklist(t *testing.T) {
 			WithExpiration(24*time.Hour),
 		)
 
+		require.NoError(t, p.Init(logging.With(t.Context(), logging.NewDevLogger()), &prefab.Registry{}))
 		ctx := p.injectBlocklist(t.Context())
 
 		// Verify blocklist is in context
 		extracted, ok := ctx.Value(blocklistKey{}).(Blocklist)
 		require.True(t, ok)
-		assert.Equal(t, bl, extracted)
+		_, err := extracted.Block(ctx, "k", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		blocked, err := bl.IsBlocked(ctx, "k")
+		require.NoError(t, err)
+		assert.True(t, blocked, "the injected blocklist writes to the configured one")
 	})
 
 	t.Run("WithoutBlocklist", func(t *testing.T) {
+		// Before Init there is no blocklist (and no signing key either).
 		p := Plugin(WithExpiration(24 * time.Hour))
 		ctx := p.injectBlocklist(t.Context())
-
-		// Should return context unchanged
 		_, ok := ctx.Value(blocklistKey{}).(Blocklist)
 		assert.False(t, ok)
+
+		// After Init there always is one.
+		require.NoError(t, p.Init(logging.With(t.Context(), logging.NewDevLogger()), &prefab.Registry{}))
+		ctx = p.injectBlocklist(t.Context())
+		_, ok = ctx.Value(blocklistKey{}).(Blocklist)
+		assert.True(t, ok)
 	})
 }
 
@@ -194,45 +207,41 @@ func captureLog(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
-func TestAuthPluginInit_warnings(t *testing.T) {
-	const blocklistWarning = "without a token blocklist"
-	strongKey := testStrongKey
+// The plugin says, once at startup, when revocation is per-process.
+func TestAuthPluginInit_blocklistWarning(t *testing.T) {
+	const warning = "built-in in-memory token blocklist"
 
 	tests := []struct {
-		name          string
-		opts          []AuthOption
-		wantBlocklist bool
+		name     string
+		opts     []AuthOption
+		storage  bool
+		wantWarn bool
 	}{
-		{
-			name: "strong key, short expiration, no blocklist",
-			opts: []AuthOption{WithSigningKey(strongKey), WithExpiration(time.Hour)},
-		},
-		{
-			name:          "strong key, long expiration, no blocklist",
-			opts:          []AuthOption{WithSigningKey(strongKey), WithExpiration(time.Hour + time.Second)},
-			wantBlocklist: true,
-		},
-		{
-			name: "strong key, long expiration, with blocklist",
-			opts: []AuthOption{
-				WithSigningKey(strongKey),
-				WithExpiration(24 * time.Hour),
-				WithBlocklist(NewBlocklist(memstore.New())),
-			},
-		},
+		{name: "no blocklist, long expiration", opts: []AuthOption{WithExpiration(24 * time.Hour)}, wantWarn: true},
+		{name: "no blocklist, short expiration", opts: []AuthOption{WithExpiration(time.Minute)}, wantWarn: true},
+		{name: "storage plugin", opts: []AuthOption{WithExpiration(24 * time.Hour)}, storage: true},
+		{name: "custom blocklist", opts: []AuthOption{WithExpiration(24 * time.Hour), WithBlocklist(NewBlocklist(memstore.New()))}},
+		{name: "explicit memory blocklist", opts: []AuthOption{WithExpiration(24 * time.Hour), WithBlocklist(NewMemoryBlocklist())}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := Plugin(tt.opts...)
-			out := captureLog(t, func() {
-				require.NoError(t, p.Init(t.Context(), &prefab.Registry{}))
-			})
-
-			if tt.wantBlocklist {
-				assert.Contains(t, out, blocklistWarning)
-			} else {
-				assert.NotContains(t, out, blocklistWarning)
+			p := Plugin(append([]AuthOption{WithSigningKey(testStrongKey)}, tt.opts...)...)
+			registry := &prefab.Registry{}
+			if tt.storage {
+				registry.Register(storage.Plugin(memstore.New()))
 			}
+			out := captureLog(t, func() {
+				require.NoError(t, p.Init(logging.With(t.Context(), logging.NewDevLogger()), registry))
+			})
+			if tt.wantWarn {
+				assert.Contains(t, out, warning)
+				assert.Contains(t, out, "lost when it restarts")
+				assert.Contains(t, out, "more than one instance")
+				assert.Equal(t, 1, strings.Count(out, warning), "logged once")
+			} else {
+				assert.NotContains(t, out, warning)
+			}
+			assert.NotNil(t, p.activeBlocklist, "there is always a blocklist")
 		})
 	}
 }

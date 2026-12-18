@@ -59,7 +59,13 @@ func (s *store) Read(ctx context.Context, id string, model storage.Model) error 
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.readLocked(id, model)
+}
 
+// readLocked is Read for callers that already hold the lock (read or write).
+// It must not take the lock itself: sync.RWMutex is not reentrant, and a
+// second RLock blocks forever once a writer is waiting between the two.
+func (s *store) readLocked(id string, model storage.Model) error {
 	n := storage.Name(model)
 	if s.data[n] == nil {
 		return errors.Mark(storage.ErrNotFound, 0)
@@ -179,7 +185,8 @@ func (s *store) List(ctx context.Context, models interface{}, filter storage.Mod
 	for _, pk := range pks {
 		newElemPtr := reflect.New(elemType)
 		newElem := newElemPtr.Elem()
-		if err := s.Read(ctx, pk, newElemPtr.Interface().(storage.Model)); err != nil {
+		// Not s.Read: the read lock is already held, see readLocked.
+		if err := s.readLocked(pk, newElemPtr.Interface().(storage.Model)); err != nil {
 			return errors.Wrap(err, 0)
 		}
 		// Skip if any non-zero field in filter differs from the corresponding field in model.

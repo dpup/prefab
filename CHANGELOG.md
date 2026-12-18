@@ -237,6 +237,12 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** **Identity tokens must carry `sub` and `jti`.** `auth.ParseIdentityToken` rejects tokens with a missing or blank subject or token ID, or a token ID in the reserved `magiclink:` namespace, with `ErrInvalidToken`. A token without an ID could not be revoked. `auth.IdentityToken` generates an ID when the identity has no `SessionID` and returns an error for an identity with no `Subject`.
 - **Identity tokens can be bound to an audience.** New `auth.audience` config key and `auth.WithAudience` option set the `aud` claim that tokens are issued with and must carry. The default is still the server address. Services that share a signing key should each set their own.
 - Issuer and audience are compared exactly on every parse, including when the expected issuer is empty (the JWT library skips that case). The auth plugin refuses to start with an empty `address`.
+- **Logout revokes the identity token out of the box.** The auth plugin always has a blocklist: the one from `auth.WithBlocklist`, one backed by the storage plugin, or a new built-in in-memory blocklist. Previously, without a storage plugin, logout only cleared the cookie and a copied token stayed valid until it expired. The in-memory blocklist is per process and lost on restart; the plugin logs this at startup, and deployments with more than one instance need a shared blocklist.
+- **Logout revokes every identity token the request presents**: the session cookie and an `Authorization: Bearer` token. Clients without a cookie can now log out.
+- **Breaking:** **Logout no longer reports success when a token could not be revoked.** After three attempts it returns `Unavailable` (HTTP 503), leaves the cookie in place and does not redirect, so the client can retry. Storage errors while blocking a token are returned; they used to be swallowed.
+- **Breaking:** a token is not accepted when its revocation cannot be checked: `auth.IsBlocked` and `auth.ParseIdentityToken` return `auth.ErrNoBlocklist` on a context without a blocklist.
+- **Blocklist entries expire.** Entries are kept until every token for the session has expired (`auth.RevocationExpiry`) and then removed: the in-memory blocklist drops them as it is used, the storage-backed one is purged by a background loop (about hourly, at most 1000 entries per run, stopped at shutdown). Before, every logout added a row that was never removed.
+- The auth plugin refuses to start when the storage plugin cannot initialise the blocklist model, instead of logging the error and running without revocation.
 
 ### Added
 
@@ -339,6 +345,8 @@ finished. More breaking changes will be added to this list before it ships.
 - `prefab.ValidateSigningKey`, `prefab.ResolveSigningKey` and `prefab.SigningKeySpec` for plugins that sign with their own keys; `prefab.EphemeralSigningKeysEnabled` and `prefab.ContextWithEphemeralSigningKeys`.
 - `auth.ErrNoSigningKey` and `auth.WithSigningKeyForTest`.
 - `auth.WithAudience`, config key `auth.audience`.
+- `auth.NewMemoryBlocklist`, `auth.Block`, `auth.RevocationExpiry`, `auth.ErrNoBlocklist`, `auth.BlocklistPurger`, `auth.BlocklistExpiryMargin`.
+- The auth plugin implements `prefab.ShutdownPlugin`.
 
 ### Changed
 
@@ -479,6 +487,13 @@ finished. More breaking changes will be added to this list before it ships.
 - The fallback token lifetime for contexts without a configured expiration (test contexts) is 24h, matching the documented default. It was 30 days.
 - `auth.WithIdentityForTest` supplies an identity that has no `Subject` or no `SessionID` unchanged through an identity extractor, without a token; such an identity is not a first-party session. Identities with both still travel in a token.
 - `magiclink`: a negative `auth.magiclink.expiration` is rejected at startup.
+- **Breaking:** `auth.Blocklist.Block` is now `Block(ctx, key string, expiresAt time.Time) (added bool, err error)`. It must be atomic per key and reports whether this call blocked the key.
+- **Breaking:** `auth.MaybeBlock(ctx, key)` is replaced by `auth.Block(ctx, key, expiresAt) (added bool, err error)`, which returns `auth.ErrNoBlocklist` when the context has no blocklist instead of doing nothing.
+- `Logout` with no valid token to revoke clears the cookie and succeeds; it used to return `identity not found`.
+- `auth.BlockedToken` has a new `ExpiresAt` field, and its `PK` method has a value receiver.
+- `auth.WithSigningKeyForTest` and `auth.WithIdentityForTest` add an in-memory blocklist to the context when it has none.
+- The "auth is running without a token blocklist" startup warning is replaced by a warning that the in-memory blocklist is in use.
+- The SQLite store sets `busy_timeout` to 5 seconds unless the connection string sets it, so concurrent writers wait instead of failing with `SQLITE_BUSY`.
 
 ### Deprecated
 
@@ -536,6 +551,7 @@ finished. More breaking changes will be added to this list before it ships.
 - A nil `*errors.Error` stored in an `error` value no longer panics when it is presented or logged.
 - Google id token validation failures and upload backend failures are logged once instead of twice.
 - `auth.Plugin()` no longer panics with `invalid value: auth.expiration=0s` when `auth.expiration` is not set by a config file or the environment. The 24h default applies regardless of when the plugin is constructed.
+- `memstore`: `List` could deadlock the store when another goroutine wrote at the same time.
 
 ### Documentation
 

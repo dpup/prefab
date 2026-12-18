@@ -134,9 +134,17 @@ func SigningKeyFromContext(ctx context.Context) ([]byte, error) {
 // call handlers without a running server. If the context has no key, a random
 // key that is generated once per process is added; an existing key is kept.
 //
+// A context without a token blocklist also gets one: a new, empty in-memory
+// blocklist (NewMemoryBlocklist), since ParseIdentityToken does not accept a
+// token whose revocation it cannot check. An existing blocklist is kept.
+//
 // Only tests should call this. Everywhere else a context without a signing key
-// is an error (ErrNoSigningKey).
+// is an error (ErrNoSigningKey), and one without a blocklist is too
+// (ErrNoBlocklist).
 func WithSigningKeyForTest(ctx context.Context) context.Context {
+	if bl, ok := ctx.Value(blocklistKey{}).(Blocklist); !ok || bl == nil {
+		ctx = WithBlockist(ctx, NewMemoryBlocklist())
+	}
 	if _, err := signingKeyFromContext(ctx); err == nil {
 		return ctx
 	}

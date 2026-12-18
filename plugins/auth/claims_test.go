@@ -32,6 +32,7 @@ func pluginCtx(t *testing.T, p *AuthPlugin, address string) context.Context {
 	ctx = p.injectSigningKey(ctx)
 	ctx = p.injectExpiration(ctx)
 	ctx = p.injectAudience(ctx)
+	ctx = p.injectBlocklist(ctx)
 	return WithIdentityExtractors(ctx, identityFromAuthHeader, identityFromCookie)
 }
 
@@ -395,7 +396,9 @@ func TestValidateRegisteredClaims(t *testing.T) {
 type failingBlocklist struct{ err error }
 
 func (b failingBlocklist) IsBlocked(context.Context, string) (bool, error) { return false, b.err }
-func (b failingBlocklist) Block(context.Context, string) error             { return b.err }
+func (b failingBlocklist) Block(context.Context, string, time.Time) (bool, error) {
+	return false, b.err
+}
 
 func TestParseIdentityToken_failsClosedWhenBlocklistErrors(t *testing.T) {
 	p := initPlugin(t)

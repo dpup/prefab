@@ -89,7 +89,7 @@ func SafeNew(conn string, opts ...Option) (storage.Store, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", conn)
+	db, err := sql.Open("sqlite", withBusyTimeout(conn))
 	if err != nil {
 		return nil, errors.Errorf("failed to open sqlite connection: %w", err)
 	}

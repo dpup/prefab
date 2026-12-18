@@ -119,7 +119,10 @@ Gateway), because they would let a client forge internal metadata such as
 - Identity tokens are bound to the server: `iss` is the server `address` and `aud` is `auth.audience` (default: the address). Give services that share a signing key different audiences. An `auth.audience` that is set but blank is a startup error
 - Tokens without `sub` or `jti` (missing or blank), or with a `jti` starting with `magiclink:`, are rejected. Custom login providers must set `Identity.Subject`; a missing `SessionID` is generated when the token is issued
 - Every rejected identity token is `Unauthenticated` (HTTP 401), including `auth.ErrInvalidToken`, which was `InvalidArgument` (400) before v0.7.0
-- Enable token revocation with storage plugin
+- Logout revokes every identity token the request presents (the session cookie and an `Authorization: Bearer` token) through a blocklist. The default is in memory (per process, lost on restart): with more than one instance register a storage plugin on a shared database or use `auth.WithBlocklist`
+- Revoke from application code with `auth.Block(ctx, identity.SessionID, expiresAt)`; a custom `auth.Blocklist` implements `IsBlocked` and an atomic `Block(ctx, key, expiresAt) (added bool, err error)`
+- If a token cannot be revoked, `Logout` returns `Unavailable` (503) and leaves the cookie in place so the client can retry; it never reports success while a presented token is still valid
+- `auth.IsBlocked` and `auth.ParseIdentityToken` fail with `auth.ErrNoBlocklist` on a context without a blocklist; in handler tests use `auth.WithIdentityForTest` / `auth.WithSigningKeyForTest`, which add one
 - Use HTTPS in production
 - Rotate signing keys periodically
 

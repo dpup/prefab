@@ -94,8 +94,12 @@ const (
 	testChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 )
 
+// testCtx returns a context like the one a request has on a server with the
+// auth plugin: a logger and a blocklist (without one, revocation cannot be
+// checked and every token is refused), and with subject an identity.
 func testCtx(subject string) context.Context {
 	ctx := logging.With(context.Background(), logging.NewDevLogger())
+	ctx = auth.WithBlockist(ctx, auth.NewMemoryBlocklist())
 	if subject != "" {
 		id := auth.Identity{Subject: subject, SessionID: "sess-" + subject, AuthTime: time.Now()}
 		ctx = auth.WithIdentityExtractors(ctx, func(context.Context) (auth.Identity, error) { return id, nil })
@@ -422,7 +426,7 @@ func TestLegacyRawTokenLookup_Enabled(t *testing.T) {
 		p := hashedTestPlugin(store, enable)
 		access, _ := legacyRow(t, store)
 		logger := &captureLogger{Logger: logging.NewDevLogger()}
-		ctx := logging.With(context.Background(), logger)
+		ctx := logging.With(testCtx(""), logger)
 
 		_, err := p.extractIdentityFromOAuthToken(bearerCtx(ctx, access))
 		require.NoError(t, err)
@@ -630,7 +634,9 @@ func TestBlockedSession(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, IsOAuthRequest(p.injectOAuthContext(bearerCtx(ctx, access))))
 
-		require.NoError(t, auth.MaybeBlock(ctx, id.SessionID))
+		added, err := auth.Block(ctx, id.SessionID, time.Time{})
+		require.NoError(t, err)
+		require.True(t, added)
 		_, err = p.extractIdentityFromOAuthToken(bearerCtx(ctx, access))
 		require.ErrorIs(t, err, auth.ErrRevoked)
 		assert.False(t, IsOAuthRequest(p.injectOAuthContext(bearerCtx(ctx, access))))
@@ -642,7 +648,8 @@ func TestBlockedSession(t *testing.T) {
 		access, refresh := legacyRow(t, store)
 		info, err := store.GetByAccess(context.Background(), access)
 		require.NoError(t, err)
-		require.NoError(t, bl.Block(context.Background(), SessionIDForTokenDigest(info.Access)))
+		_, err = bl.Block(context.Background(), SessionIDForTokenDigest(info.Access), time.Time{})
+		require.NoError(t, err)
 
 		w, body := refreshWith(p, refresh)
 		assert.Equal(t, http.StatusBadRequest, w.Code)
@@ -657,7 +664,8 @@ func TestBlockedSession(t *testing.T) {
 		store := NewMemoryTokenStore()
 		p := hashedTestPlugin(store, nil)
 		access, refresh := exchangeCode(t, p, obtainCode(t, p, "user-1", "read"))
-		require.NoError(t, bl.Block(context.Background(), SessionIDForTokenDigest(TokenDigest(access))))
+		_, blockErr := bl.Block(context.Background(), SessionIDForTokenDigest(TokenDigest(access)), time.Time{})
+		require.NoError(t, blockErr)
 
 		// Another client presenting the refresh token learns nothing and
 		// removes nothing.
@@ -704,9 +712,10 @@ func (b *testBlocklist) IsBlocked(_ context.Context, key string) (bool, error) {
 	return b.blocked[key], nil
 }
 
-func (b *testBlocklist) Block(_ context.Context, key string) error {
+func (b *testBlocklist) Block(_ context.Context, key string, _ time.Time) (bool, error) {
+	added := !b.blocked[key]
 	b.blocked[key] = true
-	return nil
+	return added, nil
 }
 
 // With the fallback on, the store must still not be handed the raw value of a
