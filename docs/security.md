@@ -558,7 +558,10 @@ everyone out.)
 built-in key and no silent fallback:
 
 - A key that is needed but **not set** is an error from `Server.Start()` (auth,
-  magic link).
+  magic link, and the OAuth server's consent key: the oauth plugin needs
+  `oauth.consentSigningKey`, `oauth.WithConsentSigningKey` or the CSRF key
+  above, from which it derives one; see the
+  [OAuth README](../plugins/oauth/README.md#consent)).
 - A key that is set but **blank** or **shorter than 32 bytes**
   (`prefab.MinSigningKeyBytes`), or that is plainly a **placeholder or a
   mistake**, is an error. For the CSRF key the error is a panic from
@@ -622,6 +625,8 @@ The CSRF key is the one key that may be left unset: a server that only uses the
 `X-CSRF-Protection` header does not sign anything. Without the key, signed CSRF
 tokens are disabled rather than signed with a generated key (see
 [CSRF Implementation](#csrf-implementation)); CSRF checks themselves stay on.
+The exception is a server with the oauth plugin and no consent key of its own,
+which must set the CSRF key or `oauth.consentSigningKey`.
 
 ### Ephemeral keys for development and tests
 

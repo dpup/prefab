@@ -2,7 +2,6 @@ package oauth
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -258,7 +257,8 @@ func (b *Builder) WithConsentPage(render ConsentPageRenderer) *Builder {
 // The key is taken from, in order: this option; the "oauth.consentSigningKey"
 // config key; the server's CSRF signing key (prefab.WithCSRFSigningKey or
 // "server.csrfSigningKey"), from which a separate key is derived. Without
-// any of them the endpoint has no key and see noConsentSigningKey.
+// any of them the server does not start, whether or not any client is ever
+// asked for consent; see noConsentSigningKey for the development opt-in.
 func (b *Builder) WithConsentSigningKey(key []byte) *Builder {
 	b.plugin.consentKey = deriveConsentKey(key)
 	b.plugin.consentKeySet = true
@@ -562,7 +562,7 @@ func (p *OAuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 //
 // A key that was supplied but is empty is an error: it usually means a
 // secret failed to load, and falling through to another source would hide
-// that.
+// that. With no source at all, see noConsentSigningKey.
 func (p *OAuthPlugin) resolveConsentSigningKey(ctx context.Context) ([]byte, error) {
 	if p.consentKeySet {
 		if p.consentKey == nil {
@@ -601,26 +601,34 @@ var consentSigningKeySpec = prefab.SigningKeySpec{
 }
 
 // noConsentSigningKey decides what happens when no consent signing key is
-// available from any source: it returns the key to use, or an error that
-// stops the server from starting. It is the only place that decision is made.
+// available from any source: WithConsentSigningKey, "oauth.consentSigningKey"
+// or the server's CSRF signing key. It is the only place that decision is
+// made.
 //
-// Today it mirrors what prefab does for the CSRF key: warn and use a random
-// key for this process, so approvals do not verify on other instances or
-// after a restart.
+// Since v0.7.0 that is a startup error, as for every other signing key: the
+// plugin never signs consent forms with a key the operator did not supply.
+// The one exception is the ephemeral-keys opt-in for local development and
+// tests (prefab.WithEphemeralSigningKeys or "server.ephemeralSigningKeys",
+// refused when "address" is not a loopback address), under which a random key
+// is generated for this process. A server built with that opt-in normally
+// never gets here, because it has an ephemeral CSRF key to derive from.
 //
-// Release integration: replace the body with
-//
-//	return prefab.ResolveSigningKey(ctx, consentSigningKeySpec, nil, false)
-//
-// from security/fail-closed-keys, which fails startup unless the application
-// opted in to ephemeral keys. Nothing else needs to change.
-func noConsentSigningKey(_ context.Context) ([]byte, error) {
-	log.Println("⚠️  WARNING: OAuth consent forms are signed with a randomly generated key. " +
-		"Approvals will not verify across instances or restarts. " +
-		"Set " + consentSigningKeyConfig + " or server.csrfSigningKey, or use oauth.WithConsentSigningKey, for production.")
-	key := make([]byte, sha256.Size)
-	if _, err := rand.Read(key); err != nil {
-		return nil, errors.Wrap(err, 0)
+// The key is required whenever the plugin is used, including by a server that
+// only issues client-credentials tokens or whose clients are all Trusted and
+// so never shows a consent page. Whether a consent form will be rendered is
+// not known at startup: it depends on each client, and clients can be added
+// to a ClientStore while the server runs. Requiring the key always is the
+// rule that cannot leave /oauth/authorize without one.
+func noConsentSigningKey(ctx context.Context) ([]byte, error) {
+	key, err := prefab.ResolveSigningKey(ctx, consentSigningKeySpec, nil, false)
+	if err != nil {
+		// ResolveSigningKey names the config key, its environment variable
+		// and the option. The CSRF key is the remaining source.
+		return nil, errors.Codef(errors.Code(err),
+			"%s Alternatively set the server's CSRF signing key, server.csrfSigningKey (environment variable "+
+				"PF__SERVER__CSRF_SIGNING_KEY) or prefab.WithCSRFSigningKey: the consent key is derived from it when "+
+				"no consent key is set. The OAuth plugin requires one of these keys even if no client is ever asked "+
+				"for consent.", err.Error())
 	}
 	return key, nil
 }
