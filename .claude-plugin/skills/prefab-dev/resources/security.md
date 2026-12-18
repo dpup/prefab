@@ -496,11 +496,11 @@ type TokenSigner interface {
 
 ## Cryptography Roadmap and Post-Quantum Readiness
 
-Status of the crypto hardening work (issue #51) as of v0.7.0, Go 1.26 toolchain. Full table in `docs/security.md`.
+Status of the crypto hardening work (issue #51) as of v0.8.0, Go 1.26 toolchain. Full table in `docs/security.md`.
 
 - **Shipped in 0.6.2:** HS256-only token parsing; TLS defaults guarded against narrowing; `sslmode=verify-full` in the Postgres examples.
 - **Shipped in 0.7.0:** signing keys under 32 bytes, blank or placeholder are a startup error with no generated fallback; `go` directive at Go 1.26; Google OAuth `state` signed with an HKDF-derived key; Argon2id as the default password hasher (bcrypt still verifies and is rehashed on login); `go-mail` with mandatory TLS; `server.tls.minVersion`; identity tokens with an audience (`auth.audience`) and required `sub`/`jti`; revocation on by default; OAuth codes and tokens stored as SHA-256 digests.
-- **Unreleased, planned for 0.8.0:** the negotiated TLS version and key exchange group are reported (`tls.version` / `tls.group` on the request log, `prefab.TLSInfoFromContext`); TLS 1.3 is the default minimum, with TLS 1.2 as an opt-in (`server.tls.minVersion: "1.2"`); signing key rotation (every signing key has a list form, the first key signs and all verify; identity and magic-link tokens carry a `kid`); a signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`) with HS256 as the default implementation.
+- **Shipped in 0.8.0:** the negotiated TLS version and key exchange group are reported (`tls.version` / `tls.group` on the request log, `prefab.TLSInfoFromContext`); TLS 1.3 is the default minimum, with TLS 1.2 as an opt-in (`server.tls.minVersion: "1.2"`); signing key rotation (every signing key has a list form, the first key signs and all verify; identity and magic-link tokens carry a `kid`); a signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`) with HS256 as the default implementation.
 - **Future work, not scheduled:** opt-in asymmetric signing as an implementation of `auth.TokenSigner`.
 
 What is and is not quantum-safe in prefab:

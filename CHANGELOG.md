@@ -7,12 +7,29 @@ may change between minor versions).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+Fixes a security bug in the OAuth plugin that shipped in 0.7.0, makes TLS 1.3
+the default minimum, and adds signing key rotation. A working 0.7.0
+configuration starts unchanged unless one of the steps below applies, and
+tokens, cookies, magic links and consent forms issued by 0.7.0 keep working.
+
+### Upgrading from 0.7.0
+
+Follow [docs/upgrading-0.8.md](docs/upgrading-0.8.md). Before you deploy:
+
+- [ ] If prefab terminates TLS, check that every client supports TLS 1.3, or upgrade with `server.tls.minVersion: "1.2"` (quoted) and watch the `tls.version` log field before removing it.
+- [ ] If you use the OAuth plugin and registered it before `auth.Plugin()` on 0.7.0, review what scope-limited tokens could reach: checks behind `oauth.IsOAuthRequest` were skipped. After upgrading, those checks apply again.
+- [ ] Remove `oauth.consentSigningKey` from `templates.exposeConfig` if it is listed there (now a startup error).
+- [ ] Remove `Grpc-Metadata-Prefab-Gateway-Tls` from `server.incomingHeaders` if it is listed there (now a startup error).
+- [ ] Upgrade every instance before configuring a key list (`auth.signingKeys` and the other plural keys), and move keys back to the singular form before rolling back: 0.7.0 ignores the plural keys.
+
 ### Security
 
+- **OAuth access tokens lost their scopes when the oauth plugin was registered before the auth plugin** ([GHSA-3cmh-7c4r-49hf](https://github.com/dpup/prefab/security/advisories/GHSA-3cmh-7c4r-49hf)) (affects v0.7.0 only; v0.6.2 and earlier are not affected). The request was authenticated as the token's user with `oauth.IsOAuthRequest(ctx) == false`, no client ID and no scopes. Code that enforces scopes only for OAuth requests (`if oauth.IsOAuthRequest(ctx) { require a scope }`), code that refuses OAuth clients on first-party-only endpoints (`if oauth.IsOAuthRequest(ctx) { deny }`) and code that reads an empty `OAuthScopesFromContext` as unrestricted gave a scope-limited token everything its user may do; code calling `oauth.RequireScope`/`HasScope` unconditionally denied every OAuth request. Registration order no longer matters. Workaround on v0.7.0: register `auth.Plugin()` before the oauth plugin.
+- An OAuth access token that the oauth plugin did not accept when the request started no longer authenticates that request later on. Previously, a token store or blocklist error at that moment, followed by a successful lookup when the identity was resolved, left the request authenticated as the token's user with `IsOAuthRequest` false and no scopes.
 - A server that terminates TLS no longer accepts connections that cannot use a hybrid post-quantum key exchange because of their protocol version. TLS 1.3 clients that offer no hybrid group still connect with a classical key exchange; `tls.group` on the request log shows them.
 - `oauth.consentSigningKey` is registered as a secret config key, like the other signing keys, and it and `oauth.consentSigningKeys` are on the templates plugin's built-in deny list. Before, the consent key could be exposed to templates by listing it (or `oauth`) in `templates.exposeConfig` / `templates.WithExposedConfig`. Listing it is now a startup error, and a prefix entry skips it.
-- **OAuth access tokens lost their scopes when the oauth plugin was registered before the auth plugin** (affects v0.7.0 only; v0.6.2 and earlier are not affected). The request was authenticated as the token's user with `oauth.IsOAuthRequest(ctx) == false`, no client ID and no scopes. Code that enforces scopes only for OAuth requests (`if oauth.IsOAuthRequest(ctx) { require a scope }`), code that refuses OAuth clients on first-party-only endpoints (`if oauth.IsOAuthRequest(ctx) { deny }`) and code that reads an empty `OAuthScopesFromContext` as unrestricted gave a scope-limited token everything its user may do; code calling `oauth.RequireScope`/`HasScope` unconditionally denied every OAuth request. Registration order no longer matters. Workaround on v0.7.0: register `auth.Plugin()` before the oauth plugin.
-- An OAuth access token that the oauth plugin did not accept when the request started no longer authenticates that request later on. Previously, a token store or blocklist error at that moment, followed by a successful lookup when the identity was resolved, left the request authenticated as the token's user with `IsOAuthRequest` false and no scopes.
 
 ### Added
 
@@ -48,6 +65,7 @@ may change between minor versions).
 - `docs/security.md` (TLS configuration, cryptography roadmap), `docs/configuration.md` and the plugin's security resource describe the new default and the opt-out.
 - `docs/security.md`: "Rotating a signing key" (the procedure, why the order matters, how long to keep the old key, that CSRF tokens do not migrate, what 0.7.0 does on a rollback, the `kid` header), and the cryptography roadmap now lists signing key rotation and the signer/verifier interface as planned for 0.8.0.
 - README: handlers that set the CSRF cookie themselves should call `prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))`.
+- `docs/upgrading-0.8.md`: the upgrade guide for this release.
 - `docs/plugins.md` documents registration order; `docs/upgrading-0.7.md` notes the v0.7.0 ordering requirement for the oauth plugin.
 
 ## [0.7.0] - 2026-12-18
@@ -971,7 +989,8 @@ Most applications need no code changes, but check each of these:
 See the [releases page](https://github.com/dpup/prefab/releases) and the git
 history for changes prior to 0.4.2.
 
-[Unreleased]: https://github.com/dpup/prefab/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/dpup/prefab/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/dpup/prefab/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/dpup/prefab/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/dpup/prefab/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/dpup/prefab/compare/v0.6.0...v0.6.1

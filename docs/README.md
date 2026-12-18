@@ -21,6 +21,7 @@ Install via: `/plugin marketplace add dpup/prefab`
 - [Security](security.md) - CSRF protection, security headers, and best practices
 - [Authorization](authz.md) - Declarative access control
 - [Logging](logging.md) - Structured context-aware logging
+- [Upgrading to 0.8](upgrading-0.8.md) - What to change when moving an application from 0.7.0 to 0.8.0
 - [Upgrading to 0.7](upgrading-0.7.md) - What to change when moving an application from 0.6.2 to 0.7.0
 
 ## Key Features
