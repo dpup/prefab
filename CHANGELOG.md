@@ -197,6 +197,8 @@ finished. More breaking changes will be added to this list before it ships.
   before the fetcher runs.
 - **authz: a resource annotation without an action is rejected.** Such a method was treated as
   unannotated and ran unauthorized. It is now a startup error, and `Internal` if reached.
+- **Breaking:** **`upload.maxFiles` now limits files.** It counted distinct form field names, so any number of files sent under one field name passed. File parts are now counted individually, and the request is rejected when the limit is crossed, before the extra file's content is read.
+- **Upload limits are enforced while the request is streamed.** `upload.maxMemory` caps the whole request body (a `Content-Length` above it is refused unread), the new `upload.maxFileSize` caps each file, and a file of a disallowed type is refused after its first 512 bytes. All files are validated before any is written to the backend, so a request rejected by validation stores nothing. (A backend failure part-way through a request is not rolled back: files saved before it stay stored. Names are content hashes, so these are files the caller was allowed to store, at the paths they would have had anyway.) Uploads are no longer parsed with `ParseMultipartForm` and never use temporary files; a request with a `Content-Length` allocates about its own size.
 
 ### Added
 
@@ -270,6 +272,7 @@ finished. More breaking changes will be added to this list before it ships.
   an error aborts startup.
 - authz logs a startup warning listing `WithPublicMethods` entries that match no registered
   method or service.
+- `upload.maxFileSize` config key and `upload.WithMaxFileSize`, `upload.WithMaxFiles`, `upload.WithMaxMemory` options.
 
 ### Changed
 
@@ -355,6 +358,10 @@ finished. More breaking changes will be added to this list before it ships.
   disabled.
 - `authz.AsObjectFetcher` / `AsRoleDescriber` return `Internal` on a type mismatch (previously an
   error with code 0).
+- **Breaking:** Upload requests over a size limit return HTTP 413 instead of 400, and requests that are not `multipart/form-data` return 415 instead of 400. Error messages state the limit.
+- **Breaking:** `prefab.New` panics when `upload.maxFiles` or `upload.maxMemory` is zero or negative, or `upload.maxFileSize` is negative or larger than `upload.maxMemory`. The message names the key.
+- **Breaking:** A multipart part with a non-empty `filename` is treated as a file whatever its disposition type and whether or not it has a field name; parts with `Content-Disposition: attachment; filename=...` or with no `name` were ignored before. Non-file form fields are discarded without buffering and count towards `upload.maxMemory`.
+- The upload response lists files in the order they were sent.
 
 ### Deprecated
 
@@ -389,6 +396,7 @@ finished. More breaking changes will be added to this list before it ships.
 - Unary calls to a method registered without a proto descriptor (hand-written
   `grpc.ServiceDesc`) no longer panic in the CSRF and authz interceptors.
   `serverutil.MethodOption` returns "no option" for such methods instead of panicking.
+- `upload.Plugin()` ignored its registered config defaults when no config file or environment variable set them: every setting was a zero value and `prefab.New` panicked with `http: invalid pattern`. Settings are now resolved on first use, after defaults are loaded. Options still override config.
 
 ### Documentation
 
@@ -419,6 +427,8 @@ finished. More breaking changes will be added to this list before it ships.
 - `docs/security.md`: "Streaming RPCs and SSE" (interceptors, CSRF on streams, CSRF and SSE,
   identity on SSE). `docs/authz.md`: "Streaming RPCs".
 - `docs/authz.md`: "Strict Mode (Require Annotations)" and the object-id requirement.
+- `uploads.md` documents the three limits, what each bounds, which parts count as files, the error responses, what is stored when a request fails, the memory one request uses, the absence of a concurrency limit and of a read deadline (with `server.readTimeout` as the remedy), and the built-in backends (replacing a hand-written filesystem backend example that joined paths unsafely).
+- The upload package documentation and `uploads.md` no longer describe stored names as a "salted hash". Names are the plain SHA-256 of the content: identical content has an identical path that anyone holding the content can compute, and access control is the authz check on download.
 
 ## [0.6.2] - 2026-12-17
 
