@@ -2,10 +2,12 @@ package oauth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/go-oauth2/oauth2/v4"
+	oauth2errors "github.com/go-oauth2/oauth2/v4/errors"
 	"github.com/go-oauth2/oauth2/v4/manage"
 	"github.com/go-oauth2/oauth2/v4/server"
 	"google.golang.org/grpc/codes"
@@ -52,6 +55,12 @@ type OAuthPlugin struct {
 	// default in-memory store is in use. Tracked so Init can warn operators.
 	usingMemoryTokenStore bool
 	userAuthHandler       server.UserAuthorizationHandler
+
+	consentRenderer ConsentPageRenderer
+	consentKey      []byte     // derived key; nil until WithConsentSigningKey or Init provides one
+	consentKeySet   bool       // WithConsentSigningKey was called
+	consentUsed     *onceGuard // consent forms that have been submitted
+	codeGuard       *onceGuard
 }
 
 // Builder provides a fluent interface for configuring the OAuth plugin.
@@ -104,7 +113,15 @@ func (b *Builder) WithAuthCodeExpiry(d time.Duration) *Builder {
 	return b
 }
 
-// WithIssuer sets the token issuer.
+// WithIssuer sets the issuer: the externally visible base URL of the
+// authorization server, e.g. "https://auth.example.com". It is reported in
+// token introspection and is the prefix of every endpoint URL in the metadata
+// document. It takes precedence over the "oauth.issuer" config key, which in
+// turn takes precedence over the server's "address". The value must be an
+// http(s) origin: scheme, host and optional port, with no path, query,
+// fragment or credentials; startup fails otherwise (see resolveIssuer). The
+// scheme and host are lower-cased. The issuer is never derived from request
+// headers.
 func (b *Builder) WithIssuer(issuer string) *Builder {
 	b.plugin.issuer = issuer
 	return b
@@ -159,21 +176,56 @@ func (b *Builder) WithEnforcePKCE(enforce bool) *Builder {
 }
 
 // WithUserAuthorizationHandler overrides how the /oauth/authorize endpoint
-// resolves the authenticated user. The default uses auth.IdentityFromContext
-// and conflates authentication with consent: any authenticated user's request
-// is treated as an approval, which is only safe when every registered client
-// is first-party.
+// resolves the signed-in user. The default uses auth.IdentityFromContext.
 //
-// For multi-tenant or third-party setups, provide a handler that enforces an
-// explicit consent step. The handler receives the raw request and can:
+// The handler answers one question: who is the user? It receives the raw
+// request and can:
 //
-//   - Write a redirect to a consent page and return ("", nil) to suppress
-//     code issuance for this request while keeping the response valid.
-//   - Verify a consent token (e.g., via prefab.VerifyCSRFToken) and return
-//     the user's subject on approval.
-//   - Return an error to produce an OAuth error redirect to the client.
+//   - Return the user's subject.
+//   - Write a response (typically a redirect to a login page) and return
+//     ("", nil); nothing further is written and no code is issued.
+//   - Return an error, which is reported to the client as access_denied.
+//
+// It is called on every request to the endpoint that gets that far: the GET
+// that starts an authorization and the POST of the consent form. It runs
+// only after the client and redirect URI have been validated, the rest of
+// the request (response_type, PKCE, scope) has been checked, and the plugin
+// has refused requests that carry an Authorization header or a delegated
+// identity (see the package documentation); a handler never sees those.
+//
+// The handler does not decide consent. Unless the client is marked Trusted,
+// the plugin asks the returned user to approve the request before any code is
+// issued; see WithConsentPage. A handler that also asks for approval is not
+// harmful, only redundant for clients that are not Trusted.
+//
+// A handler must identify the user from a browser session. Do not return a
+// subject on the strength of a credential that software can hold on the
+// user's behalf.
 func (b *Builder) WithUserAuthorizationHandler(h server.UserAuthorizationHandler) *Builder {
 	b.plugin.userAuthHandler = h
+	return b
+}
+
+// WithConsentPage replaces the built-in consent page with the application's
+// own. See ConsentPageRenderer for what the page must do. The plugin still
+// decides when consent is needed, and still verifies the submitted decision.
+func (b *Builder) WithConsentPage(render ConsentPageRenderer) *Builder {
+	b.plugin.consentRenderer = render
+	return b
+}
+
+// WithConsentSigningKey sets the key that authenticates consent forms. All
+// instances that serve /oauth/authorize must share it, or an approval
+// rendered by one instance is rejected by another and the user is asked
+// again. An empty key is an error at startup.
+//
+// The key is taken from, in order: this option; the "oauth.consentSigningKey"
+// config key; the server's CSRF signing key (prefab.WithCSRFSigningKey or
+// "server.csrfSigningKey"), from which a separate key is derived. Without
+// any of them the endpoint has no key and see noConsentSigningKey.
+func (b *Builder) WithConsentSigningKey(key []byte) *Builder {
+	b.plugin.consentKey = deriveConsentKey(key)
+	b.plugin.consentKeySet = true
 	return b
 }
 
@@ -186,6 +238,13 @@ func (b *Builder) Build() *OAuthPlugin {
 	p.tokenStore = newTokenStoreAdapter(tokenStore)
 	p.tokenStore.legacyRawLookup = p.shouldLookupLegacyRawTokens
 	p.registerStaticClients(clientStore)
+
+	p.codeGuard = newCodeRedemptionGuard(p.authCodeExpiry)
+	p.tokenStore.codeGuard = p.codeGuard
+	p.consentUsed = newConsentUseGuard()
+	if p.userAuthHandler == nil {
+		p.userAuthHandler = defaultUserAuthorizationHandler
+	}
 
 	p.manager = p.buildManager()
 	p.server = p.buildServer()
@@ -302,20 +361,49 @@ func (p *OAuthPlugin) buildServer() *server.Server {
 		return isScopeSubset(tgr.Scope, oldScope), nil
 	})
 
-	// The default UserAuthorizationHandler treats authentication as consent;
-	// integrators override this via WithUserAuthorizationHandler.
-	if p.userAuthHandler != nil {
-		srv.SetUserAuthorizationHandler(p.userAuthHandler)
-	} else {
-		srv.SetUserAuthorizationHandler(defaultUserAuthorizationHandler)
-	}
+	// A TokenStore reports "no such code/token" with ErrInvalidGrant (the
+	// built-in store does, and custom stores are documented to). go-oauth2
+	// does not know that error and would answer 500 server_error, e.g. when
+	// an authorization code is presented a second time. Map it to the
+	// invalid_grant response the client should see.
+	srv.SetInternalErrorHandler(func(err error) *oauth2errors.Response {
+		if errors.Is(err, ErrInvalidGrant) {
+			return &oauth2errors.Response{
+				Error:       oauth2errors.ErrInvalidGrant,
+				Description: oauth2errors.Descriptions[oauth2errors.ErrInvalidGrant],
+				StatusCode:  oauth2errors.StatusCodes[oauth2errors.ErrInvalidGrant],
+			}
+		}
+		if errors.Is(err, errTokenStoreUnavailable) {
+			// Only with the raw-value fallback on: the store failed without
+			// saying "not found". The client should try again.
+			return &oauth2errors.Response{
+				Error:       oauth2errors.ErrTemporarilyUnavailable,
+				Description: oauth2errors.Descriptions[oauth2errors.ErrTemporarilyUnavailable],
+				StatusCode:  oauth2errors.StatusCodes[oauth2errors.ErrTemporarilyUnavailable],
+			}
+		}
+		return nil
+	})
+
+	// The user authorization handler is not installed on the go-oauth2
+	// server: the plugin's own authorize handler calls it, after validating
+	// the client and redirect URI and before the consent step. go-oauth2's
+	// HandleAuthorizeRequest is not used.
 
 	return srv
 }
 
-// defaultUserAuthorizationHandler resolves the authenticated user's subject
-// directly from the auth context, treating authentication as consent. This is
-// only safe when every registered client is first-party.
+// defaultUserAuthorizationHandler resolves the signed-in user's subject from
+// the auth context. It establishes who the user is, not that they agree: the
+// authorize handler asks for consent separately.
+//
+// auth.IdentityFromContext runs the whole extractor chain, which also
+// accepts OAuth access tokens, identity tokens in the Authorization header
+// and API keys. None of those reaches this function: authorize refuses any
+// request with an Authorization header first (see nonSessionCredential).
+// What is left is the identity cookie, plus any extractor the application
+// registered that reads something other than the Authorization header.
 func defaultUserAuthorizationHandler(w http.ResponseWriter, r *http.Request) (string, error) {
 	identity, err := auth.IdentityFromContext(r.Context())
 	if err != nil {
@@ -378,16 +466,174 @@ func (p *OAuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 			"TokenStore via oauth.WithTokenStore for production.")
 	}
 
-	// Set issuer from config if not set. The global "address" key (not
-	// "server.address") is the canonical external URL for the service.
-	if p.issuer == "" {
-		p.issuer = prefab.Config.String("oauth.issuer")
-		if p.issuer == "" {
-			p.issuer = prefab.Config.String("address")
-		}
+	issuer, err := resolveIssuer(p.issuer, prefab.Config.String("oauth.issuer"), prefab.Config.String("address"))
+	if err != nil {
+		return err
 	}
+	p.issuer = issuer
+
+	consentKey, err := p.resolveConsentSigningKey(ctx)
+	if err != nil {
+		return err
+	}
+	p.consentKey = consentKey
 
 	return nil
+}
+
+// resolveConsentSigningKey picks the key that authenticates consent forms.
+// In order: WithConsentSigningKey; the "oauth.consentSigningKey" config key;
+// the server's effective CSRF signing key, which covers both
+// prefab.WithCSRFSigningKey and "server.csrfSigningKey". The consent key is
+// always derived from the chosen key with a fixed label, so consent tokens
+// and CSRF tokens are never interchangeable.
+//
+// A key that was supplied but is empty is an error: it usually means a
+// secret failed to load, and falling through to another source would hide
+// that.
+func (p *OAuthPlugin) resolveConsentSigningKey(ctx context.Context) ([]byte, error) {
+	if p.consentKeySet {
+		if p.consentKey == nil {
+			return nil, errors.New("oauth: WithConsentSigningKey was called with an empty key")
+		}
+		return p.consentKey, nil
+	}
+	if prefab.Config.Exists(consentSigningKeyConfig) {
+		key := prefab.Config.String(consentSigningKeyConfig)
+		if prefab.IsBlankSigningKey(key) {
+			return nil, errors.Errorf("oauth: config key %s is set but empty", consentSigningKeyConfig)
+		}
+		prefab.WarnIfWeakSigningKey("OAuth consent", consentSigningKeyConfig, []byte(key))
+		return deriveConsentKey([]byte(key)), nil
+	}
+	if key := prefab.CSRFSigningKeyFromContext(ctx); len(key) > 0 {
+		return deriveConsentKey(key), nil
+	}
+	key, err := noConsentSigningKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return deriveConsentKey(key), nil
+}
+
+// consentSigningKeyConfig is the config key for the consent signing key.
+const consentSigningKeyConfig = "oauth.consentSigningKey"
+
+// noConsentSigningKey decides what happens when no consent signing key is
+// available from any source: it returns the key to use, or an error that
+// stops the server from starting. It is the only place that decision is made.
+//
+// Today it mirrors what prefab does for the CSRF key: warn and use a random
+// key for this process, so approvals do not verify on other instances or
+// after a restart.
+//
+// Release integration: replace the body with
+//
+//	return prefab.ResolveSigningKey(ctx, prefab.SigningKeySpec{
+//		Name: "OAuth consent", ConfigKey: consentSigningKeyConfig,
+//		Option: "oauth.WithConsentSigningKey",
+//	}, nil, false)
+//
+// from security/fail-closed-keys, which fails startup unless the application
+// opted in to ephemeral keys. Nothing else needs to change.
+func noConsentSigningKey(_ context.Context) ([]byte, error) {
+	log.Println("⚠️  WARNING: OAuth consent forms are signed with a randomly generated key. " +
+		"Approvals will not verify across instances or restarts. " +
+		"Set " + consentSigningKeyConfig + " or server.csrfSigningKey, or use oauth.WithConsentSigningKey, for production.")
+	key := make([]byte, sha256.Size)
+	if _, err := rand.Read(key); err != nil {
+		return nil, errors.Wrap(err, 0)
+	}
+	return key, nil
+}
+
+// resolveIssuer picks the issuer from, in order, the builder option, the
+// "oauth.issuer" config key and the server's "address" config key, and
+// validates it. The first non-empty candidate is used: a malformed
+// oauth.issuer is an error, not a reason to fall through to address.
+//
+// The issuer must be an origin: an http or https scheme, a host and an
+// optional port. The result is normalised to "scheme://host[:port]" with the
+// scheme and host in lower case, so endpoint paths can be appended to it and
+// its scheme can be relied on (for instance to mark cookies Secure).
+// Credentials, a query and a fragment are rejected, and so is a path:
+//
+// The plugin serves its endpoints at fixed paths on the host root
+// (/oauth/authorize, /.well-known/oauth-authorization-server and so on) and
+// scopes the consent cookie and form to /oauth/authorize. An issuer with a
+// path would advertise endpoint URLs under that path, where nothing is
+// mounted unless a proxy strips the prefix, and then the cookie path and form
+// action would not match what the browser sees. Rejecting the path keeps what
+// is advertised and what is served the same.
+func resolveIssuer(fromBuilder, fromConfig, address string) (string, error) {
+	candidates := []struct{ source, value string }{
+		{"oauth.WithIssuer", fromBuilder},
+		{"config key oauth.issuer", fromConfig},
+		{"config key address", address},
+	}
+	for _, c := range candidates {
+		value := strings.TrimSpace(c.value)
+		if value == "" {
+			continue
+		}
+		invalid := func(why string) (string, error) {
+			return "", errors.Errorf("oauth: issuer %q (from %s) %s; set oauth.issuer to the server's public "+
+				"origin, e.g. https://auth.example.com", value, c.source, why)
+		}
+		if strings.ContainsFunc(value, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+			return invalid("contains a space or control character")
+		}
+		u, err := url.Parse(value)
+		if err != nil {
+			return invalid("is not a valid URL")
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Opaque != "" || u.Host == "" {
+			return invalid("is not an absolute http(s) URL")
+		}
+		host := strings.ToLower(u.Host)
+		if u.Hostname() == "" || !isPlainHostPort(host) {
+			return invalid("has a host that is not a plain host name or IP address with an optional port")
+		}
+		if u.User != nil {
+			return invalid("must not contain credentials")
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(value, "?#") {
+			return invalid("must not have a query or fragment")
+		}
+		if u.Path != "" && u.Path != "/" {
+			return invalid("must not have a path (" + u.EscapedPath() + "): the OAuth endpoints are served at " +
+				"/oauth/... and /.well-known/oauth-authorization-server on the host root, so an issuer under a " +
+				"path would advertise URLs that are not served")
+		}
+		return scheme + "://" + host, nil
+	}
+	return "", errors.New("oauth: no issuer configured; set oauth.issuer (or address) to the " +
+		"server's public origin, e.g. https://auth.example.com")
+}
+
+// isPlainHostPort reports whether a lower-cased URL host is a DNS name, an
+// IPv4 address or a bracketed IPv6 address, optionally followed by a port,
+// and nothing else (no percent-encoding, zone or stray punctuation).
+func isPlainHostPort(host string) bool {
+	const digits = "0123456789"
+	name, port, hasPort := strings.Cut(host, ":")
+	nameChars := "abcdefghijklmnopqrstuvwxyz" + digits + "-._"
+	if strings.HasPrefix(host, "[") {
+		end := strings.Index(host, "]")
+		if end < 0 {
+			return false
+		}
+		name, nameChars = host[1:end], "abcdef"+digits+":."
+		port, hasPort = strings.CutPrefix(host[end+1:], ":")
+		if !hasPort && host[end+1:] != "" {
+			return false
+		}
+	}
+	if name == "" || strings.Trim(name, nameChars) != "" {
+		return false
+	}
+	return !hasPort || (port != "" && strings.Trim(port, digits) == "")
 }
 
 // shouldEnforcePKCE returns whether PKCE should be enforced for public clients.

@@ -223,6 +223,8 @@ s := prefab.New(
 )
 ```
 
+A plugin that signs something of its own can base its key on the server's CSRF signing key: `prefab.CSRFSigningKeyFromContext(ctx)`, called with the context `Init` receives, returns the key the server actually uses (set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`), or nil if there is none. Do not sign with it directly; derive a purpose-specific key from it, for example an HMAC of a fixed label.
+
 ## Registering Plugin Configuration
 
 Plugins should register their configuration keys to enable typo detection and validation. Register keys in an `init()` function:

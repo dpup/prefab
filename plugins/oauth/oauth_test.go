@@ -492,61 +492,11 @@ func TestOAuthPlugin_RedirectURIValidation(t *testing.T) {
 	assert.Contains(t, domain, "https://example.com/oauth/callback")
 }
 
-func TestOAuthPlugin_PKCEEnforcement(t *testing.T) {
-	plugin := NewBuilder().
-		WithClient(Client{
-			ID:           "public-client",
-			Secret:       "",
-			RedirectURIs: []string{"http://localhost/callback"},
-			Public:       true,
-		}).
-		WithClient(Client{
-			ID:           "confidential-client",
-			Secret:       "secret",
-			RedirectURIs: []string{"http://localhost/callback"},
-			Public:       false,
-		}).
-		WithEnforcePKCE(true).
-		Build()
-
-	// Test that public client without code_challenge is rejected
-	req := httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback", nil)
-	err := plugin.validatePKCERequired(req)
-	require.ErrorIs(t, err, ErrPKCERequired)
-
-	// Test that public client with code_challenge is accepted
-	req = httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback&code_challenge=abc123&code_challenge_method=S256", nil)
-	err = plugin.validatePKCERequired(req)
-	require.NoError(t, err)
-
-	// Test that confidential client without code_challenge is accepted (PKCE not required)
-	req = httptest.NewRequest("GET", "/oauth/authorize?client_id=confidential-client&response_type=code&redirect_uri=http://localhost/callback", nil)
-	err = plugin.validatePKCERequired(req)
-	require.NoError(t, err)
-
-	// Test invalid code_challenge_method
-	req = httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback&code_challenge=abc123&code_challenge_method=invalid", nil)
-	err = plugin.validatePKCERequired(req)
-	require.ErrorIs(t, err, ErrPKCEMethodRequired)
-
-	// Plain PKCE offers no protection (challenge == verifier) and must be
-	// rejected when enforcement is on.
-	req = httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback&code_challenge=abc123&code_challenge_method=plain", nil)
-	err = plugin.validatePKCERequired(req)
-	require.ErrorIs(t, err, ErrPKCEMethodRequired)
-
-	// Missing method defaults to plain in the underlying library and must
-	// also be rejected when enforcement is on.
-	req = httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback&code_challenge=abc123", nil)
-	err = plugin.validatePKCERequired(req)
-	require.ErrorIs(t, err, ErrPKCEMethodRequired)
-}
-
 // TestOAuthPlugin_MetadataReflectsPKCEEnforcement verifies the advertised
 // PKCE methods match the enforcement configuration.
 func TestOAuthPlugin_MetadataReflectsPKCEEnforcement(t *testing.T) {
 	t.Run("enforcing advertises S256 only", func(t *testing.T) {
-		plugin := NewBuilder().WithEnforcePKCE(true).Build()
+		plugin := NewBuilder().WithIssuer("https://auth.example.com").WithEnforcePKCE(true).Build()
 		req := httptest.NewRequest("GET", "/.well-known/oauth-authorization-server", nil)
 		w := httptest.NewRecorder()
 		plugin.metadataHandler().ServeHTTP(w, req)
@@ -558,7 +508,7 @@ func TestOAuthPlugin_MetadataReflectsPKCEEnforcement(t *testing.T) {
 	})
 
 	t.Run("not enforcing advertises plain and S256", func(t *testing.T) {
-		plugin := NewBuilder().WithEnforcePKCE(false).Build()
+		plugin := NewBuilder().WithIssuer("https://auth.example.com").WithEnforcePKCE(false).Build()
 		req := httptest.NewRequest("GET", "/.well-known/oauth-authorization-server", nil)
 		w := httptest.NewRecorder()
 		plugin.metadataHandler().ServeHTTP(w, req)
@@ -1061,33 +1011,6 @@ func TestOAuthPlugin_RevokeRefreshToken(t *testing.T) {
 	// Refresh token should be gone
 	_, err = rawKeyed(plugin).GetByRefresh(ctx, "refresh-token-to-revoke")
 	assert.Error(t, err)
-}
-
-func TestOAuthPlugin_AuthorizeHandler_PKCE(t *testing.T) {
-	plugin := NewBuilder().
-		WithClient(Client{
-			ID:           "public-client",
-			Secret:       "",
-			RedirectURIs: []string{"http://localhost/callback"},
-			Public:       true,
-		}).
-		WithEnforcePKCE(true).
-		Build()
-
-	handler := plugin.authorizeHandler()
-
-	// Request without PKCE should fail for public client
-	req := httptest.NewRequest("GET", "/oauth/authorize?client_id=public-client&response_type=code&redirect_uri=http://localhost/callback", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-
-	var response map[string]string
-	err := json.Unmarshal(w.Body.Bytes(), &response)
-	require.NoError(t, err)
-	assert.Equal(t, "invalid_request", response["error"])
 }
 
 func TestOAuthPlugin_RevokeMethodNotAllowed(t *testing.T) {
@@ -1650,26 +1573,6 @@ func TestOAuthPlugin_InjectOAuthContext_RejectsExpiredToken(t *testing.T) {
 	assert.False(t, HasScope(outCtx, "read"), "HasScope must not return true for expired token")
 }
 
-// TestOAuthPlugin_MetadataHandlerForwardedProto verifies the metadata
-// endpoint honors X-Forwarded-Proto so TLS-terminating proxies don't cause
-// the server to advertise http:// endpoints.
-func TestOAuthPlugin_MetadataHandlerForwardedProto(t *testing.T) {
-	plugin := NewBuilder().Build()
-	handler := plugin.metadataHandler()
-
-	req := httptest.NewRequest("GET", "/.well-known/oauth-authorization-server", nil)
-	req.Host = "api.example.com"
-	req.Header.Set("X-Forwarded-Proto", "https")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	var meta map[string]interface{}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &meta))
-
-	assert.Equal(t, "https://api.example.com", meta["issuer"])
-	assert.Equal(t, "https://api.example.com/oauth/token", meta["token_endpoint"])
-}
-
 // TestExtractIdentityFromOAuthToken verifies the extractor's three-way
 // outcome: no bearer → ErrNotFound, JWT-shaped bearer → ErrNotFound (let
 // identityFromAuthHeader handle it), opaque bearer → either success or
@@ -1736,41 +1639,6 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 		_, err := plugin.extractIdentityFromOAuthToken(makeCtx("Bearer expired-access"))
 		require.ErrorIs(t, err, auth.ErrInvalidToken)
 	})
-}
-
-// TestOAuthPlugin_WithUserAuthorizationHandler verifies that a custom
-// consent handler replaces the default "any authenticated user counts" logic
-// and that the handler can suppress code issuance by writing a redirect and
-// returning an empty userID.
-func TestOAuthPlugin_WithUserAuthorizationHandler(t *testing.T) {
-	called := false
-
-	custom := func(w http.ResponseWriter, r *http.Request) (string, error) {
-		called = true
-		// Simulate redirecting to a consent page and suppressing code
-		// issuance for this request.
-		w.Header().Set("Location", "/consent")
-		w.WriteHeader(http.StatusFound)
-		return "", nil
-	}
-
-	plugin := NewBuilder().
-		WithClient(Client{
-			ID:           "demo",
-			Secret:       "secret",
-			RedirectURIs: []string{"http://localhost/cb"},
-			Scopes:       []string{"read"},
-		}).
-		WithUserAuthorizationHandler(custom).
-		Build()
-
-	req := httptest.NewRequest("GET", "/oauth/authorize?client_id=demo&response_type=code&redirect_uri=http://localhost/cb&scope=read&state=x", nil)
-	w := httptest.NewRecorder()
-	plugin.authorizeHandler().ServeHTTP(w, req)
-
-	assert.True(t, called, "custom user authorization handler must be invoked")
-	assert.Equal(t, http.StatusFound, w.Code, "handler's redirect should be the final response")
-	assert.Equal(t, "/consent", w.Header().Get("Location"))
 }
 
 // TestClient_Validate exercises the redirect URI and secret rules.

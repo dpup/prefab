@@ -42,8 +42,10 @@ The plugin automatically registers these endpoints:
 
 | Endpoint | Description |
 |----------|-------------|
-| `/oauth/authorize` | Authorization endpoint for user consent |
+| `/oauth/authorize` | Authorization endpoint; shows the consent page |
 | `/oauth/token` | Token endpoint for exchanging codes/credentials |
+| `/oauth/revoke` | Token revocation (RFC 7009) |
+| `/oauth/introspect` | Token introspection (RFC 7662) |
 | `/.well-known/oauth-authorization-server` | Server metadata (RFC 8414) |
 
 ## Client Configuration
@@ -92,9 +94,47 @@ oauth.Client{
 }
 ```
 
+### Trusted (First-party) Clients and Consent
+
+`/oauth/authorize` never issues a code just because the user is signed in. Unless the client has `Trusted: true`, the plugin shows a consent page and issues the code only after the user approves via a CSRF-protected POST. Consent is not remembered: it is asked on every authorization request.
+
+```go
+oauth.Client{
+    ID:           "our-web-app",
+    Secret:       stored,
+    RedirectURIs: []string{"https://app.example.com/callback"},
+    Trusted:      true, // first-party only: no consent prompt
+}
+```
+
+- `Trusted` defaults to `false` (ask). Set it only for clients you operate; never from user input or for third-party/user-registered clients.
+- The approval is bound to the user, the browser, and the exact `client_id`, `redirect_uri`, `scope`, `state` and PKCE challenge shown, expires after 10 minutes, and is accepted only from a POST body.
+- The signing key is taken from `WithConsentSigningKey`, then `oauth.consentSigningKey`, then the server's CSRF signing key (`prefab.WithCSRFSigningKey` or `server.csrfSigningKey`), and a separate key is derived from it. Set one of them so all instances agree.
+- A consent form works once: after an approval or denial is accepted, resubmitting the same form (even with its cookie) shows the page again. Used forms are remembered per process, at most 50 per user within the form lifetime; beyond that the user (only) gets `429` with `Retry-After`.
+- The endpoint is for a browser session. A request with an `Authorization` header (OAuth access token, identity JWT as bearer, API key) or a delegated identity is refused with `access_denied`, on the GET and on the consent POST, for `Trusted` clients too, before any `WithUserAuthorizationHandler` runs. This is about the `Authorization` header only: the identity cookie is a bearer credential too, so a script holding a user's session cookie (or an identity JWT sent as that cookie) can obtain grants as the user's browser can. Those grants outlive the session's logout until revoked (`/oauth/revoke`, deleting the records, or blocking the session of the access token).
+- `WithConsentPage(func(w, r, c oauth.ConsentRequest))` renders your own page: POST to `c.FormAction` with every `c.FormFields` entry as a hidden field plus `oauth.ConsentDecisionField` set to `oauth.ConsentApprove` or `oauth.ConsentDeny`. Use `html/template`, keep `frame-ancestors 'none'`, and never auto-submit.
+- `WithUserAuthorizationHandler` only resolves who the user is (e.g. redirect to login and return `""`). It does not grant consent. It runs on the GET and on the consent POST, after the client and redirect URI are validated.
+
+### Authorization Request Rules
+
+- `redirect_uri` is required and must exactly equal a registered URI. Unknown clients and unregistered URIs get a `400`, never a redirect.
+- Other errors are redirected to the validated URI with `error` and `state`.
+- PKCE is enforced by default (`oauth.enforcePkce`): public clients must send an `S256` challenge, and `plain` is refused for every client.
+- Codes are single use and bound to client, redirect URI and PKCE verifier. Single use holds across instances only if the `TokenStore` implements the optional `oauth.CodeConsumer` (`ConsumeCode(ctx, digest) (TokenInfo, error)`: atomic delete-and-return, `oauth.ErrInvalidGrant` when absent). A `TokenStore` must report a missing record with `oauth.ErrInvalidGrant`; any other error becomes a 500.
+- Redirect URIs must be absolute, without spaces, control characters or a fragment, and not `javascript:`, `data:`, `vbscript:` or `file:`. Custom app schemes and loopback `http://` are fine. The response is appended to the registered URI; its existing query is kept as is.
+
 ### Scope Validation
 
 Clients can only request scopes listed in their `Scopes` field. If `Scopes` is empty, all scopes are allowed.
+
+## Issuer
+
+The issuer and all metadata endpoint URLs come from configuration, never from request headers (`Host`, `X-Forwarded-*`). Precedence: `WithIssuer`, then `oauth.issuer`, then the server's `address`. Startup fails unless the result is an http(s) origin: scheme, host and optional port, with no path, query, fragment or credentials. Scheme and host are lower-cased.
+
+```yaml
+oauth:
+  issuer: https://auth.example.com
+```
 
 ## Supported Grant Types
 
@@ -370,6 +410,8 @@ http://localhost:8080/oauth/authorize?
   scope=read%20write&
   state=random-state
 ```
+
+   For a client that is not `Trusted`, the server responds with a consent page; the user approves and is redirected to the callback with `code` and `state`.
 
 2. After user authorizes, exchange code for token:
 ```bash

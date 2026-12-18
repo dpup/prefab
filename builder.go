@@ -263,6 +263,7 @@ func (b *builder) build() *Server {
 		grpcGateway: gateway,
 		plugins:     b.plugins,
 	}
+	s.csrfSigningKey = b.csrfSigningKey // For plugins, see CSRFSigningKeyFromContext.
 
 	for _, fn := range b.serverBuilders {
 		fn(s)

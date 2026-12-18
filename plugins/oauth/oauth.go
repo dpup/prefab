@@ -21,6 +21,26 @@
 //		prefab.WithPlugin(oauthPlugin),
 //	)
 //
+// # Consent
+//
+// The authorization endpoint does not treat a signed-in session as approval.
+// Unless a client is marked Trusted (first-party), the user is shown a consent
+// page and a code is issued only after they approve it with a POST that is
+// protected against CSRF and bound to the exact request shown. Use
+// WithConsentPage to render the page yourself.
+//
+// The endpoint is for an interactive browser session. A request that carries
+// an Authorization header (an OAuth access token, an identity token sent as
+// a bearer, an API key) or a delegated identity is refused: holding a token
+// for a user is not the user being present.
+//
+// # Issuer
+//
+// The issuer and the metadata endpoint URLs come from WithIssuer, the
+// oauth.issuer config key or the server's address, never from request
+// headers. Startup fails unless one of them is an http(s) origin (scheme,
+// host and optional port, no path).
+//
 // # Scope-Based Authorization
 //
 // OAuth tokens carry scopes that can be used in authorization decisions:
@@ -49,9 +69,16 @@ func init() {
 			Default:     "true",
 		},
 		prefab.ConfigKeyInfo{
-			Key:         "oauth.issuer",
-			Description: "OAuth token issuer URL (defaults to the server's address config key)",
-			Type:        "string",
+			Key: "oauth.issuer",
+			Description: "Public base URL of the OAuth server, used as the issuer and for metadata endpoint " +
+				"URLs (defaults to the server's address config key). Never derived from request headers",
+			Type: "string",
+		},
+		prefab.ConfigKeyInfo{
+			Key: "oauth.consentSigningKey",
+			Description: "Key that authenticates OAuth consent forms; share it between instances. " +
+				"Defaults to a key derived from the server's CSRF signing key",
+			Type: "string",
 		},
 		prefab.ConfigKeyInfo{
 			Key: "oauth.legacyRawTokenLookup",
@@ -73,8 +100,11 @@ var (
 	ErrInvalidScope       = errors.NewC("invalid_scope", codes.InvalidArgument)
 	ErrAccessDenied       = errors.NewC("access_denied", codes.PermissionDenied)
 	ErrPKCERequired       = errors.NewC("invalid_request: code_challenge required for public clients", codes.InvalidArgument)
-	ErrPKCEMethodRequired = errors.NewC("invalid_request: code_challenge_method=S256 required for public clients", codes.InvalidArgument)
-	ErrInvalidToken       = errors.NewC("invalid_token", codes.Unauthenticated)
-	ErrTokenNotFound      = errors.NewC("token_not_found", codes.NotFound)
-	ErrTokenRevoked       = errors.NewC("token_revoked", codes.Unauthenticated)
+	ErrPKCEMethodRequired = errors.NewC("invalid_request: code_challenge_method=S256 required", codes.InvalidArgument)
+	// ErrPKCEInvalidChallenge indicates a code_challenge that is not 43-128
+	// characters from the RFC 7636 unreserved set.
+	ErrPKCEInvalidChallenge = errors.NewC("invalid_request: code_challenge is malformed", codes.InvalidArgument)
+	ErrInvalidToken         = errors.NewC("invalid_token", codes.Unauthenticated)
+	ErrTokenNotFound        = errors.NewC("token_not_found", codes.NotFound)
+	ErrTokenRevoked         = errors.NewC("token_revoked", codes.Unauthenticated)
 )

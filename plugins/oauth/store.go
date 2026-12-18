@@ -15,6 +15,7 @@ import (
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/logging"
 	"github.com/go-oauth2/oauth2/v4"
+	oauth2errors "github.com/go-oauth2/oauth2/v4/errors"
 	"google.golang.org/grpc/codes"
 )
 
@@ -46,13 +47,25 @@ type ClientStore interface {
 // value whose digest matches no record of any kind is also looked up by its
 // raw value, so that tokens stored before v0.7.0 keep working.
 //
-// With the fallback on, the Get methods must report "no record matches" with
-// an error that satisfies errors.Is(err, ErrInvalidGrant), as MemoryTokenStore
-// does. Any other error is taken to mean the store could not answer: the
-// lookup fails with a codes.Unavailable error and the raw value is not sent,
-// because a failed digest lookup does not show that the value is unknown to
-// the hashed records. A store that reports a miss with some other error
-// therefore never reaches its legacy rows.
+// "No record" is reported with ErrInvalidGrant: every Get method must return
+// ErrInvalidGrant (or an error that wraps it, as errors.Is sees it) when
+// nothing is stored under the key. The plugin turns that into the OAuth
+// invalid_grant response. Any other error is treated as a storage failure
+// and answered with 500 server_error, so a store that reports a missing or
+// already used authorization code with, say, sql.ErrNoRows makes a replayed
+// code look like an outage. With the migration fallback on it matters more:
+// the raw lookup is made only after the digest lookups missed with
+// ErrInvalidGrant. Any other error is taken to mean the store could not
+// answer, so the lookup fails with a codes.Unavailable error and the raw
+// value is not sent, because a failed digest lookup does not show that the
+// value is unknown to the hashed records. A store that reports a miss with
+// some other error therefore never reaches its legacy rows.
+//
+// Authorization codes are single use. The plugin enforces that within one
+// process. When several instances share a store, two instances can each read
+// a code before either removes it, and both would issue tokens. A store
+// closes that window by also implementing CodeConsumer; a store shared
+// between instances should.
 type TokenStore interface {
 	// Create stores a new token record. Any of Code, Access and Refresh may
 	// be set; each non-empty value is a digest and should be indexed for
@@ -70,6 +83,30 @@ type TokenStore interface {
 	GetByAccess(ctx context.Context, access string) (TokenInfo, error)
 	// GetByRefresh retrieves a record by its refresh token digest.
 	GetByRefresh(ctx context.Context, refresh string) (TokenInfo, error)
+}
+
+// CodeConsumer is an optional interface for a TokenStore. The plugin detects
+// it with a type assertion; a TokenStore that does not implement it keeps
+// working unchanged.
+//
+// ConsumeCode removes the record stored under an authorization code digest
+// and returns it, as one atomic operation: of any number of concurrent calls
+// for the same code, on any number of instances, exactly one returns the
+// record and every other returns ErrInvalidGrant. In SQL this is a single
+// DELETE ... RETURNING, or a DELETE whose affected-row count is checked.
+//
+// When the store implements it, the plugin redeems a code by calling
+// ConsumeCode where it would otherwise call RemoveByCode, and refuses the
+// token request with invalid_grant unless the call returns the record. That
+// makes a code single use across every instance sharing the store. Without
+// it, single use is enforced per process only.
+//
+// The built-in in-memory store implements CodeConsumer.
+type CodeConsumer interface {
+	// ConsumeCode atomically deletes and returns the record stored under the
+	// authorization code digest. It returns ErrInvalidGrant when there is no
+	// such record, including when another caller has already consumed it.
+	ConsumeCode(ctx context.Context, code string) (TokenInfo, error)
 }
 
 // TokenInfo represents the data stored for an OAuth token.
@@ -326,6 +363,116 @@ type tokenStoreAdapter struct {
 	// nonce so a request can never supply a value the adapter would mistake
 	// for one of its own references.
 	refPrefix string
+
+	// codeGuard makes authorization code redemption single-use within this
+	// process. Nil disables the guard.
+	codeGuard *onceGuard
+}
+
+// onceGuard remembers keys that have been used, for a limited time, so that
+// each can be used once. It is process-local.
+//
+// It backs two single-use rules:
+//
+//   - Authorization codes. go-oauth2 redeems a code by reading it from the
+//     store and then removing it, as two separate calls. Two token requests
+//     carrying the same code can both complete the read before either
+//     removal, and both would be issued tokens. The guard turns the removal
+//     into an atomic claim: the first caller wins and any other is refused.
+//     Across instances single use depends on the store, see CodeConsumer.
+//   - Consent forms, see consentDecision.
+type onceGuard struct {
+	mu  sync.Mutex
+	ttl time.Duration
+	// perOwner caps the entries one owner may have outstanding; 0 means no
+	// cap. The cap is per owner so that one owner reaching it refuses only
+	// that owner's further claims.
+	perOwner int
+	used     map[string]struct{}
+	owned    map[string]int // outstanding entries per owner, when capped
+	// queue holds the entries in the order they were claimed, which is also
+	// the order they expire in, so expiry pops from the front instead of
+	// scanning the set.
+	queue []onceEntry
+	head  int
+	now   func() time.Time // time.Now, replaceable in tests
+}
+
+type onceEntry struct {
+	key, owner string
+	at         time.Time
+}
+
+// claimResult is the outcome of onceGuard.claim.
+type claimResult int
+
+const (
+	claimed        claimResult = iota // the caller is the first to use the key
+	claimTaken                        // the key has been used before
+	claimOwnerFull                    // the owner has too many entries outstanding
+)
+
+func newOnceGuard(ttl time.Duration, perOwner int) *onceGuard {
+	return &onceGuard{
+		ttl: ttl, perOwner: perOwner,
+		used: make(map[string]struct{}), owned: make(map[string]int), now: time.Now,
+	}
+}
+
+func newCodeRedemptionGuard(codeLifetime time.Duration) *onceGuard {
+	if codeLifetime <= 0 {
+		codeLifetime = 10 * time.Minute
+	}
+	// Remember a claim for longer than a code can live, so a claimed code can
+	// never be claimed again while it would still be accepted.
+	return newOnceGuard(codeLifetime+time.Minute, 0)
+}
+
+// claim records that key has been used on behalf of owner and reports
+// whether the caller is the first to use it. Entries older than the guard's
+// lifetime are dropped first. An owner at its cap is refused rather than
+// having an older entry forgotten to make room, which would let that key be
+// used a second time; other owners are unaffected.
+//
+// The cost is constant apart from expiry, and each entry is expired once.
+func (g *onceGuard) claim(owner, key string) claimResult {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	for g.head < len(g.queue) && now.Sub(g.queue[g.head].at) > g.ttl {
+		e := g.queue[g.head]
+		g.queue[g.head] = onceEntry{}
+		g.head++
+		delete(g.used, e.key)
+		if g.perOwner > 0 {
+			if g.owned[e.owner]--; g.owned[e.owner] <= 0 {
+				delete(g.owned, e.owner)
+			}
+		}
+	}
+	if g.head > 0 && g.head*2 >= len(g.queue) {
+		g.queue = append(g.queue[:0], g.queue[g.head:]...)
+		g.head = 0
+	}
+	if _, taken := g.used[key]; taken {
+		return claimTaken
+	}
+	if g.perOwner > 0 {
+		if g.owned[owner] >= g.perOwner {
+			return claimOwnerFull
+		}
+		g.owned[owner]++
+	}
+	g.used[key] = struct{}{}
+	g.queue = append(g.queue, onceEntry{key: key, owner: owner, at: now})
+	return claimed
+}
+
+// outstanding returns the number of entries held.
+func (g *onceGuard) outstanding() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.used)
 }
 
 func newTokenStoreAdapter(store TokenStore) *tokenStoreAdapter {
@@ -595,19 +742,30 @@ func (s *tokenStoreAdapter) remove(ctx context.Context, kind tokenKind, v string
 	if v == "" {
 		return nil
 	}
+	key, err := s.removalKey(ctx, kind, v)
+	if err != nil {
+		return err
+	}
+	return s.remover(kind)(ctx, key)
+}
+
+// removalKey returns the storage key of the record that v refers to. It
+// fails only when the raw-value fallback is on and the store could not say
+// where the record is.
+func (s *tokenStoreAdapter) removalKey(ctx context.Context, kind tokenKind, v string) (string, error) {
 	key := s.storageKey(v)
 	if !strings.HasPrefix(v, s.refPrefix) && s.legacyEnabled() {
 		_, found, err := s.find(ctx, kind, v)
 		if errors.Is(err, errTokenStoreUnavailable) {
 			// The record may live under its raw value; removing the digest
 			// key and reporting success would leave it in place.
-			return err
+			return "", err
 		}
 		if err == nil {
 			key = found
 		}
 	}
-	return s.remover(kind)(ctx, key)
+	return key, nil
 }
 
 // present converts a stored record into the form go-oauth2 expects: the field
@@ -633,8 +791,46 @@ func (s *tokenStoreAdapter) Create(ctx context.Context, info oauth2.TokenInfo) e
 }
 
 // RemoveByCode removes a token by authorization code.
+//
+// go-oauth2 calls this exactly once per redemption, between loading the code
+// and issuing tokens, so it doubles as the point where the code is claimed.
+// A second redemption of the same code fails here even if it raced the first
+// past the load:
+//
+//   - within this process, because of the redemption guard;
+//   - across processes, if the store implements CodeConsumer, because only
+//     one caller's ConsumeCode returns the record.
+//
+// A refused claim is reported as go-oauth2's invalid authorization code
+// error, which the token endpoint answers with invalid_grant.
 func (s *tokenStoreAdapter) RemoveByCode(ctx context.Context, code string) error {
-	return s.remove(ctx, kindCode, code)
+	if code == "" {
+		return nil
+	}
+	// Located before the claim, so that a store outage (only possible here
+	// with the raw-value fallback on) does not use the code up.
+	key, err := s.removalKey(ctx, kindCode, code)
+	if err != nil {
+		return err
+	}
+	if s.codeGuard != nil && s.codeGuard.claim("", s.storageKey(code)) != claimed {
+		return oauth2errors.ErrInvalidAuthorizeCode
+	}
+	consumer, ok := s.store.(CodeConsumer)
+	if !ok {
+		return s.store.RemoveByCode(ctx, key)
+	}
+	info, err := consumer.ConsumeCode(ctx, key)
+	if err != nil {
+		if errors.Is(err, ErrInvalidGrant) {
+			return oauth2errors.ErrInvalidAuthorizeCode
+		}
+		return err
+	}
+	if !keyMatches(info.Code, key) {
+		return oauth2errors.ErrInvalidAuthorizeCode
+	}
+	return nil
 }
 
 // RemoveByAccess removes a token by access token.
@@ -823,6 +1019,20 @@ func (s *memoryTokenStore) RemoveByRefresh(ctx context.Context, refresh string) 
 	return nil
 }
 
+// ConsumeCode implements CodeConsumer: the lookup and the removal happen
+// under one lock, so only one caller gets the record.
+func (s *memoryTokenStore) ConsumeCode(ctx context.Context, code string) (TokenInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	info, ok := s.codes[code]
+	if !ok {
+		return TokenInfo{}, ErrInvalidGrant
+	}
+	delete(s.codes, code)
+	return info, nil
+}
+
 // GetByCode retrieves a token by authorization code.
 func (s *memoryTokenStore) GetByCode(ctx context.Context, code string) (TokenInfo, error) {
 	s.mu.RLock()
@@ -890,6 +1100,20 @@ type Client struct {
 	Scopes []string
 	// Public indicates if this is a public client (e.g., mobile/SPA apps without a secret).
 	Public bool
+	// Trusted marks a first-party client: one operated by the same party as
+	// this server, for which signing in is all the approval that is needed.
+	// The authorization endpoint issues codes to a trusted client without
+	// showing the user a consent page.
+	//
+	// The zero value is the safe one. A client that is not marked, including
+	// every client returned by a ClientStore that does not persist this
+	// field, gets a consent prompt on every authorization request.
+	//
+	// Never set this from user input, and never for a client registered by
+	// or on behalf of a third party: any site can send a signed-in user's
+	// browser to /oauth/authorize, and for a trusted client that alone
+	// yields an authorization code at the client's redirect URI.
+	Trusted bool
 	// CreatedBy is the user ID of who created this client (for user-registered clients).
 	CreatedBy string
 	// CreatedAt is when the client was registered.
@@ -897,8 +1121,8 @@ type Client struct {
 }
 
 // Validate checks that the client has a well-formed configuration. It rejects
-// confidential clients with empty secrets and redirect URIs that contain
-// control characters or are not absolute URLs with a scheme.
+// confidential clients with empty secrets and malformed redirect URIs (see
+// validateRedirectURI for the rules).
 func (c *Client) Validate() error {
 	if c.ID == "" {
 		return invalidClient("client_id is required")
@@ -932,22 +1156,69 @@ func invalidClient(reason string) error {
 		WithUserPresentableMessage("%s: %s", ErrInvalidClient.Error(), reason)
 }
 
-// validateRedirectURI rejects URIs that contain control characters (which
-// would allow smuggling extra entries past the newline-joined GetDomain
-// representation) or that are not absolute URLs.
+// forbiddenRedirectSchemes are schemes a redirect must never be sent to: a
+// user agent that follows a redirect to one of them runs script in, or reads
+// from, a context the client does not own. Custom application schemes
+// (myapp://callback, com.example.app:/oauth) and http, including loopback
+// addresses for native apps (RFC 8252), are deliberately allowed.
+var forbiddenRedirectSchemes = map[string]bool{
+	"javascript": true, "data": true, "vbscript": true, "file": true,
+}
+
+// responseParamNames are the parameters the authorization endpoint adds to a
+// redirect URI. A registered URI must not already carry one: the response is
+// appended to the registered query, and a client reading the first value of
+// a repeated parameter would read the registered one.
+var responseParamNames = map[string]bool{
+	"code": true, "state": true, "error": true, "error_description": true, "error_uri": true, "iss": true,
+}
+
+// validateRedirectURI checks a redirect URI at registration, and again when
+// one is used. It must be an absolute URI with a scheme, and it must not:
+//
+//   - contain control characters or spaces (control characters would allow
+//     smuggling extra entries past the newline-joined GetDomain
+//     representation, or headers into the Location response);
+//   - carry a fragment (RFC 6749 section 3.1.2): the response is appended to
+//     the URI, and would land inside the fragment;
+//   - use the javascript, data, vbscript or file scheme;
+//   - carry a query parameter the authorization response itself uses.
 func validateRedirectURI(u string) error {
-	if u == "" {
-		return invalidClient("redirect_uri must not be empty")
+	fail := func(why string) error {
+		return invalidClient("redirect_uri " + why)
 	}
-	if strings.ContainsAny(u, "\r\n\t\x00") {
-		return invalidClient("redirect_uri must not contain control characters")
+	if u == "" {
+		return fail("must not be empty")
+	}
+	for _, c := range u {
+		if c <= ' ' || c == 0x7f {
+			return fail("must not contain spaces or control characters")
+		}
+	}
+	if strings.Contains(u, "#") {
+		return fail("must not contain a fragment")
 	}
 	parsed, err := url.Parse(u)
 	if err != nil {
-		return invalidClient("redirect_uri is not a valid URL")
+		return fail("is not a valid URL")
 	}
 	if parsed.Scheme == "" {
-		return invalidClient("redirect_uri must be an absolute URL with a scheme")
+		return fail("must be an absolute URL with a scheme")
+	}
+	if forbiddenRedirectSchemes[strings.ToLower(parsed.Scheme)] {
+		return fail("must not use the " + strings.ToLower(parsed.Scheme) + ": scheme")
+	}
+	if _, query, ok := strings.Cut(u, "?"); ok {
+		for _, pair := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
+			name, _, _ := strings.Cut(pair, "=")
+			if unescaped, err := url.QueryUnescape(name); err == nil {
+				name = unescaped
+			}
+			if responseParamNames[name] {
+				return fail("must not contain the query parameter " + name +
+					", which the authorization response sets")
+			}
+		}
 	}
 	return nil
 }

@@ -19,71 +19,6 @@ const (
 	tokenTypeHintAccessToken  = "access_token"
 )
 
-// authorizeHandler handles the OAuth2 authorization endpoint.
-func (p *OAuthPlugin) authorizeHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		logger := logging.FromContext(ctx)
-		if logger == nil {
-			logger = logging.NewDevLogger()
-		}
-
-		// Enforce PKCE for public clients if configured
-		if p.shouldEnforcePKCE() {
-			if err := p.validatePKCERequired(r); err != nil {
-				logger.Warn("PKCE validation failed", "error", err)
-				writeOAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
-				return
-			}
-		}
-
-		err := p.server.HandleAuthorizeRequest(w, r)
-		if err != nil {
-			logger.Error("authorization error", "error", err)
-			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The request is invalid")
-		}
-	})
-}
-
-// validatePKCERequired checks if PKCE is required for the client and validates accordingly.
-// When PKCE is enforced, only the S256 method is accepted. The `plain` method
-// provides no protection against the authorization-code interception attack
-// PKCE is designed to defeat (code_challenge == code_verifier), so we refuse to
-// accept it — including when the method parameter is omitted, which the
-// underlying library would default to plain.
-func (p *OAuthPlugin) validatePKCERequired(r *http.Request) error {
-	clientID := r.FormValue("client_id")
-	if clientID == "" {
-		return nil // Let the main handler deal with missing client_id
-	}
-
-	client, err := p.clientStore.store.GetClient(r.Context(), clientID)
-	if err != nil {
-		// Client not found - defer validation to the OAuth library which provides
-		// proper error responses. We only validate PKCE for known public clients.
-		return nil //nolint:nilerr // intentionally defer client validation to OAuth library
-	}
-
-	// Only enforce PKCE for public clients
-	if !client.Public {
-		return nil
-	}
-
-	codeChallenge := r.FormValue("code_challenge")
-	if codeChallenge == "" {
-		return ErrPKCERequired
-	}
-
-	// When PKCE is enforced, require S256. Missing method defaults to plain in
-	// the underlying library, so we reject that too.
-	method := r.FormValue("code_challenge_method")
-	if method != "S256" {
-		return ErrPKCEMethodRequired
-	}
-
-	return nil
-}
-
 // tokenHandler handles the OAuth2 token endpoint.
 func (p *OAuthPlugin) tokenHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -188,24 +123,6 @@ func (p *OAuthPlugin) authenticateRefreshGrant(r *http.Request) error {
 	return nil
 }
 
-// requestBaseURL derives the externally-visible base URL from the request,
-// honoring X-Forwarded-Proto and X-Forwarded-Host so that servers behind
-// TLS-terminating proxies advertise https:// instead of http://.
-func requestBaseURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if fwd := r.Header.Get("X-Forwarded-Proto"); fwd != "" {
-		scheme = fwd
-	}
-	host := r.Host
-	if fwd := r.Header.Get("X-Forwarded-Host"); fwd != "" {
-		host = fwd
-	}
-	return scheme + "://" + host
-}
-
 // writeOAuthError writes a standard OAuth2 error response.
 func writeOAuthError(w http.ResponseWriter, status int, errorCode, description string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -221,18 +138,19 @@ func writeOAuthError(w http.ResponseWriter, status int, errorCode, description s
 
 // metadataHandler returns OAuth2 authorization server metadata.
 //
-// Operators should configure oauth.issuer (or the global address config) so
-// the advertised issuer is stable and does not depend on request-level data.
-// When the issuer is not configured the handler derives it from the request,
-// honoring X-Forwarded-Proto/Host so that TLS-terminating proxies do not
-// cause the endpoint to advertise http:// URLs. This derived form is
-// convenient for development but is vulnerable to Host-header poisoning: set
-// oauth.issuer in production.
+// Every URL in the document is built from the issuer resolved at startup
+// (WithIssuer, then oauth.issuer, then address; see resolveIssuer). Nothing is
+// taken from the request: Host, X-Forwarded-Host and X-Forwarded-Proto are
+// attacker-controlled unless a proxy overwrites them, and a client that
+// trusted a poisoned document would send its codes and credentials to the
+// attacker's endpoints.
 func (p *OAuthPlugin) metadataHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		issuer := p.issuer
 		if issuer == "" {
-			issuer = requestBaseURL(r)
+			// Only reachable if the plugin is served without Init having run.
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "The issuer is not configured")
+			return
 		}
 
 		// Advertise only S256 when PKCE is enforced — the plain method
