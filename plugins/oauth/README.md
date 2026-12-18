@@ -482,6 +482,14 @@ oauth.HasAllScopes(ctx, "read", "write") // Check all scopes present
 oauth.IsOAuthRequest(ctx)                // Check if OAuth token was used
 ```
 
+The plugin checks a request's bearer token when the request starts and attaches the token's client ID and scopes to the context, where these helpers read them. The guarantee: on a context produced by the server's request config injectors, if `auth.IdentityFromContext` ever accepts the request's OAuth access token, then `IsOAuthRequest` is true and the client ID and scopes are that token's, for every call before or after on that context and contexts derived from it, unless the application itself replaced them with `WithOAuthClientID`/`WithOAuthScopes` or replaced the bearer in the metadata.
+
+- The client ID and scopes stay on the context for the whole request. They do not show that the token has since expired or been revoked; `auth.IdentityFromContext` checks the token on every call and does. So on a long-lived stream, a handler that kept the identity from when the stream opened keeps seeing an OAuth request with the token's scopes, and asking for the identity again fails as soon as the token has expired or been revoked.
+- If the token is not accepted when the request starts (it is unknown, expired or revoked, the token store or blocklist returned an error, or the request was already cancelled and the store or blocklist honours the context), the request is not an OAuth request and the token does not authenticate that request at all: `auth.IdentityFromContext` returns the same error on every call, even if the store recovers while the request is still running. The next request is checked afresh.
+- `WithOAuthClientID` and `WithOAuthScopes` are for tests and contexts you assemble yourself. A context that did not come from the server, or whose `authorization` metadata you replaced with another bearer, is outside the guarantee.
+
+The plugin can be registered before or after `auth.Plugin()`; it depends on the auth plugin, and prefab runs the auth plugin's request setup first either way. (On v0.7.0 exactly, registering it before `auth.Plugin()` dropped the client ID and scopes of every access token while still authenticating the user; see the [upgrade guide](../../docs/upgrading-0.7.md#behaviour-changes-scopes).)
+
 Each argument is one scope name, matched exactly and case-sensitively: `HasScope(ctx, "read write")` is false for a token holding `read` and `write` (use `HasAllScopes`). All of these fail closed on an empty or missing scope set: a request with no OAuth token, or a token with no scopes, has no scope; an empty scope name never matches; and `HasAnyScope(ctx)`, `HasAllScopes(ctx)` and `RequireAnyScope(ctx)` called with no scopes are false (or an error), so a required-scope list that turns out to be empty denies rather than allows.
 
 Scopes are space-separated strings, per RFC 6749 §3.3. See [Scopes](#scopes) for how requests are validated.

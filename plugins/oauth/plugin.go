@@ -11,10 +11,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
+	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/go-oauth2/oauth2/v4"
 	oauth2errors "github.com/go-oauth2/oauth2/v4/errors"
@@ -48,6 +50,9 @@ type OAuthPlugin struct {
 	issuer             string
 	enforcePKCE        *bool // nil means use config, non-nil means use this value
 	legacyRawLookup    *bool // nil means use config, non-nil means use this value
+
+	// missingAuthContextLogged is set once logMissingAuthContext has logged.
+	missingAuthContextLogged atomic.Bool
 
 	staticClients []Client
 	definedScopes []string // nil means the server does not define a scope set
@@ -875,30 +880,50 @@ func (p *OAuthPlugin) AddClient(client Client) error {
 	return p.clientStore.store.CreateClient(context.Background(), &client)
 }
 
-// injectOAuthContext injects OAuth-specific values into the request context.
+// oauthVerdictKey is the context key of a plugin's oauthVerdict. It names the
+// plugin so that one instance's verdict never stands in for another's.
+type oauthVerdictKey struct{ plugin *OAuthPlugin }
+
+// oauthVerdict is what the plugin's request config injector found when it
+// checked the request's bearer token: err is nil if the token was accepted,
+// in which case the injector also attached its client ID and scopes.
+//
+// The verdict binds the identity extractor. A bearer the injector did not
+// accept, for whatever reason, does not authenticate that request later on
+// either, so a request never has the token's identity without the token's
+// client ID and scopes.
+//
+// It applies to the bearer the injector saw, on the context the injector
+// returned and those derived from it. A context that never went through the
+// injector, or whose authorization metadata was replaced with another bearer
+// afterwards, is checked by the extractor on its own, as it was in v0.7.0;
+// keeping IsOAuthRequest and the scopes in line with the identity on such a
+// context is up to the code that built it.
+type oauthVerdict struct {
+	plugin *OAuthPlugin
+	bearer string
+	err    error
+}
+
+// injectOAuthContext checks the request's bearer token and, if it is an
+// access token this server accepts, attaches its client ID and scopes for
+// IsOAuthRequest, HasScope and the other helpers. It makes the same check as
+// the identity extractor and records the result as an oauthVerdict.
 func (p *OAuthPlugin) injectOAuthContext(ctx context.Context) context.Context {
-	md, _ := metadata.FromIncomingContext(ctx)
-	tokenString := extractBearerToken(md)
+	tokenString := opaqueBearer(ctx)
 	if tokenString == "" {
 		return ctx
 	}
 
-	// Get token info from store
-	ti, _, err := p.tokenStore.lookup(ctx, kindAccess, tokenString)
+	_, ti, err := p.checkAccessToken(ctx, tokenString)
+	ctx = context.WithValue(ctx, oauthVerdictKey{plugin: p}, &oauthVerdict{plugin: p, bearer: tokenString, err: err})
 	if err != nil {
-		return ctx
-	}
-
-	// Reject expired tokens. Without this check, scopes/client_id from an
-	// expired token would still be injected into the context, allowing
-	// HasScope-based authorization to succeed after the identity-layer check
-	// (which does verify expiry) has failed.
-	if ti.AccessCreateAt.Add(ti.AccessExpiresIn).Before(time.Now()) {
-		return ctx
-	}
-
-	// Same reasoning for a token whose session has been blocked.
-	if blocked, err := auth.IsBlocked(ctx, oauthSessionID(tokenString)); blocked || err != nil {
+		// Nothing is attached for a token that is unknown, expired or
+		// blocked, or that could not be checked: otherwise HasScope-based
+		// authorization could succeed where the identity check fails.
+		if errors.Is(err, auth.ErrNoBlocklist) {
+			p.logMissingAuthContext(ctx)
+		}
 		return ctx
 	}
 
@@ -908,6 +933,32 @@ func (p *OAuthPlugin) injectOAuthContext(ctx context.Context) context.Context {
 	ctx = WithOAuthClientID(ctx, ti.ClientID)
 
 	return ctx
+}
+
+// logMissingAuthContext reports, once per plugin, that a token was checked in
+// a context the auth plugin has not prepared. Request config injectors run in
+// plugin dependency order and this plugin depends on the auth plugin, so this
+// only happens when the plugin's server options are applied outside
+// prefab.WithPlugin, or by a wrapper plugin that does not declare the
+// dependency. The token is refused.
+func (p *OAuthPlugin) logMissingAuthContext(ctx context.Context) {
+	if !p.missingAuthContextLogged.CompareAndSwap(false, true) {
+		return
+	}
+	logging.Errorw(ctx, "oauth: an access token was checked in a request context without the auth plugin's "+
+		"blocklist, so it was refused. The auth plugin's request context must be set up before the oauth plugin's.")
+}
+
+// opaqueBearer returns the opaque bearer token in the authorization metadata
+// of ctx, or "". A bearer that looks like a JWT (three dot-separated parts)
+// is the auth plugin's to verify and is never an OAuth access token.
+func opaqueBearer(ctx context.Context) string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	tokenString := extractBearerToken(md)
+	if strings.Count(tokenString, ".") == 2 {
+		return ""
+	}
+	return tokenString
 }
 
 // extractIdentityFromOAuthToken extracts identity from an OAuth access token.
@@ -923,30 +974,49 @@ func (p *OAuthPlugin) injectOAuthContext(ctx context.Context) context.Context {
 //     token) the extractor returns auth.ErrInvalidToken, a hard error that
 //     stops the chain — without this, a stolen-then-revoked bearer would
 //     silently fall back to the user's session cookie.
+//
+// A bearer the request config injector did not accept is refused with the
+// injector's error, without another lookup; see oauthVerdict. One it did
+// accept is checked again on every call, so that expiry and revocation take
+// effect during a long-lived request.
 func (p *OAuthPlugin) extractIdentityFromOAuthToken(ctx context.Context) (auth.Identity, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	tokenString := extractBearerToken(md)
+	// JWT-shaped tokens belong to identityFromAuthHeader; let the chain
+	// continue rather than treating an opaque-token lookup miss as definitive.
+	tokenString := opaqueBearer(ctx)
 	if tokenString == "" {
 		return auth.Identity{}, errors.Mark(auth.ErrNotFound, 0)
 	}
 
-	// JWT-shaped tokens belong to identityFromAuthHeader; let the chain
-	// continue rather than treating an opaque-token lookup miss as definitive.
-	if strings.Count(tokenString, ".") == 2 {
-		return auth.Identity{}, errors.Mark(auth.ErrNotFound, 0)
+	if v, ok := ctx.Value(oauthVerdictKey{plugin: p}).(*oauthVerdict); ok && v.plugin == p && v.bearer == tokenString && v.err != nil {
+		return auth.Identity{}, v.err
 	}
 
+	identity, _, err := p.checkAccessToken(ctx, tokenString)
+	return identity, err
+}
+
+// checkAccessToken decides whether an opaque bearer token is an access token
+// this server accepts right now: known to the token store, not expired, and
+// its session not blocked. It is the one check behind both the request
+// config injector and the identity extractor.
+func (p *OAuthPlugin) checkAccessToken(ctx context.Context, tokenString string) (auth.Identity, TokenInfo, error) {
 	// Opaque bearer — it must resolve here or the request is unauthorized.
 	ti, _, err := p.tokenStore.lookup(ctx, kindAccess, tokenString)
 	if err != nil {
 		if errors.Is(err, errTokenStoreUnavailable) {
 			// Not "invalid": the store could not say. See tokenStoreAdapter.find.
-			return auth.Identity{}, err
+			return auth.Identity{}, TokenInfo{}, err
 		}
-		return auth.Identity{}, errors.Mark(auth.ErrInvalidToken, 0)
+		return auth.Identity{}, TokenInfo{}, errors.Mark(auth.ErrInvalidToken, 0)
 	}
 	if ti.AccessCreateAt.Add(ti.AccessExpiresIn).Before(time.Now()) {
-		return auth.Identity{}, errors.Mark(auth.ErrInvalidToken, 0)
+		return auth.Identity{}, TokenInfo{}, errors.Mark(auth.ErrInvalidToken, 0)
+	}
+	// IsOAuthRequest is "the request has a client ID", so a record without
+	// one would authenticate as its user without being an OAuth request. The
+	// plugin never stores such a record; refuse one from a custom store.
+	if ti.ClientID == "" {
+		return auth.Identity{}, TokenInfo{}, errors.Mark(auth.ErrInvalidToken, 0)
 	}
 
 	// Honour the auth plugin's blocklist, which is keyed on SessionID, so an
@@ -957,9 +1027,9 @@ func (p *OAuthPlugin) extractIdentityFromOAuthToken(ctx context.Context) (auth.I
 	sessionID := oauthSessionID(tokenString)
 	if blocked, err := auth.IsBlocked(ctx, sessionID); blocked || err != nil {
 		if err != nil {
-			return auth.Identity{}, err
+			return auth.Identity{}, TokenInfo{}, err
 		}
-		return auth.Identity{}, errors.Mark(auth.ErrRevoked, 0)
+		return auth.Identity{}, TokenInfo{}, errors.Mark(auth.ErrRevoked, 0)
 	}
 
 	return auth.Identity{
@@ -967,7 +1037,7 @@ func (p *OAuthPlugin) extractIdentityFromOAuthToken(ctx context.Context) (auth.I
 		Subject:   ti.UserID,
 		Provider:  "oauth:" + ti.ClientID,
 		AuthTime:  ti.AccessCreateAt,
-	}, nil
+	}, ti, nil
 }
 
 // oauthSessionIDContext domain-separates session identifiers from the token
@@ -1115,6 +1185,18 @@ func HasAllScopes(ctx context.Context, scopes ...string) bool {
 }
 
 // IsOAuthRequest returns true if the current request is authenticated via OAuth.
+//
+// On a context produced by the server's request config injectors: if
+// auth.IdentityFromContext ever accepts the request's OAuth access token,
+// then IsOAuthRequest is true and OAuthClientIDFromContext and
+// OAuthScopesFromContext are that token's, for every call before or after on
+// that context and contexts derived from it, unless the application itself
+// replaced them with WithOAuthClientID or WithOAuthScopes or replaced the
+// bearer in the metadata.
+//
+// The client ID and scopes are attached when the request starts and stay for
+// its duration. They do not show that the token has since expired or been
+// revoked; auth.IdentityFromContext does, on every call.
 func IsOAuthRequest(ctx context.Context) bool {
 	return OAuthClientIDFromContext(ctx) != ""
 }

@@ -11,6 +11,8 @@ may change between minor versions).
 
 - A server that terminates TLS no longer accepts connections that cannot use a hybrid post-quantum key exchange because of their protocol version. TLS 1.3 clients that offer no hybrid group still connect with a classical key exchange; `tls.group` on the request log shows them.
 - `oauth.consentSigningKey` is registered as a secret config key, like the other signing keys, and it and `oauth.consentSigningKeys` are on the templates plugin's built-in deny list. Before, the consent key could be exposed to templates by listing it (or `oauth`) in `templates.exposeConfig` / `templates.WithExposedConfig`. Listing it is now a startup error, and a prefix entry skips it.
+- **OAuth access tokens lost their scopes when the oauth plugin was registered before the auth plugin** (affects v0.7.0 only; v0.6.2 and earlier are not affected). The request was authenticated as the token's user with `oauth.IsOAuthRequest(ctx) == false`, no client ID and no scopes. Code that enforces scopes only for OAuth requests (`if oauth.IsOAuthRequest(ctx) { require a scope }`), code that refuses OAuth clients on first-party-only endpoints (`if oauth.IsOAuthRequest(ctx) { deny }`) and code that reads an empty `OAuthScopesFromContext` as unrestricted gave a scope-limited token everything its user may do; code calling `oauth.RequireScope`/`HasScope` unconditionally denied every OAuth request. Registration order no longer matters. Workaround on v0.7.0: register `auth.Plugin()` before the oauth plugin.
+- An OAuth access token that the oauth plugin did not accept when the request started no longer authenticates that request later on. Previously, a token store or blocklist error at that moment, followed by a successful lookup when the identity was resolved, left the request authenticated as the token's user with `IsOAuthRequest` false and no scopes.
 
 ### Added
 
@@ -34,6 +36,11 @@ may change between minor versions).
 - A YAML list or map under a signing key's singular config key (`auth.signingKey`) is a startup error that names the list key (`auth.signingKeys`). 0.7.0 started with such a value, using its text form (`[a b]`) as the key.
 - `prefab.SendCSRFToken` (and `/api/meta/config`) keeps the CSRF token in the browser's cookie while the key it was given, or any of the server's CSRF keys, verifies it, and issues a new one otherwise. Before, any cookie value was sent back unchanged.
 - A YAML list or map under `auth.magiclink.signingKey`, `server.csrfSigningKey` or `oauth.consentSigningKey` is a startup error that names the list key. 0.7.0 started with such a value, using its text form (`[a b]`) as the key.
+- Request config injectors (`prefab.WithRequestConfig`) added by a plugin now run after the injectors of every plugin it depends on (`Deps()`, and registered `OptDeps()`, transitively), whatever order the plugins were registered in. Before, they ran strictly in registration order. When a plugin is registered before one of its dependencies, the dependency's injectors move to just before the plugin's first injector, ahead of anything registered in between; nothing else moves.
+- `Deps()` and `OptDeps()` are called when the server is built (`prefab.New`) as well as when it starts.
+- The oauth plugin logs an error, once, if a token is checked without the auth plugin's context (`auth.ErrNoBlocklist`).
+- The oauth plugin refuses an access token whose stored record has no client ID (`auth.ErrInvalidToken`). The plugin never stores such a record; this only affects a custom `TokenStore` that returns one.
+- A bearer token shaped like a JWT (three dot-separated parts) is never treated as an OAuth access token by the request config injector, matching the identity extractor. v0.7.0 looked it up and, if a custom store held a record for it, attached that record's client ID and scopes while the identity failed.
 
 ### Documentation
 
@@ -41,6 +48,7 @@ may change between minor versions).
 - `docs/security.md` (TLS configuration, cryptography roadmap), `docs/configuration.md` and the plugin's security resource describe the new default and the opt-out.
 - `docs/security.md`: "Rotating a signing key" (the procedure, why the order matters, how long to keep the old key, that CSRF tokens do not migrate, what 0.7.0 does on a rollback, the `kid` header), and the cryptography roadmap now lists signing key rotation and the signer/verifier interface as planned for 0.8.0.
 - README: handlers that set the CSRF cookie themselves should call `prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))`.
+- `docs/plugins.md` documents registration order; `docs/upgrading-0.7.md` notes the v0.7.0 ordering requirement for the oauth plugin.
 
 ## [0.7.0] - 2026-12-18
 

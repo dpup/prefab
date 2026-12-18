@@ -103,11 +103,8 @@ func (r *Registry) Init(ctx context.Context) error {
 	}
 
 	// Validate dependency graph first.
-	visiting := make(map[string]bool)
-	for _, key := range r.keys {
-		if err := r.validateDeps(key, visiting, true); err != nil {
-			return err
-		}
+	if err := r.validate(); err != nil {
+		return err
 	}
 
 	// Initialize plugins if graph is valid.
@@ -157,6 +154,43 @@ func (r *Registry) Shutdown(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// validate checks the dependency graph of the registered plugins: every
+// required dependency is registered and there are no cycles.
+func (r *Registry) validate() error {
+	visiting := make(map[string]bool)
+	for _, key := range r.keys {
+		if err := r.validateDeps(key, visiting, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// registeredDeps returns the plugins that the named plugin depends on
+// directly and that are registered: its Deps, then its OptDeps, which is the
+// order Init visits them in. An optional dependency that is not registered is
+// left out.
+func (r *Registry) registeredDeps(key string) []string {
+	plugin, ok := r.plugins[key]
+	if !ok {
+		return nil
+	}
+	var names []string
+	if d, ok := plugin.(DependentPlugin); ok {
+		names = append(names, d.Deps()...)
+	}
+	if d, ok := plugin.(OptionalDependentPlugin); ok {
+		names = append(names, d.OptDeps()...)
+	}
+	deps := names[:0:0]
+	for _, name := range names {
+		if _, registered := r.plugins[name]; registered {
+			deps = append(deps, name)
+		}
+	}
+	return deps
 }
 
 // Walks the plugin dependency graph and ensures that deps are registered and that

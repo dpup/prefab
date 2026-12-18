@@ -687,6 +687,11 @@ None. `oauth.Client` has new fields (`Trusted`, `AllowAnyScope`) that a custom `
 - **Scope strings are parsed strictly.** Only a single space separates scopes; commas, tabs, newlines, a `+` that is not form-encoding, or different letter case from the registered scope fail with `invalid_scope`. A token request with more than one `scope` parameter is `invalid_request`. Grants already stored with other separators can still be refreshed. A `scope` longer than 1,000 bytes (`oauth.MaxScopeLength`) or naming more than 50 scopes (`oauth.MaxScopeItems`) is refused for every client.
 - **`Scopes` entries must be single scopes.** `[]string{"read write"}` makes `WithClient` panic with `Scopes entry "read write" is not a single scope`; `AddClient` and the built-in store return an error. Setting both `Scopes` and `AllowAnyScope` is rejected.
 - **`oauth.HasAllScopes(ctx)` with no scopes returns false**, and `oauth.HasScope` returns false for an empty scope name. Skip the call when nothing is required.
+- **On v0.7.0 exactly, register the oauth plugin after `auth.Plugin()`.** With `prefab.WithPlugin(oauthPlugin)` ahead of `prefab.WithPlugin(auth.Plugin(...))`, v0.7.0 authenticates an OAuth access token as its user but drops the token's client ID and scopes.
+  - Symptom: for a request with a valid access token, `oauth.IsOAuthRequest(ctx)` is false, `oauth.OAuthClientIDFromContext(ctx)` is empty and `oauth.HasScope` is false for every scope, while `auth.IdentityFromContext(ctx)` returns the user with provider `oauth:<client>`. `oauth.RequireScope` and `oauth.RequireOAuth` reject every OAuth request (`oauth: bearer token required`).
+  - Why it matters: code of the form `if oauth.IsOAuthRequest(ctx) { require a scope }` skips the check, so a token limited to one scope gets everything its user may do. Code that calls `HasScope` or `RequireScope` unconditionally denies instead.
+  - The same applies to code that treats "not an OAuth request" as "the user's own session" (an endpoint that refuses OAuth clients with `if oauth.IsOAuthRequest(ctx) { deny }`), and to code that reads empty `oauth.OAuthScopesFromContext(ctx)` as unrestricted.
+  - 0.6.2 is not affected, and releases after v0.7.0 remove the requirement: request config injectors run in plugin dependency order whatever the registration order (see [plugins.md](plugins.md#registration-order)), and a token the oauth plugin could not attach scopes for does not authenticate the request either (see the [oauth README](../plugins/oauth/README.md#authentication-and-scope-based-authorization)). If you are on v0.7.0, put `auth.Plugin()` first or upgrade.
 
 ### Behaviour changes: tokens, secrets and stores
 
@@ -1183,6 +1188,7 @@ These ship with 0.7.0. None needs action to upgrade; check the ones that touch y
 
 **OAuth server**
 
+- v0.7.0 only: the oauth plugin must be registered after `auth.Plugin()`, or access tokens lose their client ID and scopes while still authenticating as the user. Fixed in later releases; see [Behaviour changes: scopes](#behaviour-changes-scopes).
 - Authorization codes are single use across instances only if the `TokenStore` implements `oauth.CodeConsumer`. Consent forms are single use per process.
 - Tokens are not revoked when a code is replayed.
 - No remembered consent: `Trusted` is the only way to skip the prompt. No `iss` authorization response parameter (RFC 9207). Issuers with a path are not supported.
