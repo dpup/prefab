@@ -374,6 +374,12 @@ func registerCoreConfigKeys() {
 			Type:    "bool",
 			Default: false,
 		},
+		ConfigKeyInfo{
+			Key:         ephemeralSigningKeysConfigKey,
+			Description: "Development only: generate random per-process signing keys for any signing key that is not set",
+			Type:        "bool",
+			Default:     "false",
+		},
 	)
 }
 
@@ -419,7 +425,7 @@ func registerServerAndTLSConfigKeys() {
 		},
 		ConfigKeyInfo{
 			Key:         "server.csrfSigningKey",
-			Description: "Key used to sign CSRF tokens",
+			Description: "Key used to sign CSRF tokens (at least 32 random bytes)",
 			Type:        "string",
 			Secret:      true,
 		},

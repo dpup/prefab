@@ -166,6 +166,17 @@ func IsLoopbackHTTPAddress(address string) bool {
 	return isLoopbackHostname(u.Hostname())
 }
 
+// IsLoopbackAddress reports whether address is an http or https URL for a
+// loopback host, as classified for IsLoopbackHTTPAddress. Prefab uses it to
+// confine development-only settings to a machine's own loopback interface.
+func IsLoopbackAddress(address string) bool {
+	u, err := url.Parse(strings.TrimSpace(address))
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return false
+	}
+	return isLoopbackHostname(u.Hostname())
+}
+
 // isLoopbackHostname classifies a host name or IP literal without a port.
 func isLoopbackHostname(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))

@@ -54,7 +54,8 @@ server:
   port: 8080
 
 auth:
-  signingKey: my-secret-key
+  # signingKey is a secret: supply it with PF__AUTH__SIGNING_KEY rather than
+  # committing it. Generate one with `openssl rand -hex 32`.
   expiration: 24h
 
 email:
@@ -225,7 +226,7 @@ whenever a config key is registered, but code that reads the list in between
 ```bash
 # Prefab configuration
 export PF__SERVER__PORT=9000
-export PF__AUTH__SIGNING_KEY=secret-key
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"  # generate once, keep it in your secret store
 export PF__AUTH__GOOGLE__ID=google-client-id
 export PF__AUTH__GOOGLE__SECRET=google-client-secret
 
@@ -583,8 +584,13 @@ Or use environment variables for secrets in production:
 
 ```bash
 export PF__MYAPP__DATABASE__PASSWORD=supersecret
-export PF__AUTH__SIGNING_KEY=random-key
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"  # generate once, keep it in your secret store
 ```
+
+Signing keys (`auth.signingKey`, `auth.magiclink.signingKey`,
+`server.csrfSigningKey`) must be at least 32 random bytes. The server refuses to
+start with a missing, short, sample or placeholder key; see
+[Signing keys](security.md#signing-keys).
 
 ### 6. Validate Configuration on Startup
 
@@ -677,7 +683,7 @@ values.
 
 ```yaml
 auth:
-  signingKey: my-signing-key  # Used for JWT tokens
+  # signingKey: required, at least 32 random bytes. Set PF__AUTH__SIGNING_KEY.
   expiration: 24h             # Token expiration time
   
   # Google OAuth settings

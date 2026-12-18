@@ -148,7 +148,7 @@ grpcurl -plaintext -d '{"name": "world"}' localhost:8080 helloservice.HelloServi
 
 Now that you have a basic server running, you can:
 
-1. Add authentication with `auth.Plugin()`
+1. Add authentication with `auth.Plugin()` (set `PF__AUTH__SIGNING_KEY` first, see [Signing keys](security.md#signing-keys))
 2. Implement authorization with `authz.Plugin()`
 3. Add persistent storage with `storage.Plugin()`
 4. Serve static files with `WithStaticFiles()`

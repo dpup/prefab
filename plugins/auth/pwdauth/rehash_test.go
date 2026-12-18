@@ -62,7 +62,7 @@ func (s findOnlyStore) FindAccount(ctx context.Context, email string) (*Account,
 // running server.
 func testCtx(t *testing.T) context.Context {
 	t.Helper()
-	return logging.With(t.Context(), logging.NewDevLogger())
+	return auth.WithSigningKeyForTest(logging.With(t.Context(), logging.NewDevLogger()))
 }
 
 func loginRequest(email, password string) *auth.LoginRequest {

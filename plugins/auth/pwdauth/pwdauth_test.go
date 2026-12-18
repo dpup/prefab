@@ -109,7 +109,7 @@ func TestPwdAuthPlugin_Init(t *testing.T) {
 }
 
 func TestPwdAuthPlugin_handleLogin(t *testing.T) {
-	ctx := t.Context()
+	ctx := auth.WithSigningKeyForTest(t.Context())
 	hashedPassword, _ := bcrypt.GenerateFromPassword([]byte("correct-password"), bcrypt.DefaultCost)
 
 	tests := []struct {

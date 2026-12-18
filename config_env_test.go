@@ -208,7 +208,7 @@ func TestEnvList_RawProviderReloadIsRepaired(t *testing.T) {
 	useEmptyConfig(t)
 	t.Setenv("PF__SERVER__SECURITY__CORS_ORIGINS", "https://env-a.example.com,https://env-b.example.com")
 	t.Setenv("PF__ENVLISTTEST__RAW_RELOAD", "p,q")
-	t.Setenv("PF__SERVER__CSRF_SIGNING_KEY", "a-signing-key-with,commas-that-is-long-enough")
+	t.Setenv("PF__SERVER__CSRF_SIGNING_KEY", "7f3a9c1e5b2d,4068a1c3e5f7,092b4d6f8a0c,2e4f6b8d0a1c")
 	require.NoError(t, loadEnvConfig())
 	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.rawReload", Type: "[]string"})
 
@@ -226,7 +226,7 @@ func TestEnvList_RawProviderReloadIsRepaired(t *testing.T) {
 
 	assert.Equal(t, []string{"p", "q"}, ConfigStrings("envlisttest.rawReload"))
 	assert.Equal(t, []string{"https://env-a.example.com", "https://env-b.example.com"}, ConfigStrings("server.security.corsOrigins"))
-	assert.Equal(t, "a-signing-key-with,commas-that-is-long-enough", ConfigString("server.csrfSigningKey"))
+	assert.Equal(t, "7f3a9c1e5b2d,4068a1c3e5f7,092b4d6f8a0c,2e4f6b8d0a1c", ConfigString("server.csrfSigningKey"))
 
 	// Registering any key has the same effect, for code that reads config
 	// before the server is built.

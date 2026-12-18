@@ -32,7 +32,7 @@ func startServer(t *testing.T, opts ...prefab.ServerOption) string {
 	opts = append([]prefab.ServerOption{
 		prefab.WithHost("127.0.0.1"),
 		prefab.WithPort(port),
-		prefab.WithPlugin(auth.Plugin(auth.WithSigningKey("cookie-test-signing-key-32-bytes!"))),
+		prefab.WithPlugin(auth.Plugin(auth.WithSigningKey("5d1f8a3c9e7b2460f1a8c3d5e7092b4d6f8a1c3e5b7d9f02"))),
 		prefab.WithPlugin(fakeauth.Plugin()),
 	}, opts...)
 	s := prefab.New(opts...)

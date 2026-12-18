@@ -125,7 +125,7 @@ func startE2E(t *testing.T, opts ...prefab.ServerOption) *e2eServer {
 
 	srv := prefab.New(append([]prefab.ServerOption{
 		prefab.WithHost("127.0.0.1"), prefab.WithPort(port),
-		prefab.WithPlugin(auth.Plugin(auth.WithBlocklist(s.blocklist))),
+		prefab.WithPlugin(auth.Plugin(auth.WithSigningKey(e2eAuthSigningKey), auth.WithBlocklist(s.blocklist))),
 		prefab.WithPlugin(fakeauth.Plugin()),
 		prefab.WithPlugin(s.plugin),
 		prefab.WithHTTPHandler("/admin/block-token", blockToken),
@@ -456,10 +456,16 @@ func TestE2E_AuthorizeRefusesTokenHolders(t *testing.T) {
 	})
 }
 
+// e2eAuthSigningKey is the identity token key of every server startE2E
+// starts. They must share one, as instances of one deployment do: a test that
+// sends one browser session to several servers would otherwise be signed out
+// by the second (the sample prefab.yaml no longer carries signing keys).
+const e2eAuthSigningKey = "9b1d3f5a7c2e4b6d8f0a1c3e5a7b9d1f7f3a9c1e5b2d8f4a6c0e3e2c0c8e6a4f"
+
 // The consent key must follow the server's effective CSRF key, including one
 // set with prefab.WithCSRFSigningKey. Reading only the server.csrfSigningKey
-// config value (which the repository's prefab.yaml sets, for every server in
-// this test) would make all three servers below agree.
+// config value (the same for every server in this test) would make all three
+// servers below agree.
 func TestE2E_ConsentKeyFollowsWithCSRFSigningKey(t *testing.T) {
 	const keyX = "csrf-key-x-set-through-the-option-0123456789"
 	const keyY = "csrf-key-y-set-through-the-option-0123456789"

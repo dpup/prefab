@@ -127,7 +127,7 @@ func startFlowServer(t *testing.T, fake *fakeGoogle, opts ...prefab.ServerOption
 	opts = append([]prefab.ServerOption{
 		prefab.WithHost("127.0.0.1"),
 		prefab.WithPort(port),
-		prefab.WithPlugin(auth.Plugin(auth.WithSigningKey("google-flow-test-signing-key-32b!"))),
+		prefab.WithPlugin(auth.Plugin(auth.WithSigningKey("9c2e4a6f8b1d3057e9a2c4f6b8d0e1f3a5c7e9b1d3f5a7c0"))),
 		prefab.WithPlugin(p),
 	}, opts...)
 	s := prefab.New(opts...)

@@ -814,6 +814,18 @@ func TestInit_ConsentSigningKey(t *testing.T) {
 		}
 	})
 
+	t.Run("a config key that is short or a placeholder fails startup", func(t *testing.T) {
+		for _, weak := range []string{"too-short", "changeme-changeme-changeme-changeme"} {
+			unsetConfig(t, consentSigningKeyConfig)
+			require.NoError(t, prefab.Config.Set(consentSigningKeyConfig, weak))
+			err := initPlugin(build(nil))
+			require.Error(t, err, "%q", weak)
+			assert.Contains(t, err.Error(), "oauth.consentSigningKey")
+			assert.Contains(t, err.Error(), "PF__OAUTH__CONSENT_SIGNING_KEY")
+			assert.NotContains(t, err.Error(), weak)
+		}
+	})
+
 	t.Run("with no source at all a key is still resolved, by noConsentSigningKey", func(t *testing.T) {
 		unsetConfig(t, "oauth.consentSigningKey")
 		// initPlugin passes a context without a server, so there is no CSRF key.

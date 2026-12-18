@@ -231,6 +231,9 @@ finished. More breaking changes will be added to this list before it ships.
 - The OAuth `scope` parameter is limited to 1,000 bytes and 50 scopes, checked before it is parsed, and request bodies to `/oauth/token`, `/oauth/authorize`, `/oauth/revoke` and `/oauth/introspect` are limited to 64 KB. An unauthenticated request with a very long `scope` could previously occupy a CPU for seconds.
 - **Breaking:** `oauth.enforcePkce` is enforced unless its value says off. `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no` and `on`/`off` are accepted in any case; a missing key enforces; any other value is a startup error naming the key. Previously `yes`, `on`, any unreadable value and a missing key all disabled PKCE enforcement silently. `oauth.Builder.WithEnforcePKCE` overrides the config, and an unreadable config value is then only a warning.
 - The OAuth consent page lists, and the approval is bound to, the validated and de-duplicated scope that the authorization code is issued for.
+- **Breaking:** **The server refuses to start with a missing or weak signing key.** `auth.signingKey`, `auth.magiclink.signingKey` and `server.csrfSigningKey` must be at least 32 random bytes (raw, hex or base64). A key that is blank or too short, or that is plainly a placeholder or a mistake (one of prefab's own sample keys such as the `dev-only-...` values; an unrendered `${VAR}`, `$(command)`, `{{ template }}` or `<hint>` with little else; placeholder words such as `changeme`, `secret` or `password` with fewer than 12 other characters; a repeated byte or pattern, an alphabet or a counting sequence) is an error: a panic from `prefab.New()` for the CSRF key, an error from `Server.Start()` for plugin keys. The error names the config key, environment variable and option to set. An environment variable that is set but empty counts as a blank key. The placeholder check catches obvious mistakes only and is not a test of key strength: a label on a random value (`production-<64 hex>`, `secret_<64 hex>`) and passphrases are accepted, and so are weak keys that look random (#52).
+- **Breaking:** **No fallback signing keys.** The auth plugin no longer generates a random JWT key when `auth.signingKey` is unset, the server no longer generates a random CSRF key, and token operations on a context without a key return `auth.ErrNoSigningKey` instead of using a per-process fallback. `auth.WithSigningKey("")` and `prefab.WithCSRFSigningKey("")` are errors instead of being ignored (#52).
+- **Breaking:** **Without `server.csrfSigningKey`, signed CSRF tokens are disabled.** `/api/meta/config` returns an empty `csrfToken`, no `pf-ct` cookie is set, and only the `X-CSRF-Protection` header passes the CSRF check, so plain form posts need the key. A warning is logged at startup. Previously a random key was generated.
 
 ### Added
 
@@ -328,6 +331,10 @@ finished. More breaking changes will be added to this list before it ships.
 - `oauth.Client.AllowAnyScope`: explicit opt-in for a client that may be granted any scope. Logged as a warning at startup for clients passed to `WithClient`.
 - `oauth.MaxScopeLength` and `oauth.MaxScopeItems`: the limits on a request's `scope` parameter.
 - `oauth.Builder.WithDefinedScopes`: optionally declares every scope the server issues. Scopes outside the set are never granted, `Build` panics if a static client lists one, and the set is advertised as `scopes_supported`.
+- `prefab.WithEphemeralSigningKeys()` and the `server.ephemeralSigningKeys` config key: a development and test opt-in that generates a random per-process key for each signing key that is not set and logs a warning for each. It is refused, as a startup error, unless `address` is a loopback address.
+- `serverutil.IsLoopbackAddress`.
+- `prefab.ValidateSigningKey`, `prefab.ResolveSigningKey` and `prefab.SigningKeySpec` for plugins that sign with their own keys; `prefab.EphemeralSigningKeysEnabled` and `prefab.ContextWithEphemeralSigningKeys`.
+- `auth.ErrNoSigningKey` and `auth.WithSigningKeyForTest`.
 
 ### Changed
 
@@ -457,11 +464,17 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** The OAuth `scope` parameter is parsed strictly per RFC 6749 §3.3 on every grant. Only the space character separates scopes; tabs, newlines, non-ASCII characters, `"` and `\` are rejected with `invalid_scope`. Extra spaces and duplicate scopes are removed, and the normalised value is what is stored, returned and introspected. A token request with more than one `scope` parameter is rejected with `invalid_request`. The scope of a grant that is already stored is still read leniently on refresh, so grants written by earlier versions with other whitespace separators keep working.
 - **Breaking:** `oauth.Client.Validate` rejects `Scopes` entries that are not a single scope name (for example `"read write"`), and a client that sets both `Scopes` and `AllowAnyScope`. `WithClient` panics on either.
 - **Breaking:** `oauth.HasAllScopes` returns false when called with no scopes, and `oauth.HasScope` returns false for an empty scope name.
+- **Breaking:** `auth.SigningKeyFromContext` returns `([]byte, error)`.
+- **Breaking:** an `oauth.consentSigningKey` config value that is shorter than 32 bytes or an obvious placeholder is a startup error instead of a warning.
+- `prefab.SendCSRFToken` returns `""` and sets no cookie when given an empty key.
+- The sample `prefab.yaml` no longer contains signing keys and does not enable ephemeral keys. Auth examples call `prefab.WithEphemeralSigningKeys()`.
+- The auth and magiclink plugins read their signing key from configuration when the server starts rather than when `Plugin()` is called, so configuration loaded after the plugin is constructed is used.
 
 ### Deprecated
 
 - Config key `server.security.xFramesOptions`; use
   `server.security.xFrameOptions`.
+- `prefab.WarnIfWeakSigningKey`: use `prefab.ValidateSigningKey` or `prefab.ResolveSigningKey` and return the error.
 
 ### Removed
 
@@ -552,6 +565,7 @@ finished. More breaking changes will be added to this list before it ships.
 - `plugins/oauth/README.md` and the `oauth-server` skill resource describe hashed token storage, what a custom `TokenStore` must do, the three migration options and what the fallback exposes, hashed client secrets and the reserved `sha256:` prefix, and how to end a token or a grant (`/oauth/revoke`, removing records, blocking the session; not `Logout`).
 - `plugins/oauth/README.md` and the `oauth-server` skill resource cover consent, trusted clients, custom consent pages, who may use the authorization endpoint, authorization request and redirect URI rules, issuer configuration, and what a `TokenStore` shared between instances must do. `docs/plugins.md` and the `plugins` skill resource mention `prefab.CSRFSigningKeyFromContext`.
 - `plugins/oauth/README.md` has a new Scopes section covering the allowlist, scope syntax, `WithDefinedScopes` and per-grant behaviour; the prefab-dev OAuth resource is updated to match.
+- New "Signing keys" section in `docs/security.md`; examples across the docs no longer show literal signing keys.
 
 ## [0.6.2] - 2026-12-17
 

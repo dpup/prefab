@@ -40,7 +40,7 @@ import (
 
 const (
 	gwTestService = "prefabtest.GatewayTest"
-	gwTestKey     = "gateway-metadata-test-signing-key!!"
+	gwTestKey     = "3b9e1f5a7c2d4068e1a3c5f7092b4d6f8a0c2e4b6d8f1a35" // passes ValidateSigningKey
 )
 
 // gwTestMethods maps the RPC name to its csrf_mode option ("" leaves the option

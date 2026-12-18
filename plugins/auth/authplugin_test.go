@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"log"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +22,7 @@ func TestPlugin(t *testing.T) {
 	)
 	require.NotNil(t, p)
 	assert.Equal(t, PluginName, p.Name())
-	assert.Equal(t, "test-signing-key", p.jwtSigningKey)
+	assert.Equal(t, []byte("test-signing-key"), p.jwtSigningKey)
 	assert.Equal(t, 24*time.Hour, p.jwtExpiration)
 	assert.Len(t, p.identityExtractors, 2) // default extractors
 }
@@ -33,7 +32,8 @@ func TestWithSigningKey(t *testing.T) {
 		WithSigningKey("custom-key"),
 		WithExpiration(24*time.Hour),
 	)
-	assert.Equal(t, "custom-key", p.jwtSigningKey)
+	assert.Equal(t, []byte("custom-key"), p.jwtSigningKey)
+	assert.True(t, p.jwtSigningKeySet)
 }
 
 func TestWithExpiration(t *testing.T) {
@@ -50,18 +50,6 @@ func TestWithBlocklist(t *testing.T) {
 		WithExpiration(24*time.Hour),
 	)
 	assert.Equal(t, bl, p.blocklist)
-}
-
-func TestRandomSigningKey(t *testing.T) {
-	key1 := randomSigningKey()
-	key2 := randomSigningKey()
-
-	// Keys should be hex-encoded (32 bytes = 64 hex chars)
-	assert.Len(t, key1, 64)
-	assert.Len(t, key2, 64)
-
-	// Keys should be different (random)
-	assert.NotEqual(t, key1, key2)
 }
 
 func TestAuthPluginName(t *testing.T) {
@@ -206,64 +194,15 @@ func captureLog(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
-// An empty key must never replace the resolved key: HS256 with an empty key
-// makes every identity token forgeable.
-func TestWithSigningKey_emptyIsIgnored(t *testing.T) {
-	for _, blank := range []string{"", " ", "\t\n"} {
-		var p *AuthPlugin
-		out := captureLog(t, func() {
-			p = Plugin(WithSigningKey("first-key"), WithSigningKey(blank))
-		})
-
-		assert.Contains(t, out, "empty key; ignoring it", "%q", blank)
-		assert.Equal(t, "first-key", p.jwtSigningKey, "%q", blank)
-	}
-}
-
-// An empty key that reaches the context anyway (for example from a plugin
-// constructed without Plugin()) must not be used to sign.
-func TestSigningKeyFromContext_emptyKeyUsesFallback(t *testing.T) {
-	var key []byte
-	captureLog(t, func() {
-		key = signingKeyFromContext(injectSigningKey("")(t.Context()))
-	})
-	assert.Len(t, key, 32)
-	assert.Equal(t, fallbackSigningKey, key)
-}
-
-func TestAuthPluginInit_warnsOnPlaceholderKey(t *testing.T) {
-	const key = "dev-only-auth-key-replace-with-32-random-bytes"
-	p := Plugin(WithSigningKey(key), WithExpiration(time.Minute))
-	out := captureLog(t, func() {
-		require.NoError(t, p.Init(t.Context(), &prefab.Registry{}))
-	})
-	assert.Contains(t, out, "placeholder from the sample configuration")
-	assert.NotContains(t, out, key)
-}
-
-func TestRandomSigningKey_meetsMinimumLength(t *testing.T) {
-	assert.GreaterOrEqual(t, len(randomSigningKey()), prefab.MinSigningKeyBytes)
-}
-
 func TestAuthPluginInit_warnings(t *testing.T) {
-	const (
-		shortKeyWarning  = "JWT signing key is"
-		blocklistWarning = "without a token blocklist"
-	)
-	strongKey := strings.Repeat("k", prefab.MinSigningKeyBytes)
+	const blocklistWarning = "without a token blocklist"
+	strongKey := testStrongKey
 
 	tests := []struct {
 		name          string
 		opts          []AuthOption
-		wantShortKey  bool
 		wantBlocklist bool
 	}{
-		{
-			name:          "short key, long expiration, no blocklist",
-			opts:          []AuthOption{WithSigningKey("zq-short-key-zq"), WithExpiration(24 * time.Hour)},
-			wantShortKey:  true,
-			wantBlocklist: true,
-		},
 		{
 			name: "strong key, short expiration, no blocklist",
 			opts: []AuthOption{WithSigningKey(strongKey), WithExpiration(time.Hour)},
@@ -289,12 +228,6 @@ func TestAuthPluginInit_warnings(t *testing.T) {
 				require.NoError(t, p.Init(t.Context(), &prefab.Registry{}))
 			})
 
-			if tt.wantShortKey {
-				assert.Contains(t, out, shortKeyWarning)
-				assert.NotContains(t, out, "zq-short-key-zq", "the key itself must not be logged")
-			} else {
-				assert.NotContains(t, out, shortKeyWarning)
-			}
 			if tt.wantBlocklist {
 				assert.Contains(t, out, blocklistWarning)
 			} else {

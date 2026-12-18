@@ -114,7 +114,7 @@ Gateway), because they would let a client forge internal metadata such as
 
 ## Authentication Security
 
-- Use strong signing keys (minimum 256 bits)
+- Signing keys are mandatory: at least 32 random bytes each (see Signing Keys below)
 - Set appropriate token expiration
 - Enable token revocation with storage plugin
 - Use HTTPS in production
@@ -122,9 +122,52 @@ Gateway), because they would let a client forge internal metadata such as
 
 ```yaml
 auth:
-  signingKey: use-a-strong-random-key-here
   expiration: 24h
 ```
+
+## Signing Keys
+
+Prefab signs with `auth.signingKey` (identity tokens),
+`auth.magiclink.signingKey` (magic links) and `server.csrfSigningKey` (CSRF
+tokens). The server refuses to start when a key it needs is missing, blank or
+shorter than 32 bytes, or is plainly a placeholder or a mistake: one of
+prefab's own sample keys (`dev-only-...`); a value that is, or starts with, an
+unrendered `${VAR}`, `$(command)`, `{{ template }}`, `<hint>` or `%VAR%` with
+little else; placeholder words with fewer than 12 other characters
+(`changeme-changeme-...`, `my-secret-key-for-testing-change-me`); or filler (a
+repeated byte or pattern, an alphabet or counting sequence). A label on a
+random value (`production-<64 hex>`, `secret_<64 hex>`) and a passphrase that
+contains `secret` are accepted. These checks catch placeholders and obvious
+mistakes only; they are not a test of key strength, so generate keys with
+`openssl rand -hex 32` or similar. There is no built-in or generated fallback
+key.
+
+```bash
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"
+export PF__AUTH__MAGICLINK__SIGNING_KEY="$(openssl rand -hex 32)"  # magiclink plugin only
+export PF__SERVER__CSRF_SIGNING_KEY="$(openssl rand -hex 32)"      # form posts only
+```
+
+Generate each value once and keep it in a secret store.
+
+- `auth.signingKey` is required whenever `auth.Plugin()` is registered, and
+  `auth.magiclink.signingKey` whenever `magiclink.Plugin()` is.
+- `server.csrfSigningKey` may be left unset. Signed CSRF tokens are then
+  disabled (`/api/meta/config` returns an empty token, a warning is logged at
+  startup) and requests must send the `X-CSRF-Protection` header. Plain form
+  posts need the key.
+- Local development and tests: `prefab.WithEphemeralSigningKeys()` or
+  `server.ephemeralSigningKeys: true` generates a random per-process key for
+  each key that is not set and logs a warning for each. It is refused (startup
+  error) unless `address` is a loopback address such as
+  `http://localhost:8000`, so it cannot be left on in a deployment.
+- Plugin keys are read at server start, so config loaded after `auth.Plugin()`
+  is honoured; a key passed to `WithSigningKey` wins over config.
+- Custom plugins with their own signing key: call
+  `prefab.ResolveSigningKey(ctx, spec, key, isSet)` in `Init` and return its
+  error.
+- Handler tests without a server: `auth.WithSigningKeyForTest(ctx)`,
+  `auth.WithIdentityForTest(ctx, identity)`.
 
 ## Security Headers
 
@@ -248,7 +291,7 @@ func (s *Server) CreateUser(ctx context.Context, req *pb.CreateUserRequest) (*pb
 - Use environment variables for secrets:
 
 ```bash
-export PF__AUTH__SIGNING_KEY=your-secret-key
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"  # generate once and store it
 export PF__AUTH__GOOGLE__SECRET=your-client-secret
 ```
 

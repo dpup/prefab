@@ -161,7 +161,7 @@ func TestLogout_ignoresDisallowedRedirect(t *testing.T) {
 		t.Helper()
 		ctx := logging.With(t.Context(), logging.NewDevLogger())
 		ctx = serverutil.WithAddress(ctx, "http://localhost:8000")
-		ctx = injectSigningKey(key)(ctx)
+		ctx = injectSigningKey([]byte(key))(ctx)
 		token, err := IdentityToken(ctx, Identity{Subject: "1", Provider: "test", AuthTime: time.Now()})
 		require.NoError(t, err)
 		ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("grpcgateway-cookie", IdentityTokenCookieName+"="+token))

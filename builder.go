@@ -2,7 +2,6 @@ package prefab
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"log"
@@ -48,6 +47,11 @@ var JSONMarshalOptions = protojson.MarshalOptions{
 
 // New returns a new server.
 func New(opts ...ServerOption) *Server {
+	return newBuilder(opts...).build()
+}
+
+// newBuilder applies config and options, and validates the result.
+func newBuilder(opts ...ServerOption) *builder {
 	// Load config defaults now that all plugins have registered their keys.
 	// This happens lazily here instead of in init() to ensure all plugin
 	// init() functions have completed and registered their config keys.
@@ -74,9 +78,14 @@ func New(opts ...ServerOption) *Server {
 		writeTimeout:      Config.Duration("server.writeTimeout"),
 		idleTimeout:       configDurationOr("server.idleTimeout", defaultIdleTimeout),
 		maxHeaderBytes:    configIntOr("server.maxHeaderBytes", defaultMaxHeaderBytes),
-		csrfSigningKey:    resolveCSRFSigningKey(),
-		errorPresenter:    errorPresenter{exposeDetails: Config.Bool("server.exposeErrorDetails")},
-		securityHeaders:   securityHeadersFromConfig(),
+		csrfSigningKey:    []byte(Config.String("server.csrfSigningKey")),
+		// Exists is true for a key that is present but empty, such as an
+		// environment variable that failed to render: that is a startup error,
+		// not a server that does not use CSRF tokens.
+		csrfSigningKeySet:    Config.Exists("server.csrfSigningKey"),
+		ephemeralSigningKeys: Config.Bool(ephemeralSigningKeysConfigKey),
+		errorPresenter:       errorPresenter{exposeDetails: Config.Bool("server.exposeErrorDetails")},
+		securityHeaders:      securityHeadersFromConfig(),
 
 		shutdownGracePeriod: configDurationOr("server.shutdownGracePeriod", defaultShutdownGracePeriod),
 
@@ -92,7 +101,14 @@ func New(opts ...ServerOption) *Server {
 		opt(b)
 	}
 
-	WarnIfWeakSigningKey("CSRF", "server.csrfSigningKey", b.csrfSigningKey)
+	// Fail closed on an unusable CSRF signing key. There is no error return from
+	// New, so this panics like the config validation above.
+	csrfSigningKey, ephemeral, err := b.resolveCSRFSigningKey()
+	if err != nil {
+		panic(err.Error())
+	}
+	b.csrfSigningKey = csrfSigningKey
+	b.csrfSigningKeyEphemeral = ephemeral
 
 	// Add the CSRF header to the safe-lists.
 	b.incomingHeaders = append(b.incomingHeaders, csrfHeader)
@@ -117,7 +133,27 @@ func New(opts ...ServerOption) *Server {
 		panic("prefab: invalid security headers (server.security.*, WithSecurityHeaders): " + err.Error())
 	}
 
-	return b.build()
+	return b
+}
+
+// signingKeyContext returns the context plugins are initialized with, and
+// logs what the server does about the CSRF signing key when it has none.
+func (b *builder) signingKeyContext(ctx context.Context) context.Context {
+	// Plugins learn about the ephemeral signing key opt-in from the context
+	// that is passed to Init, see ResolveSigningKey.
+	if b.ephemeralSigningKeys {
+		ctx = ContextWithEphemeralSigningKeys(ctx)
+	}
+	switch {
+	case b.csrfSigningKeyEphemeral:
+		warnEphemeralSigningKey(ctx, csrfSigningKeySpec)
+	case b.csrfSigningKey == nil:
+		logging.Warn(ctx, "⚠️  Signed CSRF tokens are disabled because server.csrfSigningKey is not set. "+
+			"Only requests that send the X-CSRF-Protection header pass the CSRF check, which a plain HTML form "+
+			"cannot do: form posts need a signing key ("+envVarForConfigKey("server.csrfSigningKey")+
+			" or prefab.WithCSRFSigningKey) so that /api/meta/config can issue the `csrf-token` they submit.")
+	}
+	return ctx
 }
 
 type builder struct {
@@ -148,6 +184,13 @@ type builder struct {
 
 	securityHeaders *SecurityHeaders
 	secureCookies   *bool // nil: decide from address and TLS, see WithSecureCookies.
+
+	// Whether a CSRF signing key was supplied at all, by config or option.
+	csrfSigningKeySet bool
+	// Opt-in to random per-process signing keys, see WithEphemeralSigningKeys.
+	ephemeralSigningKeys bool
+	// Whether csrfSigningKey was generated because of that opt-in.
+	csrfSigningKeyEphemeral bool
 
 	plugins *Registry
 
@@ -226,6 +269,8 @@ func (b *builder) build() *Server {
 	} else {
 		ctx = logging.EnsureLogger(ctx)
 	}
+
+	ctx = b.signingKeyContext(ctx)
 
 	// Check for unknown config keys and warn about potential typos
 	if warnings := config.ValidateConfigKeys(Config); len(warnings) > 0 {
@@ -543,29 +588,27 @@ func WithMaxRecvMsgSize(maxMsgSizeBytes int) ServerOption {
 	}
 }
 
-// MinSigningKeyBytes is the recommended minimum length for HMAC-SHA256 signing
-// keys (CSRF tokens, identity tokens, magic links). A key should be at least as
-// long as the hash output; shorter keys reduce the effective security level.
-// Prefab logs a startup warning for keys shorter than this.
+// MinSigningKeyBytes is the minimum length of an HMAC-SHA256 signing key (CSRF
+// tokens, identity tokens, magic links). A key should be at least as long as
+// the hash output; shorter keys reduce the effective security level. Prefab
+// refuses to start with a shorter key, see ValidateSigningKey.
 const MinSigningKeyBytes = 32
 
-// WithCSRFSigningKey sets the key used to sign CSRF tokens. The key should be
-// at least MinSigningKeyBytes long.
+// WithCSRFSigningKey sets the key used to sign CSRF tokens. The key must pass
+// ValidateSigningKey: at least MinSigningKeyBytes random bytes, for example
+// from `openssl rand -hex 32`. New panics if it is blank, too short, a sample
+// key or an obvious placeholder.
 //
-// An empty or whitespace-only key is ignored (with a warning) rather than
-// applied: HMAC-signing with an empty key would make every token forgeable.
-// The server keeps the key from `server.csrfSigningKey`, or a randomly
-// generated one if that is unset.
+// When no CSRF signing key is supplied at all (neither this option nor
+// `server.csrfSigningKey`), signed CSRF tokens are turned off: the meta
+// service returns no token and requests can only pass the CSRF check with the
+// `X-CSRF-Protection` header. See WithEphemeralSigningKeys for development.
 //
 // Config key: `server.csrfSigningKey`.
 func WithCSRFSigningKey(signingKey string) ServerOption {
 	return func(b *builder) {
-		if IsBlankSigningKey(signingKey) {
-			log.Println("⚠️  WARNING: WithCSRFSigningKey called with an empty key; ignoring it. " +
-				"Set PF__SERVER__CSRF_SIGNING_KEY or server.csrfSigningKey in prefab.yaml for production.")
-			return
-		}
 		b.csrfSigningKey = []byte(signingKey)
+		b.csrfSigningKeySet = true
 	}
 }
 
@@ -576,10 +619,6 @@ func WithCRSFSigningKey(signingKey string) ServerOption {
 	return WithCSRFSigningKey(signingKey)
 }
 
-// placeholderKeyPrefix marks the development keys in the repository's sample
-// prefab.yaml. They are long enough to pass the length check but are public.
-const placeholderKeyPrefix = "dev-only-"
-
 // IsBlankSigningKey reports whether a signing key is empty or whitespace only.
 // Such a key provides no signing strength and usually means a secret failed to
 // render (an unset environment variable or an empty template value).
@@ -587,39 +626,17 @@ func IsBlankSigningKey(key string) bool {
 	return strings.TrimSpace(key) == ""
 }
 
-// WarnIfWeakSigningKey logs a startup warning when an HMAC signing key is
-// shorter than MinSigningKeyBytes or is one of the placeholder keys from the
-// sample configuration. name describes the key ("CSRF") and configKey is the
+// WarnIfWeakSigningKey logs a warning when key does not pass
+// ValidateSigningKey. name describes the key ("CSRF") and configKey is the
 // setting that controls it. The key itself is never logged.
+//
+// Deprecated: a weak signing key is a startup error since v0.7.0. Use
+// ValidateSigningKey or ResolveSigningKey and return the error from the
+// plugin's Init.
 func WarnIfWeakSigningKey(name, configKey string, key []byte) {
-	if strings.HasPrefix(string(key), placeholderKeyPrefix) {
-		log.Printf("⚠️  WARNING: %s signing key is a placeholder from the sample configuration and is publicly known. "+
-			"Set %s to a random value, e.g. from `openssl rand -hex 32`.", name, configKey)
-		return
+	if err := ValidateSigningKey(SigningKeySpec{Name: name, ConfigKey: configKey}, key); err != nil {
+		log.Printf("⚠️  WARNING: %s", err.Error())
 	}
-	if len(key) < MinSigningKeyBytes {
-		log.Printf("⚠️  WARNING: %s signing key is %d bytes; at least %d bytes are recommended for HMAC-SHA256. "+
-			"Set a longer %s.", name, len(key), MinSigningKeyBytes, configKey)
-	}
-}
-
-// resolveCSRFSigningKey returns the configured CSRF signing key, or a randomly
-// generated key (with a warning) when none is configured. An empty key would
-// HMAC-sign tokens with the empty string, providing no signing strength, so we
-// fail safe by generating an ephemeral key instead — mirroring the auth
-// plugin's JWT signing key behavior.
-func resolveCSRFSigningKey() []byte {
-	if key := Config.String("server.csrfSigningKey"); !IsBlankSigningKey(key) {
-		return []byte(key)
-	}
-	log.Println("⚠️  WARNING: Using randomly generated CSRF signing key. " +
-		"Tokens will be invalidated on server restart and are not shared across instances. " +
-		"Set PF__SERVER__CSRF_SIGNING_KEY or server.csrfSigningKey in prefab.yaml for production.")
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		panic("prefab: failed to generate random CSRF signing key: " + err.Error())
-	}
-	return key
 }
 
 // WithSecurityHeaders sets the security headers that should be set on HTTP

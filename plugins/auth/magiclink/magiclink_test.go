@@ -3,11 +3,15 @@ package magiclink
 import (
 	"bytes"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/internal/logtest"
+	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/dpup/prefab/plugins/email"
 	"github.com/dpup/prefab/plugins/templates"
@@ -83,16 +87,16 @@ func TestMagicLinkPlugin_Init(t *testing.T) {
 		expectedError string
 	}{
 		{
-			name: "missing signing key",
+			name: "blank signing key",
 			setupPlugin: func() *MagicLinkPlugin {
 				return Plugin(WithSigningKey(nil), WithExpiration(15*time.Minute))
 			},
-			expectedError: "magiclink: config missing signing key",
+			expectedError: "the magic-link signing key is blank",
 		},
 		{
 			name: "missing expiration",
 			setupPlugin: func() *MagicLinkPlugin {
-				return Plugin(WithSigningKey([]byte("test-key")), WithExpiration(0))
+				return Plugin(WithSigningKey(testStrongKey), WithExpiration(0))
 			},
 			expectedError: "magiclink: config missing token expiration",
 		},
@@ -100,7 +104,7 @@ func TestMagicLinkPlugin_Init(t *testing.T) {
 			name: "successful initialization",
 			setupPlugin: func() *MagicLinkPlugin {
 				return Plugin(
-					WithSigningKey([]byte("test-key")),
+					WithSigningKey(testStrongKey),
 					WithExpiration(15*time.Minute),
 				)
 			},
@@ -354,7 +358,7 @@ func TestWithExpiration(t *testing.T) {
 }
 
 func TestHandleToken_TokenValidation(t *testing.T) {
-	ctx := t.Context()
+	ctx := auth.WithSigningKeyForTest(t.Context())
 	signingKey := []byte("test-signing-key")
 
 	p := Plugin(
@@ -528,37 +532,205 @@ func TestMagicLinkPlugin_parseToken_requiresExpiration(t *testing.T) {
 	require.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing)
 }
 
-func TestMagicLinkPlugin_Init_warnsOnShortSigningKey(t *testing.T) {
-	tests := []struct {
-		name     string
-		key      []byte
-		wantWarn bool
-	}{
-		{"31 bytes", []byte(strings.Repeat("k", prefab.MinSigningKeyBytes-1)), true},
-		{"32 bytes", []byte(strings.Repeat("k", prefab.MinSigningKeyBytes)), false},
+// testStrongKey is a key that passes prefab.ValidateSigningKey.
+var testStrongKey = []byte("9d4e1f7a3c8b2e6f5a0d9c4b7e1f3a8c2d6b5e0f9a4c7d1e")
+
+// setConfigForTest sets (or, with a nil value, removes) a key in the global
+// config and restores the previous state when the test ends.
+func setConfigForTest(t *testing.T, key string, value any) {
+	t.Helper()
+	existed, orig := prefab.Config.Exists(key), prefab.Config.Get(key)
+	t.Cleanup(func() {
+		if existed {
+			require.NoError(t, prefab.Config.Set(key, orig))
+		} else {
+			prefab.Config.Delete(key)
+		}
+	})
+	if value == nil {
+		prefab.Config.Delete(key)
+		return
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			registry := &prefab.Registry{}
-			registry.Register(auth.Plugin())
-			registry.Register(email.Plugin())
-			registry.Register(templates.Plugin())
+	require.NoError(t, prefab.Config.Set(key, value))
+}
 
-			p := Plugin(WithSigningKey(tt.key), WithExpiration(15*time.Minute))
+// bareConfig removes the magic-link signing key and any ephemeral opt-in from
+// the global config, so a test sees a bare process whatever ran before it.
+func bareConfig(t *testing.T) {
+	t.Helper()
+	setConfigForTest(t, "auth.magiclink.signingKey", nil)
+	setConfigForTest(t, "server.ephemeralSigningKeys", false)
+}
 
-			var buf bytes.Buffer
-			orig := log.Writer()
-			log.SetOutput(&buf)
-			defer log.SetOutput(orig)
+func depsRegistry() *prefab.Registry {
+	registry := &prefab.Registry{}
+	registry.Register(auth.Plugin())
+	registry.Register(email.Plugin())
+	registry.Register(templates.Plugin())
+	return registry
+}
 
-			require.NoError(t, p.Init(t.Context(), registry))
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(orig)
+	fn()
+	return buf.String()
+}
 
-			if tt.wantWarn {
-				assert.Contains(t, buf.String(), "magic-link signing key is 31 bytes")
-				assert.NotContains(t, buf.String(), string(tt.key))
-			} else {
-				assert.NotContains(t, buf.String(), "magic-link signing key")
-			}
-		})
+func TestMagicLinkPlugin_Init_requiresSigningKey(t *testing.T) {
+	bareConfig(t)
+
+	p := Plugin(WithExpiration(15 * time.Minute))
+	err := p.Init(t.Context(), depsRegistry())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the magic-link signing key is not set")
+	assert.Contains(t, err.Error(), "auth.magiclink.signingKey")
+	assert.Contains(t, err.Error(), "PF__AUTH__MAGICLINK__SIGNING_KEY")
+	assert.Contains(t, err.Error(), "magiclink.WithSigningKey")
+	assert.Contains(t, err.Error(), "openssl rand -hex 32")
+	assert.Contains(t, err.Error(), "prefab.WithEphemeralSigningKeys()")
+}
+
+func TestMagicLinkPlugin_Init_rejectsWeakSigningKey(t *testing.T) {
+	weak := map[string]string{
+		"empty":       "",
+		"blank":       "  ",
+		"short":       "helloworld",
+		"31 bytes":    string(testStrongKey[:31]),
+		"placeholder": "dev-only-magiclink-key-replace-with-32-random-bytes",
+		"well-known":  strings.Repeat("changeme", 4),
+		"filler":      strings.Repeat("k", prefab.MinSigningKeyBytes),
 	}
+	for _, ephemeral := range []bool{false, true} {
+		for name, key := range weak {
+			t.Run(name, func(t *testing.T) {
+				bareConfig(t)
+				ctx := t.Context()
+				if ephemeral {
+					ctx = prefab.ContextWithEphemeralSigningKeys(ctx)
+				}
+
+				p := Plugin(WithSigningKey([]byte(key)), WithExpiration(15*time.Minute))
+				err := p.Init(ctx, depsRegistry())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "the magic-link signing key")
+				if len(key) > 4 && strings.TrimSpace(key) != "" {
+					assert.NotContains(t, err.Error(), key)
+				}
+
+				// From config, where an empty value means "set but empty".
+				setConfigForTest(t, "auth.magiclink.signingKey", key)
+				p = Plugin(WithExpiration(15 * time.Minute))
+				require.Error(t, p.Init(ctx, depsRegistry()))
+			})
+		}
+	}
+}
+
+func TestMagicLinkPlugin_Init_signingKeySources(t *testing.T) {
+	bareConfig(t)
+
+	t.Run("option", func(t *testing.T) {
+		p := Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
+		out := captureLog(t, func() { require.NoError(t, p.Init(t.Context(), depsRegistry())) })
+		assert.Equal(t, testStrongKey, p.signingKey)
+		assert.NotContains(t, out, "randomly generated")
+	})
+
+	t.Run("config", func(t *testing.T) {
+		setConfigForTest(t, "auth.magiclink.signingKey", string(testStrongKey))
+		p := Plugin(WithExpiration(15 * time.Minute))
+		require.NoError(t, p.Init(t.Context(), depsRegistry()))
+		assert.Equal(t, testStrongKey, p.signingKey)
+	})
+
+	t.Run("ephemeral", func(t *testing.T) {
+		ctx := prefab.ContextWithEphemeralSigningKeys(t.Context())
+		a := Plugin(WithExpiration(15 * time.Minute))
+		b := Plugin(WithExpiration(15 * time.Minute))
+		rec := logtest.New()
+		require.NoError(t, a.Init(logging.With(ctx, rec.Logger()), depsRegistry()))
+		require.NoError(t, b.Init(ctx, depsRegistry()))
+		warnings := rec.Level("warn")
+		require.Len(t, warnings, 1, "one warning per key, through the structured logger: %s", rec.String())
+		assert.Contains(t, warnings[0], "randomly generated magic-link signing key")
+		assert.Contains(t, warnings[0], "will not survive a restart")
+		assert.Contains(t, warnings[0], "configKey=auth.magiclink.signingKey")
+		assert.Len(t, a.signingKey, prefab.MinSigningKeyBytes)
+		assert.NotEqual(t, a.signingKey, b.signingKey)
+
+		// A link from one instance is not accepted by another.
+		token, err := a.generateToken("user@example.com")
+		require.NoError(t, err)
+		_, err = a.parseToken(token)
+		require.NoError(t, err)
+		_, err = b.parseToken(token)
+		require.Error(t, err)
+	})
+
+	t.Run("ephemeral does not replace a configured key", func(t *testing.T) {
+		ctx := prefab.ContextWithEphemeralSigningKeys(t.Context())
+		p := Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
+		require.NoError(t, p.Init(ctx, depsRegistry()))
+		assert.Equal(t, testStrongKey, p.signingKey)
+	})
+}
+
+// The signing key and the ephemeral opt-in are both read when the plugin is
+// initialized, so a key in configuration that is loaded after Plugin() is
+// used, and is not passed over in favour of a random one.
+func TestMagicLinkPlugin_Init_configLoadedAfterPlugin(t *testing.T) {
+	initLate := func(t *testing.T, yaml string, opts ...MagicLinkOption) (*MagicLinkPlugin, *logtest.Recorder, error) {
+		t.Helper()
+		bareConfig(t) // Also restores both keys when the test ends.
+		p := Plugin(append([]MagicLinkOption{WithExpiration(15 * time.Minute)}, opts...)...)
+		path := filepath.Join(t.TempDir(), "late.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+		prefab.LoadConfigFile(path)
+		rec := logtest.New()
+		err := p.Init(logging.With(t.Context(), rec.Logger()), depsRegistry())
+		return p, rec, err
+	}
+	lateKey := "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071"
+
+	t.Run("key and opt-in in a late file: the key is used", func(t *testing.T) {
+		p, rec, err := initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\nserver:\n  ephemeralSigningKeys: true\n")
+		require.NoError(t, err)
+		assert.Equal(t, []byte(lateKey), p.signingKey)
+		assert.NotContains(t, rec.String(), "randomly generated")
+	})
+
+	t.Run("weak key in a late file is refused, opt-in or not", func(t *testing.T) {
+		for _, key := range []string{`""`, "helloworld", "dev-only-magiclink-key-replace-with-32-random-bytes"} {
+			_, _, err := initLate(t, "auth:\n  magiclink:\n    signingKey: "+key+"\nserver:\n  ephemeralSigningKeys: true\n")
+			require.Error(t, err, key)
+			assert.Contains(t, err.Error(), "the magic-link signing key", key)
+		}
+	})
+
+	t.Run("the option still wins over a late file", func(t *testing.T) {
+		p, _, err := initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\n", WithSigningKey(testStrongKey))
+		require.NoError(t, err)
+		assert.Equal(t, testStrongKey, p.signingKey)
+
+		_, _, err = initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\n", WithSigningKey(nil))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is blank")
+	})
+}
+
+// The ephemeral opt-in is refused when the server is not addressed on loopback.
+func TestMagicLinkPlugin_Init_ephemeralRefusedOffLoopback(t *testing.T) {
+	bareConfig(t)
+	setConfigForTest(t, "address", "https://app.example.com")
+
+	p := Plugin(WithExpiration(15 * time.Minute))
+	err := p.Init(prefab.ContextWithEphemeralSigningKeys(t.Context()), depsRegistry())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a loopback address")
+	assert.Contains(t, err.Error(), "auth.magiclink.signingKey")
+	assert.Empty(t, p.signingKey)
 }

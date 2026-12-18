@@ -31,6 +31,11 @@ s := prefab.New(
 )
 ```
 
+The auth plugin signs identity tokens with `auth.signingKey`
+(`PF__AUTH__SIGNING_KEY`), and the server does not start without a key of at
+least 32 random bytes. For local development, add
+`prefab.WithEphemeralSigningKeys()`. See [Signing keys](security.md#signing-keys).
+
 Authentication providers include:
 
 - Google OAuth (`google.Plugin()`)

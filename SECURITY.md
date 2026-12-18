@@ -33,13 +33,21 @@ upgrading.
 A few defaults are safe for development but **must** be configured for
 production:
 
-- **JWT signing key** (`auth.signingKey` / `PF__AUTH__SIGNING_KEY`): if unset, a
-  random key is generated at startup and a warning is logged. Tokens are then
-  invalidated on restart and not shared across instances. Set an explicit key in
-  production.
-- **CSRF signing key** (`server.csrfSigningKey` / `PF__SERVER__CSRF_SIGNING_KEY`):
-  same behavior — a random key is generated with a warning if unset. Set an
-  explicit key in production.
+- **Signing keys** (`auth.signingKey` / `PF__AUTH__SIGNING_KEY`,
+  `auth.magiclink.signingKey` / `PF__AUTH__MAGICLINK__SIGNING_KEY`,
+  `server.csrfSigningKey` / `PF__SERVER__CSRF_SIGNING_KEY`): the server refuses
+  to start when a key it needs is missing, blank, shorter than 32 bytes, or
+  plainly a placeholder or a mistake (a sample key, an unrendered template,
+  placeholder words such as `changeme` with little else, a repeated or
+  counting sequence). That check catches obvious mistakes only and is not a
+  test of key strength. Generate each with `openssl rand -hex 32`. Without a CSRF key,
+  signed CSRF tokens are disabled with a startup warning and only the
+  `X-CSRF-Protection` header is accepted, which plain form posts cannot send.
+- **`server.ephemeralSigningKeys` / `prefab.WithEphemeralSigningKeys()`**: a
+  development-only opt-in that generates random per-process keys for keys that
+  are not set, with a logged warning for each. Sessions are lost on restart and
+  not shared across instances. The server refuses to start with it unless
+  `address` is a loopback address, and the sample `prefab.yaml` does not set it.
 - **OAuth2 token/client stores**: in-memory by default (development only).
   Configure persistent `TokenStore` / `ClientStore` implementations for
   production.

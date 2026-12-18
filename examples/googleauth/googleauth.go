@@ -29,6 +29,10 @@ func main() {
 	tokenStore := NewTokenStore()
 
 	s := prefab.New(
+		// Example only: sign with random keys that last as long as this process.
+		// A real server sets auth.signingKey (PF__AUTH__SIGNING_KEY) and the
+		// other signing keys instead, and refuses to start without them.
+		prefab.WithEphemeralSigningKeys(),
 		prefab.WithPlugin(auth.Plugin()),
 		prefab.WithPlugin(google.Plugin(
 			// Enable offline access to get a refresh token.

@@ -148,7 +148,7 @@ func TestIdentity_Success(t *testing.T) {
 
 	ctx := WithIdentityExtractorsForTest(t.Context())
 	ctx = serverutil.WithAddress(ctx, "http://localhost:8000")
-	ctx = injectSigningKey("test-key")(ctx)
+	ctx = injectSigningKey([]byte("test-key"))(ctx)
 	ctx = injectExpiration(24 * time.Hour)(ctx)
 
 	tokenString, err := IdentityToken(ctx, identity)

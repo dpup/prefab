@@ -196,6 +196,8 @@ func main() {
     s := prefab.New(
         prefab.WithPort(8080),
         prefab.WithLogger(logging.NewProdLogger()),
+        // Requires PF__AUTH__SIGNING_KEY (openssl rand -hex 32); the server
+        // does not start without it. See resources/security.md.
         prefab.WithPlugin(auth.Plugin()),
     )
 

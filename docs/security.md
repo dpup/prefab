@@ -53,6 +53,13 @@ Prefab implements CSRF protection in two ways:
    named `__Host-pf-ct` on HTTPS deployments and `pf-ct` on http://localhost
    (see [Cookies](#cookies)); the endpoint works the same in both.
 
+   Tokens are signed with `server.csrfSigningKey`. If no key is configured,
+   signed tokens are turned off: `/api/meta/config` returns an empty
+   `csrfToken`, no `pf-ct` cookie is set, and a request can only pass the CSRF
+   check with the `X-CSRF-Protection` header. A plain HTML form cannot send
+   that header, so form posts need the key; the server logs a warning at
+   startup when it is missing. See [Signing keys](#signing-keys).
+
 ### Streaming RPCs and SSE
 
 Streaming RPCs (server-streaming, client-streaming and bidirectional) run through the same interceptor chain as unary RPCs: request config and identity injection, logging with panic recovery, CSRF, and then the interceptors registered by plugins and the application. In particular the authz plugin enforces `(prefab.authz.*)` annotations on streaming methods (see [authz.md](authz.md#streaming-rpcs)). Before v0.7.0 streaming RPCs ran with no interceptors at all.
@@ -522,19 +529,151 @@ Set them only if every endpoint on the server finishes within the limit.
 Otherwise bound slow request bodies per handler (`http.MaxBytesReader`,
 `http.NewResponseController(w).SetReadDeadline`) or at a reverse proxy.
 
+## Signing keys
+
+Prefab signs with three HMAC-SHA256 keys:
+
+| Key | Config key | Environment variable | Option | Needed when |
+| --- | --- | --- | --- | --- |
+| Identity tokens | `auth.signingKey` | `PF__AUTH__SIGNING_KEY` | `auth.WithSigningKey` | the auth plugin is registered |
+| Magic links | `auth.magiclink.signingKey` | `PF__AUTH__MAGICLINK__SIGNING_KEY` | `magiclink.WithSigningKey` | the magiclink plugin is registered |
+| CSRF tokens | `server.csrfSigningKey` | `PF__SERVER__CSRF_SIGNING_KEY` | `prefab.WithCSRFSigningKey` | you use signed CSRF tokens (form posts) |
+
+Generate each one separately and supply it through the environment or your
+secret store, not a committed file:
+
+```bash
+export PF__AUTH__SIGNING_KEY="$(openssl rand -hex 32)"
+export PF__AUTH__MAGICLINK__SIGNING_KEY="$(openssl rand -hex 32)"
+export PF__SERVER__CSRF_SIGNING_KEY="$(openssl rand -hex 32)"
+```
+
+(Generate the values once and store them. A new key on every start logs
+everyone out.)
+
+**The server refuses to start** when a key it needs is unusable. There is no
+built-in key and no silent fallback:
+
+- A key that is needed but **not set** is an error from `Server.Start()` (auth,
+  magic link).
+- A key that is set but **blank** or **shorter than 32 bytes**
+  (`prefab.MinSigningKeyBytes`), or that is plainly a **placeholder or a
+  mistake**, is an error. For the CSRF key the error is a panic from
+  `prefab.New()`, like other configuration errors; for plugin keys it is
+  returned from `Server.Start()`. Exactly this is refused, beyond blank and
+  short keys:
+  - the sample keys prefab itself has shipped: the three `dev-only-...` values
+    from the v0.6.2 sample `prefab.yaml` and the demo key in
+    `examples/oauthserver` (compared without case, surrounding whitespace or
+    quotes);
+  - a value that was never rendered: the key is, or starts with, `${...}`,
+    `$(...)`, `{{...}}`, `<%...%>`, `<...>` or `%...%`, and fewer than 12 other
+    characters follow. The same characters inside a key mean nothing: a
+    generated password may well contain `$(` or `{{`;
+  - a key made of placeholder words and little else:
+    `changeme-changeme-changeme-changeme`,
+    `my-secret-key-for-testing-change-me`, `your-256-bit-secret` repeated,
+    `ThisIsNotASecureKeyPleaseChangeIt`. The words (`changeme`, `secret`,
+    `password`, `example`, `default`, `test`, `placeholder`, `todo`,
+    `undefined`, `qwerty`, ... and padding such as `my`, `key`, `for`, `jwt`,
+    `signing`; the list is `placeholderWords` in `signingkey.go`) and the
+    separators between them are taken out, and the key is refused when fewer
+    than 12 other characters are left. A word only matches a whole run of
+    letters and digits, never part of a longer word (`exchange`, `protesting`),
+    and names of environments are not in the list. So a label on a random
+    value is fine (`production-<64 hex>`, `secret_<64 hex>`,
+    `myapp_production_<64 hex>`), and so is a passphrase that happens to
+    contain `secret` or `default`;
+  - filler: more than half of the key is one byte, it has fewer than 8
+    different byte values (5 for a key of decimal digits), it is a shorter
+    sequence repeated (`0123456789abcdef0123456789abcdef`, a phrase written
+    twice), or it is mostly an alphabet or counting sequence
+    (`abcdefghijklmnopqrstuvwxyz123456`, `00112233445566778899aabbccddeeff`).
+
+  **These checks catch placeholders and obvious mistakes. They are not a test
+  of key strength.** A famous phrase, a keyboard walk, the SHA-256 of
+  `password`, a hex string copied from a tutorial or a sentence you made up all
+  pass if they are 32 bytes long. Nothing can tell those from a random key by
+  looking at them, so generate keys with a tool: `openssl rand -hex 32` or
+  `openssl rand -base64 32`.
+
+  The checks are deliberately conservative, because a key refused by mistake
+  stops a production server from starting. Keys from a random source are not
+  refused in practice, in any common form: hex, base64, base64url, raw bytes,
+  UUIDs, a label followed by a random value, generated passwords with symbols,
+  diceware passphrases of 32 characters or more. The worst case is the
+  shortest hex key (32 characters), refused about once in 30 million for
+  having fewer than 8 different characters. If it happens, the error says why:
+  generate another.
+- An environment variable that is set but empty counts as "set but blank", so
+  a secret that failed to render stops the server instead of being ignored.
+- The error names the config key, the environment variable and the option, and
+  never includes the key (it may quote the word or marker that gave it away,
+  such as `"secret"` or `"${"`).
+- Plugin keys are read when the server starts (plugin `Init`), not when
+  `auth.Plugin()` or `magiclink.Plugin()` is called, so configuration loaded
+  with `prefab.LoadConfigFile` after constructing the plugin is honoured. A key
+  passed to `WithSigningKey` still wins over configuration.
+
+The CSRF key is the one key that may be left unset: a server that only uses the
+`X-CSRF-Protection` header does not sign anything. Without the key, signed CSRF
+tokens are disabled rather than signed with a generated key (see
+[CSRF Implementation](#csrf-implementation)); CSRF checks themselves stay on.
+
+### Ephemeral keys for development and tests
+
+For local development and tests, opt in to random per-process keys with one
+switch:
+
+```go
+s := prefab.New(
+    prefab.WithEphemeralSigningKeys(), // development only
+    prefab.WithPlugin(auth.Plugin()),
+)
+```
+
+or in configuration:
+
+```yaml
+server:
+  ephemeralSigningKeys: true # development only
+```
+
+With the opt-in, every signing key that is not set (CSRF, identity token, magic
+link) gets its own random key for the life of the process, and a warning is
+logged through the server's logger for each one. Sessions, CSRF tokens and magic
+links do not survive a restart and do not work across instances. Keys that are
+set are still validated: the opt-in never makes a weak key acceptable.
+
+**The opt-in is refused unless `address` is a loopback address**: an `http` or
+`https` URL for `localhost`, a name under `.localhost`, `127.0.0.0/8` or
+`[::1]`. With any other address `prefab.New()` panics, whether or not a key
+would have been generated, and the error lists the keys to set. That is what
+keeps it out of a deployed environment. The default `address` is
+`http://localhost:8000`, so tests that do not configure one are unaffected;
+tests that set a public `address` must set signing keys as well.
+
+The sample `prefab.yaml` in the prefab repository does not set the opt-in. The
+examples pass `prefab.WithEphemeralSigningKeys()` in code, and prefab's own
+tests enable it per package.
+
+Plugins that sign with their own keys should call `prefab.ResolveSigningKey`
+from `Init`, which applies the same rules and honors the opt-in.
+
+In tests that call handlers without a server, `auth.WithSigningKeyForTest(ctx)`
+(also applied by `auth.WithIdentityForTest` and
+`auth.WithIdentityExtractorsForTest`) adds a random per-process key to the
+context. Outside of those helpers, `auth.IdentityToken` and
+`auth.ParseIdentityToken` return `auth.ErrNoSigningKey` for a context with no
+key.
+
+
 ## Authentication Security
 
 When using authentication plugins, follow these security practices:
 
-1. **Use strong signing keys**:
-   ```yaml
-   auth:
-     signingKey: your-strong-secret-key
-   ```
-   Signing keys (`auth.signingKey`, `auth.magiclink.signingKey`,
-   `server.csrfSigningKey`) should be at least 32 random bytes, for example from
-   `openssl rand -hex 32`, and each should have its own value. Prefab logs a
-   startup warning for shorter keys.
+1. **Use strong signing keys**: see [Signing keys](#signing-keys). The server
+   does not start without them.
 
 2. **Set appropriate token expiration**:
    ```yaml
