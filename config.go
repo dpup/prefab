@@ -469,9 +469,9 @@ func registerServerAndTLSConfigKeys() {
 		// TLS configuration
 		ConfigKeyInfo{
 			Key:         "server.tls.minVersion",
-			Description: `Minimum TLS version: "1.2" or "1.3"`,
+			Description: `Minimum TLS version: "1.3", or "1.2" to also accept TLS 1.2 clients (classical key exchange only)`,
 			Type:        "string",
-			Default:     "1.2",
+			Default:     "1.3",
 		},
 		ConfigKeyInfo{
 			Key:         "server.tls.certFile",

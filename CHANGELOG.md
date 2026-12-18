@@ -7,6 +7,10 @@ may change between minor versions).
 
 ## [Unreleased]
 
+### Security
+
+- A server that terminates TLS no longer accepts connections that cannot use a hybrid post-quantum key exchange because of their protocol version. TLS 1.3 clients that offer no hybrid group still connect with a classical key exchange; `tls.group` on the request log shows them.
+
 ### Added
 
 - The negotiated TLS version and key exchange group are reported for connections prefab terminates, so a deployment can check whether clients get a hybrid post-quantum key exchange. The gRPC request log carries `tls.version` and `tls.group` (unary and streaming calls, direct or through the Gateway or SSE), and `prefab.TLSInfoFromContext` returns the same values as a `prefab.TLSInfo` in gRPC and HTTP handlers. No log line is added, and a server without TLS reports nothing. See [Checking the negotiated key exchange](docs/security.md#checking-the-negotiated-key-exchange).
@@ -14,10 +18,13 @@ may change between minor versions).
 ### Changed
 
 - The request header and gRPC metadata key `prefab-gateway-tls` is reserved for the Gateway's loopback connection. It is removed from incoming requests, and a `Grpc-Metadata-Prefab-Gateway-Tls` entry in `server.incomingHeaders` / `WithIncomingHeaders` is a startup error.
+- **Breaking:** TLS 1.3 is the default minimum version for TLS that prefab terminates (`server.tls.minVersion` now defaults to `"1.3"`). Clients that can only speak TLS 1.2 fail the handshake with a `protocol_version` alert. To keep accepting them, set `server.tls.minVersion: "1.2"` or `prefab.WithTLSMinVersion(tls.VersionTLS12)`; the server then logs a warning at startup. Servers without TLS are not affected, including behind a proxy that forwards plain HTTP; behind a proxy that re-encrypts to prefab, the minimum applies to the proxy's backend connection.
+- The Gateway's loopback connection to the gRPC server always requires TLS 1.3, whatever minimum is configured for clients.
 
 ### Documentation
 
 - `docs/security.md` and the plugin's security resource explain how to check what key exchange clients negotiate.
+- `docs/security.md` (TLS configuration, cryptography roadmap), `docs/configuration.md` and the plugin's security resource describe the new default and the opt-out.
 
 ## [0.7.0] - 2026-12-18
 

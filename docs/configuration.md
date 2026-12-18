@@ -631,7 +631,10 @@ server:
   tls:
     certFile: ./certs/cert.pem
     keyFile: ./certs/key.pem
-    minVersion: "1.2"  # or "1.3"
+    # Minimum TLS version. Default "1.3". Set "1.2" only for clients that
+    # cannot do TLS 1.3 (they get a classical key exchange). Keep the quotes:
+    # unquoted 1.20 is the number 1.2.
+    # minVersion: "1.2"
 
   # Development only: return full error text (including wrapped errors) in
   # gRPC, gRPC Gateway and JSON handler responses instead of the client-safe
@@ -781,7 +784,7 @@ When you call `prefab.New()`, the following validations are performed:
 - **server.readHeaderTimeout**, **server.readTimeout**, **server.writeTimeout**, **server.idleTimeout**: `0` or a non-negative duration with a unit (`10s`); a bare number is rejected
 - **server.shutdownGracePeriod**: A positive duration with a unit (`10s`); `0`, a negative value or a bare number is rejected
 - **server.maxHeaderBytes**: A whole number of bytes, at least 4096 (`1MB` is rejected)
-- **server.tls.minVersion**: Must be `"1.2"` or `"1.3"`. Only checked when TLS is enabled
+- **server.tls.minVersion**: Must be `"1.3"` (the default) or `"1.2"`. Only checked when TLS is enabled. Quote it in YAML: an unquoted `1.20` is read as the number 1.2
 - **server.security.hstsExpiration**: `0` (turns HSTS off) or a duration of at least `1s` with a unit, such as `8760h`. `31536000` and `1y` are rejected
 - **server.security.hstsPreload**: Requires `hstsIncludeSubdomains: true` and an expiration of at least one year
 - **server.security.xFrameOptions**: Must be `DENY`, `SAMEORIGIN` or `NONE`. If the deprecated `xFramesOptions` is also set, both must have the same value

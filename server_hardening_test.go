@@ -387,7 +387,7 @@ server:
 			assert.Equal(t, defaultMaxHeaderBytes, s.maxHeaderBytes)
 			assert.Equal(t, time.Duration(0), s.readTimeout)
 			assert.Equal(t, time.Duration(0), s.writeTimeout)
-			assert.Equal(t, uint16(tls.VersionTLS12), s.tlsMinVersion)
+			assert.Equal(t, uint16(tls.VersionTLS13), s.tlsMinVersion, "a null or blank minVersion must not lower the minimum")
 
 			sh := securityHeadersFromConfig()
 			assert.Equal(t, "SAMEORIGIN", headersFor(t, sh).Get("X-Frame-Options"))
@@ -436,7 +436,8 @@ func TestHTTPServerLimits_Defaults(t *testing.T) {
 	// unless the application asks for them.
 	assert.Equal(t, time.Duration(0), hs.ReadTimeout)
 	assert.Equal(t, time.Duration(0), hs.WriteTimeout)
-	assert.Equal(t, uint16(tls.VersionTLS12), s.tlsMinVersion)
+	assert.Equal(t, uint16(tls.VersionTLS13), s.tlsMinVersion)
+	assert.Equal(t, "1.3", Config.String("server.tls.minVersion"))
 }
 
 func TestHTTPServerLimits_Options(t *testing.T) {
@@ -446,7 +447,7 @@ func TestHTTPServerLimits_Options(t *testing.T) {
 		WithWriteTimeout(3*time.Second),
 		WithIdleTimeout(4*time.Second),
 		WithMaxHeaderBytes(8192),
-		WithTLSMinVersion(tls.VersionTLS13),
+		WithTLSMinVersion(tls.VersionTLS12),
 	)
 	hs := s.newHTTPServer(t.Context(), "127.0.0.1:0")
 	assert.Equal(t, time.Second, hs.ReadHeaderTimeout)
@@ -454,7 +455,7 @@ func TestHTTPServerLimits_Options(t *testing.T) {
 	assert.Equal(t, 3*time.Second, hs.WriteTimeout)
 	assert.Equal(t, 4*time.Second, hs.IdleTimeout)
 	assert.Equal(t, 8192, hs.MaxHeaderBytes)
-	assert.Equal(t, uint16(tls.VersionTLS13), s.tlsMinVersion)
+	assert.Equal(t, uint16(tls.VersionTLS12), s.tlsMinVersion)
 
 	for name, opt := range map[string]ServerOption{
 		"negative read header timeout": WithReadHeaderTimeout(-time.Second),
@@ -515,20 +516,41 @@ func TestTLSMinVersionOption(t *testing.T) {
 	})
 
 	t.Run("zero means default", func(t *testing.T) {
-		assert.Equal(t, uint16(tls.VersionTLS12), New(WithTLSMinVersion(0)).tlsMinVersion)
-		assert.Equal(t, uint16(tls.VersionTLS12), New(withTLS, WithTLSMinVersion(0)).tlsMinVersion)
-		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS, WithTLSMinVersion(tls.VersionTLS13), WithTLSMinVersion(0)).tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS13), New(WithTLSMinVersion(0)).tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS).tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS, WithTLSMinVersion(0)).tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS12), New(withTLS, WithTLSMinVersion(tls.VersionTLS12), WithTLSMinVersion(0)).tlsMinVersion)
 
 		// The default includes the configured value.
-		useTestConfig(t, map[string]any{"server.tls.minVersion": "1.3"})
-		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS, WithTLSMinVersion(0)).tlsMinVersion)
+		useTestConfig(t, map[string]any{"server.tls.minVersion": "1.2"})
+		assert.Equal(t, uint16(tls.VersionTLS12), New(withTLS, WithTLSMinVersion(0)).tlsMinVersion)
+		// And an option wins over it.
+		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS, WithTLSMinVersion(tls.VersionTLS13)).tlsMinVersion)
+	})
+
+	t.Run("accepting TLS 1.2 is warned about at startup", func(t *testing.T) {
+		warned := func(opts ...ServerOption) bool {
+			logger := newRecLogger()
+			New(append([]ServerOption{WithLogger(logger)}, opts...)...)
+			return logger.any(func(e recEntry) bool { return strings.Contains(e.msg, "TLS 1.2 is accepted") })
+		}
+		assert.True(t, warned(withTLS, WithTLSMinVersion(tls.VersionTLS12)))
+		assert.True(t, warned(WithTLSMinVersion(tls.VersionTLS12), withTLS))
+		assert.False(t, warned(withTLS))
+		assert.False(t, warned(withTLS, WithTLSMinVersion(tls.VersionTLS13)))
+		// Not when the server does not terminate TLS: the setting is unused.
+		assert.False(t, warned(WithTLSMinVersion(tls.VersionTLS12)))
+
+		useTestConfig(t, map[string]any{"server.tls.minVersion": "1.2"})
+		assert.True(t, warned(withTLS))
+		assert.False(t, warned(withTLS, WithTLSMinVersion(tls.VersionTLS13)))
 	})
 
 	t.Run("bad config value with TLS turned on by an option", func(t *testing.T) {
 		useTestConfig(t, map[string]any{"server.tls.minVersion": "TLSv1.3"})
 		// ValidateConfig cannot know that an option will enable TLS...
 		assert.Empty(t, ValidateConfig())
-		// ...so New reports it, rather than silently falling back to TLS 1.2.
+		// ...so New reports it, rather than silently falling back to the default.
 		var msg any
 		func() {
 			defer func() { msg = recover() }()
@@ -539,8 +561,12 @@ func TestTLSMinVersionOption(t *testing.T) {
 		assert.Contains(t, msg, "TLSv1.3")
 
 		// A valid option replaces the bad config value; zero does not.
-		assert.Equal(t, uint16(tls.VersionTLS13), New(withTLS, WithTLSMinVersion(tls.VersionTLS13)).tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS12), New(withTLS, WithTLSMinVersion(tls.VersionTLS12)).tlsMinVersion)
 		assert.Panics(t, func() { New(withTLS, WithTLSMinVersion(0)) })
+
+		// With TLS off the bad value is ignored, and what is left behind is
+		// the default, not TLS 1.2.
+		assert.Equal(t, uint16(tls.VersionTLS13), New().tlsMinVersion)
 	})
 
 	t.Run("bad config value with TLS turned on by config", func(t *testing.T) {
@@ -566,7 +592,7 @@ func TestHTTPServerLimits_Config(t *testing.T) {
 			"server.writeTimeout":      "5s",
 			"server.idleTimeout":       "6s",
 			"server.maxHeaderBytes":    "8192", // As an environment variable would supply it.
-			"server.tls.minVersion":    "1.3",
+			"server.tls.minVersion":    "1.2",
 		})
 		require.Empty(t, ValidateConfig())
 		s := New()
@@ -576,7 +602,7 @@ func TestHTTPServerLimits_Config(t *testing.T) {
 		assert.Equal(t, 5*time.Second, hs.WriteTimeout)
 		assert.Equal(t, 6*time.Second, hs.IdleTimeout)
 		assert.Equal(t, 8192, hs.MaxHeaderBytes)
-		assert.Equal(t, uint16(tls.VersionTLS13), s.tlsMinVersion)
+		assert.Equal(t, uint16(tls.VersionTLS12), s.tlsMinVersion)
 	})
 
 	bad := []struct {
@@ -661,8 +687,10 @@ server:
 
 func TestParseTLSMinVersion(t *testing.T) {
 	for in, want := range map[string]uint16{
-		"": tls.VersionTLS12, "1.2": tls.VersionTLS12, " 1.2 ": tls.VersionTLS12, "TLS1.2": tls.VersionTLS12,
+		"1.2": tls.VersionTLS12, " 1.2 ": tls.VersionTLS12, "TLS1.2": tls.VersionTLS12,
 		"1.3": tls.VersionTLS13, "tls1.3": tls.VersionTLS13,
+		// Unset is the default.
+		"": tls.VersionTLS13, "  ": tls.VersionTLS13,
 	} {
 		got, err := parseTLSMinVersion(in)
 		require.NoError(t, err, in)
@@ -681,10 +709,12 @@ func TestTLSConfigWithMinVersion(t *testing.T) {
 	for in, want := range map[uint16]uint16{
 		tls.VersionTLS12: tls.VersionTLS12,
 		tls.VersionTLS13: tls.VersionTLS13,
-		// Anything else can never lower the floor.
-		0:                tls.VersionTLS12,
-		tls.VersionTLS10: tls.VersionTLS12,
-		tls.VersionTLS11: tls.VersionTLS12,
+		// TLS 1.2 takes exactly that value; nothing else lowers the floor.
+		0:                tls.VersionTLS13,
+		tls.VersionTLS10: tls.VersionTLS13,
+		tls.VersionTLS11: tls.VersionTLS13,
+		0x0300:           tls.VersionTLS13,
+		0x0305:           tls.VersionTLS13,
 	} {
 		cfg := tlsConfigWithMinVersion(in)
 		assert.Equal(t, want, cfg.MinVersion)
@@ -755,7 +785,7 @@ func getOK(t *testing.T, c *http.Client, url string) *http.Response {
 func TestServer_TLS(t *testing.T) {
 	certFile, keyFile := writeTestCert(t)
 
-	t.Run("default minimum is TLS 1.2 and HSTS defaults on", func(t *testing.T) {
+	t.Run("default minimum is TLS 1.3 and HSTS defaults on", func(t *testing.T) {
 		// Zero-value headers, so that the repository's prefab.yaml (which turns
 		// HSTS off) does not decide the outcome.
 		e := startGWTestServer(t, WithTLS(certFile, keyFile), WithSecurityHeaders(&SecurityHeaders{}))
@@ -772,33 +802,72 @@ func TestServer_TLS(t *testing.T) {
 		assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 		assert.Empty(t, resp.Header.Get("Content-Security-Policy"))
 
-		// A TLS 1.2-only client still connects (with a classical key exchange).
-		resp = getOK(t, tlsTestClient(t, certFile, tls.VersionTLS12, tls.VersionTLS12), base+"/api/gwtest/auto")
-		assert.Equal(t, uint16(tls.VersionTLS12), resp.TLS.Version)
-		assert.NotEqual(t, tls.X25519MLKEM768, resp.TLS.CurveID)
-
-		// TLS 1.1 never does.
-		c := tlsTestClient(t, certFile, tls.VersionTLS11, tls.VersionTLS11)
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/gwtest/auto", nil)
-		require.NoError(t, err)
-		_, err = c.Do(req)
-		require.Error(t, err)
-	})
-
-	t.Run("minimum TLS 1.3 rejects TLS 1.2 clients", func(t *testing.T) {
-		e := startGWTestServer(t, WithTLS(certFile, keyFile), WithTLSMinVersion(tls.VersionTLS13))
-		base := "https://" + e.addr
-
-		resp := getOK(t, tlsTestClient(t, certFile, 0, 0), base+"/api/gwtest/auto")
+		// A TLS 1.2-only client is refused during the handshake, with the
+		// protocol_version alert. The same for anything older.
+		for _, v := range []uint16{tls.VersionTLS12, tls.VersionTLS11, tls.VersionTLS10} {
+			c := tlsTestClient(t, certFile, v, v)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/gwtest/auto", nil)
+			require.NoError(t, err)
+			_, err = c.Do(req)
+			require.Error(t, err, "%#x", v)
+			assert.Contains(t, err.Error(), "remote error: tls: protocol version not supported", "%#x", v)
+		}
+		// A client that can do both is not affected.
+		resp = getOK(t, tlsTestClient(t, certFile, tls.VersionTLS12, 0), base+"/api/gwtest/auto")
 		assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
-
-		c := tlsTestClient(t, certFile, tls.VersionTLS12, tls.VersionTLS12)
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/gwtest/auto", nil)
-		require.NoError(t, err)
-		_, err = c.Do(req)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "protocol version")
 	})
+
+	// The opt-out, by option and by config, and the explicit default.
+	for name, tc := range map[string]struct {
+		opt       ServerOption
+		config    string
+		accepts12 bool
+	}{
+		"WithTLSMinVersion(TLS 1.2) accepts TLS 1.2 clients": {opt: WithTLSMinVersion(tls.VersionTLS12), accepts12: true},
+		`minVersion "1.2" accepts TLS 1.2 clients`:           {config: "1.2", accepts12: true},
+		"WithTLSMinVersion(TLS 1.3) rejects TLS 1.2 clients": {opt: WithTLSMinVersion(tls.VersionTLS13)},
+		`minVersion "1.3" rejects TLS 1.2 clients`:           {config: "1.3"},
+		"an option wins over config, upwards":                {opt: WithTLSMinVersion(tls.VersionTLS13), config: "1.2"},
+		"an option wins over config, downwards":              {opt: WithTLSMinVersion(tls.VersionTLS12), config: "1.3", accepts12: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.config != "" {
+				useTestConfig(t, map[string]any{"server.tls.minVersion": tc.config})
+			}
+			opts := []ServerOption{WithTLS(certFile, keyFile)}
+			if tc.opt != nil {
+				opts = append(opts, tc.opt)
+			}
+			e := startGWTestServer(t, opts...)
+			base := "https://" + e.addr
+
+			// TLS 1.3 clients always connect, and still get the hybrid group.
+			resp := getOK(t, tlsTestClient(t, certFile, 0, 0), base+"/api/gwtest/auto")
+			assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+
+			c := tlsTestClient(t, certFile, tls.VersionTLS12, tls.VersionTLS12)
+			if tc.accepts12 {
+				// Through the Gateway, whose loopback client requires TLS 1.3
+				// whatever the server accepts.
+				resp = getOK(t, c, base+"/api/gwtest/auto")
+				assert.Equal(t, uint16(tls.VersionTLS12), resp.TLS.Version)
+				assert.NotEqual(t, tls.X25519MLKEM768, resp.TLS.CurveID)
+			} else {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/gwtest/auto", nil)
+				require.NoError(t, err)
+				_, err = c.Do(req)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "protocol version")
+			}
+
+			// TLS 1.1 never connects.
+			c = tlsTestClient(t, certFile, tls.VersionTLS11, tls.VersionTLS11)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/gwtest/auto", nil)
+			require.NoError(t, err)
+			_, err = c.Do(req)
+			require.Error(t, err)
+		})
+	}
 
 	t.Run("includeSubDomains is opt-in", func(t *testing.T) {
 		e := startGWTestServer(t, WithTLS(certFile, keyFile), WithSecurityHeaders(&SecurityHeaders{HSTSIncludeSubdomains: true}))
