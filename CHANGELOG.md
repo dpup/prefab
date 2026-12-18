@@ -7,7 +7,9 @@ may change between minor versions).
 
 ## [Unreleased]
 
-These changes are on `main` for v0.7.0, a breaking, security-hardening release.
+## [0.7.0] - 2026-12-18
+
+A breaking, security-hardening release.
 Defaults that were unsafe now fail closed: several misconfigurations that 0.6.2
 accepted stop the server at startup, and several things clients could do are
 refused.
@@ -255,6 +257,7 @@ Then read the sections for the areas you use:
 - **SQL identifiers are validated and quoted in the SQLite and PostgreSQL stores.** The PostgreSQL schema, the table prefix and the names of models registered with `InitModel` are built into SQL text and were not checked, so a non-identifier value from configuration or from a model's `Name()` produced broken or injectable statements. They are now checked when the store is created or the model registered (`storage.ErrInvalidIdentifier`), and identifiers are double-quoted in all generated SQL.
 - **A model can no longer take over the shared table.** A model registered under the name `default` (in any case) was given the shared table as its own, without the per-model filter, and could read and delete every other model's rows. `InitModel` now rejects that name.
 - **`postgres.New` and `postgres.SafeNew` no longer put driver output in panics and errors.** The driver's message quoted the connection string, or, for a malformed one, pieces of the password that had parsed as a host, database or option name. Connection failures are now a `*postgres.ConnectError` with a fixed message and a coarse category; the driver's error is only available from its `Unredacted()` method.
+- **deps:** updated `google.golang.org/grpc` from 1.81.1 to 1.86.0 and `go.opentelemetry.io/otel` from 1.43.0 to 1.48.0, resolving the open advisories against them: gRPC-Go memory exhaustion through fragmented HTTP/2 DATA frames, three xDS issues (prefab does not use xDS), and an OpenTelemetry attribute length-limit bypass. `golang.org/x/oauth2`, `google.golang.org/protobuf` and `testify` move to their current releases with them.
 
 ### Added
 
@@ -925,6 +928,9 @@ Most applications need no code changes, but check each of these:
 See the [releases page](https://github.com/dpup/prefab/releases) and the git
 history for changes prior to 0.4.2.
 
+[Unreleased]: https://github.com/dpup/prefab/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/dpup/prefab/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/dpup/prefab/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/dpup/prefab/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/dpup/prefab/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dpup/prefab/compare/v0.4.2...v0.5.0
