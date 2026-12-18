@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1700,12 +1701,12 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 
 	t.Run("no bearer returns ErrNotFound", func(t *testing.T) {
 		_, err := plugin.extractIdentityFromOAuthToken(makeCtx(""))
-		assert.ErrorIs(t, err, auth.ErrNotFound)
+		require.ErrorIs(t, err, auth.ErrNotFound)
 	})
 
 	t.Run("JWT-shaped bearer returns ErrNotFound so JWT extractor can handle", func(t *testing.T) {
 		_, err := plugin.extractIdentityFromOAuthToken(makeCtx("Bearer header.payload.sig"))
-		assert.ErrorIs(t, err, auth.ErrNotFound)
+		require.ErrorIs(t, err, auth.ErrNotFound)
 	})
 
 	t.Run("valid opaque bearer returns identity", func(t *testing.T) {
@@ -1717,7 +1718,7 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 
 	t.Run("unknown opaque bearer returns ErrInvalidToken (hard error)", func(t *testing.T) {
 		_, err := plugin.extractIdentityFromOAuthToken(makeCtx("Bearer unknown-token"))
-		assert.ErrorIs(t, err, auth.ErrInvalidToken,
+		require.ErrorIs(t, err, auth.ErrInvalidToken,
 			"invalid opaque bearer must hard-fail; without this the chain silently falls back to cookie auth")
 	})
 
@@ -1731,7 +1732,7 @@ func TestExtractIdentityFromOAuthToken(t *testing.T) {
 		}))
 
 		_, err := plugin.extractIdentityFromOAuthToken(makeCtx("Bearer expired-access"))
-		assert.ErrorIs(t, err, auth.ErrInvalidToken)
+		require.ErrorIs(t, err, auth.ErrInvalidToken)
 	})
 }
 
@@ -1828,4 +1829,30 @@ func TestClient_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Validate decorates ErrInvalidClient with the reason. That used to edit the
+// package-level sentinel in place, so every call made its message longer and
+// concurrent calls raced on it.
+func TestClientValidateDoesNotMutateSentinel(t *testing.T) {
+	before := ErrInvalidClient.Error()
+	var wg sync.WaitGroup
+	results := make([]error, 20)
+	for i := range results {
+		wg.Go(func() {
+			for range 50 {
+				results[i] = (&Client{}).Validate()
+				_ = validateRedirectURI("no-scheme")
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range results {
+		require.Error(t, err)
+		assert.Equal(t, before+": client_id is required", err.Error())
+		require.ErrorIs(t, err, ErrInvalidClient)
+	}
+	assert.Equal(t, before, ErrInvalidClient.Error())
+	assert.NotSame(t, results[0], results[1])
 }

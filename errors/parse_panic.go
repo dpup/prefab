@@ -85,7 +85,7 @@ func ParsePanic(text string) (*Error, error) {
 	}
 
 	if state == doneState || state == parsingState {
-		return &Error{Err: uncaughtPanicError{message}, frames: stack}, nil
+		return &Error{Err: uncaughtPanicError{message}, stack: resolvedStack(stack)}, nil
 	}
 	return nil, Errorf("could not parse panic: %v", text)
 }

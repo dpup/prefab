@@ -39,6 +39,15 @@ func NewStackFrame(pc uintptr) StackFrame {
 	return frame
 }
 
+// newStackFrame populates a stack frame from a resolved runtime frame.
+func newStackFrame(f runtime.Frame) StackFrame {
+	frame := StackFrame{ProgramCounter: f.PC, File: f.File, LineNumber: f.Line}
+	if f.Function != "" {
+		frame.Package, frame.Name = splitPackageAndName(f.Function)
+	}
+	return frame
+}
+
 // Func returns the function that contained this frame.
 func (frame *StackFrame) Func() *runtime.Func {
 	if frame.ProgramCounter == 0 {
@@ -96,7 +105,10 @@ func (frame *StackFrame) sourceLine() (string, error) {
 }
 
 func packageAndName(fn *runtime.Func) (string, string) {
-	name := fn.Name()
+	return splitPackageAndName(fn.Name())
+}
+
+func splitPackageAndName(name string) (string, string) {
 	pkg := ""
 
 	// The name includes the path name to the package, which is unnecessary
