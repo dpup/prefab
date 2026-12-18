@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dpup/prefab"
+	perrors "github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -310,4 +311,40 @@ func TestWithKeyFunc(t *testing.T) {
 func TestWithKeyPrefix(t *testing.T) {
 	p := Plugin(WithKeyPrefix("custom"))
 	assert.Equal(t, "custom", p.keyPrefix)
+}
+
+// The key owner lookup is application code. Its error is re-coded as
+// Unauthenticated; its text must not reach the client unless it was written
+// for one.
+func TestAPIPlugin_fetchIdentity_lookupErrorIsNotSentToClients(t *testing.T) {
+	driver := errors.New(`pq: relation "api_keys" does not exist`)
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("authorization", "pak_abc"))
+
+	tests := []struct {
+		name   string
+		lookup error
+		want   string
+	}{
+		{"plain error", driver, "apikey: invalid api key"},
+		{"uncoded prefab error", perrors.Errorf("key lookup failed: %v", driver), "apikey: invalid api key"},
+		{"internal prefab error", perrors.NewC("key lookup failed: "+driver.Error(), codes.Internal), "apikey: invalid api key"},
+		{"client-facing error", perrors.NewC("key has been revoked", codes.PermissionDenied), "apikey: invalid api key: key has been revoked"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := Plugin(WithKeyPrefix("pak"), WithKeyFunc(func(context.Context, string) (*KeyOwner, error) {
+				return nil, tt.lookup
+			}))
+			_, err := p.fetchIdentity(ctx)
+			require.Error(t, err)
+
+			st := perrors.ClientStatus(err)
+			assert.Equal(t, codes.Unauthenticated, st.Code())
+			assert.Equal(t, tt.want, st.Message())
+			assert.NotContains(t, st.String(), "pq:")
+			assert.NotContains(t, st.String(), "key lookup failed")
+			assert.Contains(t, err.Error(), tt.lookup.Error(), "the full error is still available to the log")
+			require.ErrorIs(t, err, tt.lookup)
+		})
+	}
 }

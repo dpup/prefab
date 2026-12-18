@@ -366,6 +366,15 @@ func injectConfigs(ctx context.Context, injectors []ConfigInjector) context.Cont
 func registerCoreConfigKeys() {
 	registerServerAndTLSConfigKeys()
 	registerSecurityConfigKeys()
+	config.RegisterConfigKeys(
+		ConfigKeyInfo{
+			Key: "server.exposeErrorDetails",
+			Description: "Return the full text of errors to clients (gRPC, gRPC Gateway and JSON handler " +
+				"responses), including wrapped errors. Development only: discloses internal details",
+			Type:    "bool",
+			Default: false,
+		},
+	)
 }
 
 // registerServerAndTLSConfigKeys registers general server and TLS configuration keys.

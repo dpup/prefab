@@ -207,6 +207,13 @@ finished. More breaking changes will be added to this list before it ships.
 - **A model can no longer take over the shared table.** A model registered under the name `default` (in any case) was given the shared table as its own, without the per-model filter, and could read and delete every other model's rows. `InitModel` now rejects that name.
 - **`postgres.New` and `postgres.SafeNew` no longer put driver output in panics and errors.** The driver's message quoted the connection string, or, for a malformed one, pieces of the password that had parsed as a host, database or option name. Connection failures are now a `*postgres.ConnectError` with a fixed message and a coarse category; the driver's error is only available from its `Unredacted()` method.
 - **Breaking:** `*errors.Error` values are now immutable. `errors.Wrap` returned the same pointer for an `*Error`, and `Append`, `WithCode`, `WithDetails`, `WithLogField(s)`, `WithUserPresentableMessage` and `WithHTTPStatusCode` modified their receiver, so decorating a package-level sentinel (`errors.Wrap(auth.ErrNotFound, 0).Append(...)`) edited it for every request: its message and memory grew without bound (about 540 MiB after 5000 unauthenticated `POST /api/auth/assume` calls with delegation enabled), concurrent requests raced on it, and a code, presentable message, detail or log field set for one request was applied to all later ones. Every mutator, and `Wrap`/`WrapPrefix` of an `*Error`, now returns a copy.
+- **Breaking:** Internal error text is no longer sent to clients. Responses used to carry the full `Error()` text, including wrapped driver errors, file paths and upstream responses. `errors.ClientStatus` now chooses the code and message for native gRPC, gRPC Gateway and JSON handler responses: server-fault codes (`Unknown`, `Internal`, `DataLoss`, `Unavailable`, `DeadlineExceeded`), plain Go errors and panics get a generic message; other codes show only the message authored for clients with `NewC`, `Codef` or a `WrapPrefix` prefix while the error had a client-facing code, never a wrapped cause, a `%w` message, `Append` text, or text written before the error was given a client-facing code; `WithUserPresentableMessage` always wins. `status.Error` values pass through for client-facing codes and are made generic otherwise. The full error is still logged.
+- Errors produced by the gRPC Gateway or its connection to the gRPC server (which can include the backend address) are presented the same way, for unary and streaming methods, and logged.
+- `google.rpc.DebugInfo` details are removed from every status sent to a client, including client-coded statuses received from other services.
+- A panic in a stream interceptor that runs outside the logging interceptor is recovered, logged and reported as `Internal` instead of ending the process.
+- `Error.GRPCStatus()` no longer returns a nil status when a detail cannot be marshaled, which made gRPC fall back to the full error text.
+- `http.Error` responses for context annotation and security header failures no longer include the error text.
+- A failing delegation identity validator or api key owner lookup no longer has its error text sent to the client when it is re-coded.
 
 ### Added
 
@@ -290,6 +297,9 @@ finished. More breaking changes will be added to this list before it ships.
 - `storage.ValidateIdentifier`, `storage.ValidateTablePrefix`, `storage.ValidateModelTableName`, `storage.ErrInvalidIdentifier`, `storage.MaxIdentifierLength` and `storage.SharedTableName`, for store implementations that generate SQL.
 - `sqlite.SafeNew`, which returns an error where `sqlite.New` panics.
 - `(*errors.Error).Is`: an error derived from another with `Wrap`, `WrapPrefix`, `Append` or a `With...` method matches it with the standard library's `errors.Is`.
+- `errors.ClientStatus`, `errors.IsServerFault` and `errors.GenericMessage`.
+- `server.exposeErrorDetails` config key and `prefab.WithExposeErrorDetails` option to return full error text on gRPC, gRPC Gateway and JSON handler responses during development. Off by default; logs a warning at startup when on.
+- `error.client_message` log field on the entry for a failed request, when the client was sent something other than the error's own text.
 
 ### Changed
 
@@ -394,6 +404,17 @@ finished. More breaking changes will be added to this list before it ships.
 - **Breaking:** `Append` and the `With...` methods of `*errors.Error` no longer modify the error they are called on; use the returned value. `errors.Wrap(err, 0)` no longer returns the same pointer when `err` is an `*Error`; compare with `errors.Is`, not `==`.
 - `(*errors.Error).Details()` and `LogFields()` return copies.
 - `(*errors.Error).StackFrames()` is safe for concurrent use and reports inlined functions correctly.
+- **Breaking:** `Error.UserPresentableMessage()` and `Error.GRPCStatus()` return the client-safe message instead of falling back to `Error()`.
+- **Breaking:** Text added with `Error.Append` is diagnostic only: it is logged but not sent to clients.
+- **Breaking:** A message written for an error with no code or a server-fault code (`errors.New`, `errors.Errorf`, `errors.NewC(..., codes.Internal)`) is not sent to clients even if the error is later given a client-facing code with `WithCode`, `NewC` or `Wrap`.
+- **Breaking:** A non-nil error whose code is `OK` is reported to clients as `Unknown`.
+- `errors.Code` and `errors.HTTPStatusCode` return the code of gRPC status errors and of `context.DeadlineExceeded` / `context.Canceled` (previously `Unknown` / 500), so JSON handlers returning them get the matching HTTP status.
+- `errors.HTTPStatusCode` always returns an error status (400-599) for a non-nil error; a status outside that range set with `WithHTTPStatusCode` is ignored.
+- JSON handler error responses include `details`, like gateway responses.
+- Error responses to native gRPC calls carry a `prefab-error-presented` trailer, used internally by the gateway.
+- An expired identity token is reported as `auth.ErrExpired` (`token has expired`); other invalid tokens as `unauthenticated`.
+- `oauth.RequireScope` / `RequireAnyScope`, `oauth.Client.Validate`, magic-link token parsing, upload backend failures, Google state and id token validation, delegation identity validation and api key lookup return fixed client messages instead of library or application error text.
+- `plugins/storage/sqlite` and `plugins/storage/postgres` report a model that cannot be encoded on insert as `storage.ErrInvalidModel` (`InvalidArgument`) instead of an uncoded error.
 
 ### Deprecated
 
@@ -445,6 +466,9 @@ finished. More breaking changes will be added to this list before it ships.
 - Reserved words work as table names in both SQL stores, and `sqlite.WithPrefix("")` works.
 - `errors.Mark` no longer shares the details and log fields of the error it marks, and `errors.Mark(errors.WrapPrefix(err, "p", 0), 0).Error()` no longer repeats the prefix.
 - Stack traces of `errors.New` and `errors.Codef` start at the caller instead of inside the errors package.
+- JSON handler error responses now send `Content-Type: application/json`, and never use a 2xx or 3xx status.
+- A nil `*errors.Error` stored in an `error` value no longer panics when it is presented or logged.
+- Google id token validation failures and upload backend failures are logged once instead of twice.
 
 ### Documentation
 
@@ -481,6 +505,7 @@ finished. More breaking changes will be added to this list before it ships.
 - Delivery guarantees (at-most-once, no retry, not durable), the backlog bound, how to read `Dropped()` and shutdown behaviour are documented on `membus` and `memqueue` and in the prefab-dev skill, whose event bus page also had an out-of-date API.
 - `postgres.SafeNew` and `sqlite.SafeNew` are documented as the preferred constructors. The identifier rules, the lower-casing of PostgreSQL identifiers, the connection error categories and the lack of at-rest encryption for SQLite files are documented.
 - The prefab-dev skill (`errors.md`) has a section on error immutability.
+- `docs/security.md`, `docs/configuration.md` and the prefab-dev skill (`errors.md`, `security.md`) describe what clients see and the development switch.
 
 ## [0.6.2] - 2026-12-17
 

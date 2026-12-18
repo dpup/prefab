@@ -12,10 +12,12 @@ import (
 	"testing"
 	"time"
 
+	perrors "github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/serverutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc/codes"
 )
 
 func testPlugin() *GooglePlugin {
@@ -356,4 +358,23 @@ func TestFlowCookie(t *testing.T) {
 		assert.False(t, c.Secure)
 		assert.True(t, c.HttpOnly)
 	})
+}
+
+// A state that fails to parse is reported with the plugin's own sentences.
+// The parse error is wrapped, not formatted into the message, so text that was
+// not written for clients could not reach them.
+func TestHandleAuthorizationCode_stateErrorMessage(t *testing.T) {
+	p := testPlugin()
+	for raw, want := range map[string]string{
+		"":         "google: failed to parse state: google: state parameter is empty",
+		"x.y":      "google: failed to parse state: google: login was not started in this browser, has expired, or was already completed",
+		"no-delim": "google: failed to parse state: google: login was not started in this browser, has expired, or was already completed",
+	} {
+		_, _, err := p.handleAuthorizationCode(t.Context(), "code", raw, "")
+		require.Error(t, err)
+		st := perrors.ClientStatus(err)
+		assert.Equal(t, codes.InvalidArgument, st.Code())
+		assert.Equal(t, want, st.Message())
+		assert.Equal(t, want, err.Error())
+	}
 }

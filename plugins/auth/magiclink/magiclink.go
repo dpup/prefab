@@ -300,7 +300,7 @@ func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) 
 		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
-		return auth.Identity{}, errors.Wrap(err, 0).WithCode(codes.InvalidArgument)
+		return auth.Identity{}, errors.WrapPrefix(errors.WithCode(err, codes.InvalidArgument), "magiclink: invalid or expired token", 0)
 	}
 	if !token.Valid || token.Claims == nil {
 		return auth.Identity{}, errors.NewC("invalid token", codes.InvalidArgument)

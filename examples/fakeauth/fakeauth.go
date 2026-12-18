@@ -3,15 +3,16 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"time"
 
 	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/plugins/auth"
 	fake "github.com/dpup/prefab/plugins/auth/fakeauth"
 	"github.com/dpup/prefab/plugins/storage"
 	"github.com/dpup/prefab/plugins/storage/memstore"
+	"google.golang.org/grpc/codes"
 )
 
 func main() {
@@ -37,7 +38,7 @@ func main() {
 			// Example: only allow certain test emails
 			if email, ok := creds["email"]; ok && email != "" {
 				if !isValidTestEmail(email) {
-					return fmt.Errorf("invalid test email: %s", email)
+					return errors.Codef(codes.InvalidArgument, "invalid test email: %s", email)
 				}
 			}
 			return nil

@@ -260,6 +260,8 @@ func TestDownloadACL_Failure(t *testing.T) {
 	plugin.handleDownload(rr, req)
 
 	assert.Equal(t, http.StatusUnauthorized, rr.Code)
+	// A fixed sentence: the authz explanation (policy and action names) is for
+	// API clients and the log, not for whoever requests a download URL.
 	assert.Equal(t, "the requested action requires authentication", rr.Body.String())
 }
 

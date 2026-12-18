@@ -480,7 +480,8 @@ func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawSta
 	flowSecret := flowSecretFromContext(ctx)
 	state, err := p.parseState(rawState, flowSecret)
 	if err != nil {
-		return nil, nil, errors.Codef(codes.InvalidArgument, "google: failed to parse state: %s", err)
+		// The parse error is logged, not sent to the client.
+		return nil, nil, errors.WrapPrefix(errors.WithCode(err, codes.InvalidArgument), "google: failed to parse state", 0)
 	}
 
 	// The destination was fixed, and validated, when the login started. The
@@ -553,8 +554,8 @@ func (p *GooglePlugin) handleAuthorizationCode(ctx context.Context, code, rawSta
 func (p *GooglePlugin) handleIDToken(ctx context.Context, token string) (*UserInfo, error) {
 	payload, err := idtoken.Validate(ctx, token, p.clientID)
 	if err != nil {
-		logging.Errorw(ctx, "google: failed to validate id token", "error", err)
-		return nil, errors.Codef(codes.InvalidArgument, "google: failed to validate id token: %s", err)
+		// Logged once, with the validation error, when the request fails.
+		return nil, errors.WrapPrefix(errors.WithCode(err, codes.InvalidArgument), "google: failed to validate id token", 0)
 	}
 	return UserInfoFromClaims(payload.Claims)
 }

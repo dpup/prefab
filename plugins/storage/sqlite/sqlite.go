@@ -327,7 +327,7 @@ func (s *store) insert(ctx context.Context, upsert bool, models ...storage.Model
 		value, err := json.Marshal(model)
 		if err != nil {
 			tx.Rollback()
-			return errors.Errorf("%w: %s", storage.ErrInvalidModel, err)
+			return errors.Mark(storage.ErrInvalidModel, 0).Append(err.Error())
 		}
 
 		if tableName, isDefault := s.tableName(model); isDefault {

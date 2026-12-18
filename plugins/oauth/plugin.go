@@ -613,7 +613,8 @@ func RequireScope(ctx context.Context, scope string) error {
 		return err
 	}
 	if !HasScope(ctx, scope) {
-		return errors.Mark(ErrMissingScope, 0).Append(scope)
+		return errors.Mark(ErrMissingScope, 0).Append(scope).
+			WithUserPresentableMessage("oauth: missing required scope: %s", scope)
 	}
 	return nil
 }
@@ -626,7 +627,8 @@ func RequireAnyScope(ctx context.Context, scopes ...string) error {
 		return err
 	}
 	if !HasAnyScope(ctx, scopes...) {
-		return errors.Mark(ErrMissingScope, 0).Append(strings.Join(scopes, " "))
+		return errors.Mark(ErrMissingScope, 0).Append(strings.Join(scopes, " ")).
+			WithUserPresentableMessage("oauth: missing required scope: %s", strings.Join(scopes, " "))
 	}
 	return nil
 }

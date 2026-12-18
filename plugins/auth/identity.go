@@ -143,6 +143,10 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 		// A token without `exp` would otherwise never expire.
 		jwt.WithExpirationRequired(),
 	)
+	if errors.Is(err, jwt.ErrTokenExpired) {
+		// Tell clients apart from an invalid token, so they can re-authenticate.
+		return Identity{}, errors.Mark(ErrExpired, 0).Append(err.Error())
+	}
 	if err != nil {
 		return Identity{}, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
 	}

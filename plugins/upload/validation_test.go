@@ -1,6 +1,7 @@
 package upload
 
 import (
+	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -224,4 +225,47 @@ func (b *errorBackend) Save(path string, data []byte) error {
 
 func (b *errorBackend) Get(path string) ([]byte, error) {
 	return nil, errors.NewC("file not found", codes.NotFound)
+}
+
+// pathLeakBackend fails the way the filesystem backend does: with an error
+// that names the absolute storage path.
+type pathLeakBackend struct{}
+
+var errPathLeak = stderrors.New("open /var/lib/prefab/uploads/d/f/x.png: permission denied")
+
+func (pathLeakBackend) Save(string, []byte) error  { return errPathLeak }
+func (pathLeakBackend) Get(string) ([]byte, error) { return nil, errPathLeak }
+
+// Backend failures keep the plugin's own message for the client, keep the
+// cause for the log, and never put the storage path in a response.
+func TestBackendErrorsKeepClientMessage(t *testing.T) {
+	plugin := Plugin(WithBackend(pathLeakBackend{}))
+
+	t.Run("upload", func(t *testing.T) {
+		_, err := plugin.handleUpload(newSaveRequest(map[string][]byte{"test.png": pngData()}))
+		require.Error(t, err)
+		require.ErrorIs(t, err, errPathLeak)
+		assert.Contains(t, err.Error(), "/var/lib/prefab", "the cause is kept for the log")
+
+		st := errors.ClientStatus(err)
+		assert.Equal(t, codes.Internal, st.Code())
+		assert.Equal(t, "upload: error saving file", st.Message())
+		assert.NotContains(t, st.String(), "/var/lib")
+	})
+
+	t.Run("download", func(t *testing.T) {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/download/d/f/x.png", nil)
+		req = req.WithContext(newTestContext())
+		plugin.handleDownload(rr, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rr.Code)
+		assert.Equal(t, "upload: error reading file", rr.Body.String())
+	})
+
+	t.Run("client errors from the backend pass through", func(t *testing.T) {
+		err := clientSafeError(errors.NewC("file not found", codes.NotFound), "upload: error reading file")
+		assert.Equal(t, "file not found", errors.ClientStatus(err).Message())
+		assert.Equal(t, codes.NotFound, errors.Code(err))
+	})
 }

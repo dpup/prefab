@@ -8,6 +8,13 @@
 // golang error interface, so you can use this library interchangably
 // with code that is expecting a normal error return.
 //
+// # What clients see
+//
+// Prefab never sends the text of a wrapped error to a client. The message that
+// reaches a client is chosen by [ClientStatus] (see [Error.UserPresentableMessage]
+// for the exact rule); the full error text, stack trace and log fields are
+// only written to the server log.
+//
 // For example:
 //
 //	package crashy
@@ -107,8 +114,23 @@ type Error struct {
 	// HTTP status code to associate with an error response.
 	httpStatusCode int
 
-	// Error message to return to client,
+	// Error message to return to client, set explicitly with
+	// WithUserPresentableMessage. Shown for every status code.
 	userPresentableMessage string
+
+	// The message the developer authored for clients: the text passed to NewC
+	// or Codef while the error had a client-facing code. Unlike Err.Error() it
+	// never contains the text of a wrapped error, text added with Append, or a
+	// message written for an error that had a server-fault code (or none) at
+	// the time, which describes the server and stays hidden even if the error
+	// is later given a client-facing code. Only meaningful when authored is
+	// true.
+	authoredMessage string
+	authored        bool
+
+	// The prefixes added with WrapPrefix while the error had a client-facing
+	// code, joined with ": ". The prefix field holds every prefix, for Error().
+	clientPrefix string
 
 	// Log fields to be unpacked when logging this error
 	logFields map[string]interface{}
@@ -214,12 +236,21 @@ func (err *Error) Is(target error) bool {
 // fmt.Errorf("%v"). The stacktrace will point to the line of code that
 // called New.
 //
+// The error has the code Unknown, so clients receive a generic message. See
+// [Error.UserPresentableMessage].
+//
 //go:noinline
 func New(e interface{}) *Error {
 	return newC(e, codes.Unknown, 1)
 }
 
 // NewC makes an Error with a status code defined.
+//
+// When e is not an error (typically a string) it is the message authored for
+// this error, and clients see it if the code is a client-facing one. When e is
+// an error it is a wrapped cause, whose text is logged but never sent to
+// clients; use Codef or WithUserPresentableMessage to give such an error a
+// client-facing message. See [Error.UserPresentableMessage].
 //
 //go:noinline
 func NewC(e interface{}, code codes.Code) *Error {
@@ -231,20 +262,26 @@ func NewC(e interface{}, code codes.Code) *Error {
 //
 //go:noinline
 func newC(e interface{}, code codes.Code, skip int) *Error {
-	var err error
-
-	switch e := e.(type) {
-	case error:
-		err = e
-	default:
-		err = fmt.Errorf("%v", e)
-	}
-
-	return &Error{
-		Err:   err,
+	out := &Error{
 		stack: capture(1 + skip),
 		code:  code,
 	}
+
+	switch e := e.(type) {
+	case *Error:
+		// Re-coding one of our own errors: keep what its author wrote for
+		// clients (which excludes anything written under a server-fault
+		// code), but nothing else.
+		out.Err = e
+		out.authoredMessage, out.authored = e.authoredText()
+		out.userPresentableMessage = e.userPresentableMessage
+	case error:
+		out.Err = e
+	default:
+		out.Err = fmt.Errorf("%v", e)
+		out.authoredMessage, out.authored = out.Err.Error(), clientFacing(code)
+	}
+	return out
 }
 
 // Wrap makes an Error from the given value. If that value is already an
@@ -259,6 +296,9 @@ func newC(e interface{}, code codes.Code, skip int) *Error {
 // fields and stack trace: the stack still points at where the error was first
 // created, which is usually the more useful location. Use Mark to record a
 // new stack trace instead.
+//
+// Wrap never authors a client-facing message: the text of the wrapped value is
+// logged but not sent to clients. See [Error.UserPresentableMessage].
 //
 //go:noinline
 func Wrap(e interface{}, skip int) *Error {
@@ -295,10 +335,23 @@ func MaybeWrap(e interface{}, skip int) error {
 // error message when calling Error(). The skip parameter indicates how far
 // up the stack to start the stacktrace. 0 is from the current call,
 // 1 from its caller, etc.
+//
+// The prefix is a message authored by the caller, so clients see it when the
+// code is a client-facing one; the text of the wrapped error is not shown. See
+// [Error.UserPresentableMessage].
 func WrapPrefix(e interface{}, prefix string, skip int) *Error {
 	err := Wrap(e, 1+skip)
 
 	// Wrap returned a new Error or a copy that nothing else can see yet.
+	if clientFacing(err.code) {
+		// Written for an error that already has a client-facing code, so
+		// clients may see it.
+		if err.clientPrefix != "" {
+			err.clientPrefix = prefix + ": " + err.clientPrefix
+		} else {
+			err.clientPrefix = prefix
+		}
+	}
 	if err.prefix != "" {
 		prefix = fmt.Sprintf("%s: %s", prefix, err.prefix)
 	}
@@ -326,6 +379,9 @@ func Mark(e interface{}, skip int) *Error {
 			details:                slices.Clone(err.details),
 			httpStatusCode:         err.httpStatusCode,
 			userPresentableMessage: err.userPresentableMessage,
+			authoredMessage:        err.authoredMessage,
+			authored:               err.authored,
+			clientPrefix:           err.clientPrefix,
 			logFields:              maps.Clone(err.logFields),
 		}
 	}
@@ -336,7 +392,8 @@ func Mark(e interface{}, skip int) *Error {
 
 // WithUserPresentableMessage takes an error message and adds a public message
 // to it. If the error is not already an `Error`, it will be wrapped in one. The
-// user presentable message is what Prefab will return to the client.
+// user presentable message is what Prefab will return to the client, whatever
+// the status code. See [Error.UserPresentableMessage].
 func WithUserPresentableMessage(err error, userPresentableMessage string, args ...any) *Error {
 	return Wrap(err, 1).WithUserPresentableMessage(userPresentableMessage, args...)
 }
@@ -376,17 +433,54 @@ func WithLogFields(err error, fields map[string]interface{}) *Error {
 // Errorf creates a new error with the given message. You can use it
 // as a drop-in replacement for fmt.Errorf() to provide descriptive
 // errors in return values.
+//
+// The error has the code Unknown, so clients receive a generic message. See
+// Codef for how the message is treated if a client-facing code is set later.
 func Errorf(format string, a ...interface{}) error {
 	return Wrap(fmt.Errorf(format, a...), 1)
 }
 
 // Codef creates a new error with the given message and status code.
+//
+// The formatted message is authored by the caller, so clients see it when the
+// code is a client-facing one, including the text of any argument formatted
+// with %s or %v. A format that wraps a cause with %w is the exception: the
+// message cannot be separated from the cause's text, so it is logged but not
+// sent to clients. See [Error.UserPresentableMessage].
 func Codef(code codes.Code, format string, a ...interface{}) error {
-	return newC(fmt.Errorf(format, a...), code, 1)
+	err := newC(fmt.Errorf(format, a...), code, 1)
+	//nolint:errorlint // Inspects the value fmt.Errorf returned, not its chain.
+	switch err.Err.(type) {
+	case interface{ Unwrap() error }, interface{ Unwrap() []error }:
+		// The format wrapped a cause with %w.
+	default:
+		err.authoredMessage, err.authored = err.Err.Error(), clientFacing(code)
+	}
+	return err
+}
+
+// authoredText returns the message the developer authored for clients, and
+// whether there is one: the text passed to NewC or Codef, and the prefixes
+// added with WrapPrefix, while the error had a client-facing code. It never
+// includes the text of a wrapped error, text added with Append, or anything
+// written while the error had a server-fault code or no code.
+func (err *Error) authoredText() (string, bool) {
+	switch {
+	case err.clientPrefix == "":
+		return err.authoredMessage, err.authored
+	case !err.authored || err.authoredMessage == "":
+		return err.clientPrefix, true
+	}
+	return err.clientPrefix + ": " + err.authoredMessage, true
 }
 
 // Error returns the underlying error's message.
 func (err *Error) Error() string {
+	if err == nil {
+		// A nil *Error stored in an error value: a bug in the caller, but one
+		// that must not turn error handling into a panic.
+		return "<nil>"
+	}
 	msg := err.Err.Error()
 	if err.prefix != "" {
 		msg = fmt.Sprintf("%s: %s", err.prefix, msg)
@@ -446,6 +540,9 @@ func (err *Error) TypeName() string {
 
 // Unwrap the error (implements api for As function).
 func (err *Error) Unwrap() error {
+	if err == nil {
+		return nil
+	}
 	return err.Err
 }
 
@@ -455,7 +552,9 @@ func (err *Error) Code() codes.Code {
 }
 
 // Append returns a copy of the error with a message appended to the wrapped
-// error. The receiver is not modified.
+// error. The receiver is not modified. The appended text is diagnostic
+// detail: it is part of Error() and is logged, but it is not sent to clients.
+// Use WithUserPresentableMessage for detail that clients should see.
 func (err *Error) Append(str string) *Error {
 	c := err.clone()
 	c.Err = fmt.Errorf("%w: %s", err.Err, str)
@@ -491,7 +590,11 @@ func (err *Error) HTTPStatusCode() int {
 	if err.httpStatusCode != 0 {
 		return err.httpStatusCode
 	}
-	switch err.code {
+	return httpStatusFromCode(err.code)
+}
+
+func httpStatusFromCode(code codes.Code) int {
+	switch code {
 	case codes.OK:
 		return http.StatusOK
 	case codes.InvalidArgument, codes.OutOfRange:
@@ -531,29 +634,103 @@ func (err *Error) WithHTTPStatusCode(code int) *Error {
 }
 
 // UserPresentableMessage returns the error string that should be returned to
-// the client.
+// the client. It never contains the text of a wrapped error.
+//
+// The message is chosen as follows:
+//
+//  1. A message set with WithUserPresentableMessage is always used, whatever
+//     the code.
+//  2. Otherwise, if the code is a server-fault code (see [IsServerFault]:
+//     Unknown, Internal, DataLoss, Unavailable, DeadlineExceeded) the generic
+//     message for the code is used (see [GenericMessage]).
+//  3. Otherwise the code is client-facing, and the message authored for
+//     clients is used: the text passed to NewC or Codef, preceded by any
+//     prefixes added with WrapPrefix, provided the error had a client-facing
+//     code when each of them was written.
+//  4. If nothing was authored for clients, the generic message for the code
+//     is used.
+//
+// Text is only ever authored for clients while the error has a client-facing
+// code. A message or prefix written for an error with a server-fault code, or
+// with no code (New, Errorf, Wrap), describes the server: it is logged, and it
+// stays hidden if the error is later moved to a client-facing code with
+// WithCode, NewC or Wrap. After such a re-coding, clients see only what is
+// added from then on: a WrapPrefix prefix or a WithUserPresentableMessage.
+//
+// These are never shown either: the text of a non-prefab error value passed to
+// New, NewC, Wrap, WrapPrefix, Mark, WithCode and friends; any value passed to
+// Wrap or WrapPrefix that is not an error; the whole message of a Codef call
+// that uses %w; and text added with Append.
+//
+// Anything formatted into an authored message with %s or %v is part of that
+// message, so do not format internal errors into the message of an error that
+// has a client-facing code.
+//
+// Examples, showing what the client receives:
+//
+//	NewC("upload: too many files", codes.InvalidArgument)        // "upload: too many files"
+//	Codef(codes.NotFound, "no user %q", id)                      // `no user "42"`
+//	Wrap(dbErr, 0).WithCode(codes.NotFound)                      // "not found"
+//	NewC(dbErr, codes.NotFound)                                  // "not found"
+//	Codef(codes.NotFound, "no user: %w", dbErr)                  // "not found"
+//	Mark(ErrNotFound, 0).Append(dbErr.Error())                   // ErrNotFound's message
+//	New("pool exhausted")                                        // "internal error"
+//	NewC("pool exhausted", codes.Internal)                       // "internal error"
+//	New("pool exhausted").WithCode(codes.NotFound)               // "not found"
+//	NewC("pool exhausted", codes.Internal).WithCode(codes.NotFound) // "not found"
+//	WrapPrefix(dbErr, "user lookup", 0).WithCode(codes.NotFound) // "not found"
+//	WrapPrefix(WithCode(dbErr, codes.NotFound), "user lookup", 0) // "user lookup"
+//	Wrap(dbErr, 0)                                               // "internal error"
+//	Wrap(dbErr, 0).WithUserPresentableMessage("Try again soon")  // "Try again soon"
 func (err *Error) UserPresentableMessage() string {
+	return err.clientMessage(err.code)
+}
+
+func (err *Error) clientMessage(code codes.Code) string {
 	if err.userPresentableMessage != "" {
 		return err.userPresentableMessage
 	}
-	return err.Error()
+	if IsServerFault(code) {
+		return GenericMessage(code)
+	}
+	if msg, ok := err.authoredText(); ok && msg != "" {
+		return msg
+	}
+	return GenericMessage(code)
 }
 
 // WithUserPresentableMessage returns a copy of the error with the error string
-// that should be returned to the client. The receiver is not modified.
+// that should be returned to the client. The receiver is not modified. The
+// message is used for every status code, including server-fault codes that
+// otherwise produce a generic message.
 func (err *Error) WithUserPresentableMessage(userPresentableMessage string, args ...any) *Error {
 	c := err.clone()
 	c.userPresentableMessage = fmt.Sprintf(userPresentableMessage, args...)
 	return c
 }
 
-// GRPCStatus returns a gRPC status object for the error.
+// GRPCStatus returns a gRPC status object for the error. The status carries
+// the code, the message returned by UserPresentableMessage and any details
+// added with WithDetails; it never carries the text of a wrapped error or the
+// stack trace.
 func (err *Error) GRPCStatus() *status.Status {
-	st := status.New(err.Code(), err.UserPresentableMessage())
-	if len(err.details) > 0 {
-		st, _ = st.WithDetails(err.details...)
+	if err == nil {
+		// A nil *Error stored in an error value is still a failure.
+		return status.New(codes.Unknown, GenericMessage(codes.Unknown))
 	}
-	return st
+	return err.clientStatus(notOK(err.Code()))
+}
+
+func (err *Error) clientStatus(code codes.Code) *status.Status {
+	st := status.New(code, err.clientMessage(code))
+	if len(err.details) > 0 {
+		// Details that cannot be marshaled are dropped rather than failing the
+		// conversion, which would make gRPC fall back to the full error text.
+		if withDetails, derr := st.WithDetails(err.details...); derr == nil {
+			st = withDetails
+		}
+	}
+	return withoutDebugInfo(st)
 }
 
 // WithLogField returns a copy of the error with a log field added, which will
@@ -588,37 +765,67 @@ func (err *Error) LogFields() map[string]interface{} {
 }
 
 // Code returns a gRPC status code for an error. If the error is nil, it returns
-// codes.OK. If error exposes a `Code()` method, it is returned. Otherwise
-// codes.Internal is returned.
+// codes.OK. If the error is or wraps an `Error`, or exposes a `Code()` method,
+// that code is returned. If it is or wraps a gRPC status error (for example one
+// made with `status.Error`) the status code is returned. Otherwise
+// codes.Unknown is returned.
 func Code(err error) codes.Code {
 	if err == nil {
 		return codes.OK
 	}
 	var e *Error
 	if ok := As(err, &e); ok {
+		if e == nil {
+			// A nil *Error stored in an error value.
+			return codes.Unknown
+		}
 		return e.Code()
 	}
 	if e, ok := err.(codedError); ok {
 		return e.Code()
+	}
+	if st := foreignStatus(err); st != nil {
+		return st.Code()
+	}
+	if code, ok := contextCode(err); ok {
+		return code
 	}
 	return codes.Unknown
 }
 
 // HTTPStatusCode returns an HTTP status code for an error. If the error is nil,
 // it returns http.StatusOK. If error exposes a `HTTPStatusCode()` method, it is
-// returned. Otherwise http.StatusInternalServerError is returned.
+// returned. Otherwise the status is derived from the gRPC code returned by
+// Code, which is http.StatusInternalServerError for errors without a code.
+//
+// The result for a non-nil error is always an error status (400 to 599): a
+// status outside that range, set with WithHTTPStatusCode or implied by the
+// code OK, is replaced by the status for the error's gRPC code, so that a
+// failure is never written as a success or a redirect.
 func HTTPStatusCode(err error) int {
 	if err == nil {
 		return http.StatusOK
 	}
+	httpStatus := 0
 	var e *Error
 	if ok := As(err, &e); ok {
-		return e.HTTPStatusCode()
+		if e != nil {
+			httpStatus = e.HTTPStatusCode()
+		}
+	} else if e, ok := err.(httpError); ok {
+		httpStatus = e.HTTPStatusCode()
 	}
-	if e, ok := err.(httpError); ok {
-		return e.HTTPStatusCode()
+	if !isHTTPError(httpStatus) {
+		httpStatus = httpStatusFromCode(notOK(Code(err)))
 	}
-	return http.StatusInternalServerError
+	if !isHTTPError(httpStatus) {
+		httpStatus = http.StatusInternalServerError
+	}
+	return httpStatus
+}
+
+func isHTTPError(httpStatus int) bool {
+	return httpStatus >= http.StatusBadRequest && httpStatus <= 599
 }
 
 type codedError interface {

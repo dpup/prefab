@@ -664,7 +664,7 @@ func TestGoogleFlow_idTokenRequiresPost(t *testing.T) {
 			if tt.method != http.MethodHead {
 				assert.Contains(t, r.body, postNeeded)
 			}
-			assert.NotContains(t, r.body, "idtoken: invalid token", "the token must not have been looked at")
+			assert.NotContains(t, r.body, "google: failed to validate id token", "the token must not have been looked at")
 		})
 	}
 
@@ -680,7 +680,7 @@ func TestGoogleFlow_idTokenRequiresPost(t *testing.T) {
 		t.Run("accepted for verification: POST "+name, func(t *testing.T) {
 			r := request(t, http.MethodPost, base+"/api/auth/login", tt.headers, tt.body)
 			assert.NotContains(t, r.body, postNeeded)
-			assert.Contains(t, r.body, "idtoken: invalid token")
+			assert.Contains(t, r.body, "google: failed to validate id token")
 		})
 	}
 }

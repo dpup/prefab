@@ -119,7 +119,10 @@ func (p *APIPlugin) fetchIdentity(ctx context.Context) (auth.Identity, error) {
 	key := strings.TrimPrefix(a[0], p.keyPrefix+"_")
 	owner, err := p.keyOwnerFunc(ctx, key)
 	if err != nil {
-		return auth.Identity{}, errors.Wrap(err, 0).WithCode(codes.Unauthenticated)
+		// The owner lookup's own text is only shown to the client if it was
+		// written for one (an error with a client-facing code).
+		return auth.Identity{}, errors.WrapPrefix(
+			errors.WithCode(err, codes.Unauthenticated), "apikey: invalid api key", 0)
 	}
 
 	// Return an identity that matches the key owner.
