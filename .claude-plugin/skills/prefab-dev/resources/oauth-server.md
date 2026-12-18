@@ -173,6 +173,10 @@ func (s *Server) GetData(ctx context.Context, req *pb.GetDataRequest) (*pb.Data,
 }
 ```
 
+The plugin checks the bearer token when the request starts and attaches its client ID and scopes to the context. Guarantee: on a context produced by the server's request config injectors, if `auth.IdentityFromContext` ever accepts the request's OAuth access token, then `IsOAuthRequest` is true and the client ID and scopes are that token's, for every call before or after on that context and contexts derived from it, unless the application itself replaced them with `WithOAuthClientID`/`WithOAuthScopes` or replaced the bearer in the metadata. The attributes stay for the whole request (also after the token expires or is revoked mid-stream); `auth.IdentityFromContext` re-checks the token on every call. A token that is not accepted when the request starts, including because the token store or blocklist failed at that moment, does not authenticate that request at all.
+
+The oauth plugin can be registered before or after `auth.Plugin()`. On v0.7.0 exactly it had to come after: registered first, access tokens authenticated as the user but lost their client ID and scopes, so `if oauth.IsOAuthRequest(ctx) { ... }` checks were skipped.
+
 ### Scope Helper Functions
 
 ```go

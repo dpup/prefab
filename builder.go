@@ -212,8 +212,13 @@ type builder struct {
 	streamInterceptors    []grpc.StreamServerInterceptor
 	unaryOnlyInterceptors []string
 	serverBuilders        []func(s *Server)
-	configInjectors       []ConfigInjector
-	clientConfigs         map[string]string
+	// Request config injectors in the order they were added, the plugin that
+	// added each one ("" for the application), and the plugin whose
+	// ServerOptions are being applied. See orderConfigInjectors.
+	configInjectors []ConfigInjector
+	injectorOwners  []string
+	currentPlugin   string
+	clientConfigs   map[string]string
 }
 
 func (b *builder) build() *Server {
@@ -288,8 +293,9 @@ func (b *builder) build() *Server {
 	}
 
 	// Decide once whether cookies are Secure, and tell every request. First in
-	// the list so that plugin injectors can rely on it.
-	b.configInjectors = append([]ConfigInjector{cookieModeInjector(b.resolveCookieMode(ctx))}, b.configInjectors...)
+	// the list so that plugin injectors can rely on it. Plugin injectors follow,
+	// a plugin's after those of the plugins it depends on.
+	b.configInjectors = append([]ConfigInjector{cookieModeInjector(b.resolveCookieMode(ctx))}, b.orderedConfigInjectors()...)
 
 	b.errorPresenter.warnIfExposing(ctx)
 	b.warnIfTLS12(ctx)
@@ -832,13 +838,29 @@ func WithGRPCGateway(fn func(ctx context.Context, mux *runtime.ServeMux, endpoin
 // WithPlugin registers a plugin with the server's registry. Plugins will be
 // initialized at server start. If the Plugin implements `OptionProvider` then
 // additional server options can be configured for the server.
+//
+// Plugins can be registered in any order. They are initialized in dependency
+// order, and the request config injectors a plugin adds run after those of
+// the plugins it depends on (see WithRequestConfig). Interceptors and HTTP
+// handlers are not reordered: they run in the order they were added.
+//
+// A plugin's Deps and OptDeps are read when the server is built (prefab.New),
+// to order the injectors, as well as when it starts. A plugin whose Name is
+// empty cannot be told apart from the application: its injectors are not
+// ordered by its dependencies.
 func WithPlugin(p Plugin) ServerOption {
 	return func(b *builder) {
 		if so, ok := p.(OptionProvider); ok {
 			before := len(b.unaryOnlyInterceptors)
+			// Request config injectors added by these options belong to the
+			// plugin, see WithRequestConfig. A plugin can register another from
+			// its own options, so the previous owner is restored.
+			outer := b.currentPlugin
+			b.currentPlugin = p.Name()
 			for _, opt := range so.ServerOptions() {
 				opt(b)
 			}
+			b.currentPlugin = outer
 			// Attribute unary-only interceptors to the plugin for the startup
 			// warning.
 			for i := before; i < len(b.unaryOnlyInterceptors); i++ {
@@ -863,10 +885,109 @@ func WithClientConfig(key, value string) ServerOption {
 // WithRequestConfig adds a ConfigInjector to the server. The injector will be
 // called for every request and can be used to inject request scoped
 // configuration into the context.
+//
+// Injectors run before plugin and application interceptors and before
+// handlers, for unary and streaming RPCs and for HTTP handlers registered with
+// the server alike, in the order they were added, with one
+// exception: an injector added by a plugin (by any option its ServerOptions
+// return) always runs after every
+// injector of the plugins that plugin depends on, directly or through other
+// plugins (Deps, and those OptDeps that are registered), whatever order the
+// plugins were passed to WithPlugin in. So a plugin's injector can rely on
+// what its dependencies put in the context, the same way its Init can rely on
+// theirs having run.
+//
+// The rule, exactly: when a plugin was registered before one of its
+// dependencies, all of the dependency's injectors are moved up to just before
+// the plugin's first injector (after those of the dependency's own
+// dependencies). Nothing else moves, and nothing moves later. A moved
+// injector therefore overtakes everything that was registered between the
+// dependent plugin and it: the dependent's injectors, injectors the
+// application added, and injectors of plugins unrelated to either. With D
+// depending on A, the registration order D, app, U, A runs as A, D, app, U.
+// The injectors that did not move keep their order among themselves.
+//
+// Consequences for an injector the application adds directly (not through a
+// plugin). It has no dependencies and is never moved, so add it after the
+// plugins whose context it reads. If it sits between a plugin and a
+// dependency of that plugin registered later, the dependency's injectors now
+// run before it rather than after it: it sees what they put in the context,
+// they no longer see what it put there, and for a context value both set,
+// its value now wins where theirs did.
+//
+// The injector that records the server's cookie mode always runs first.
+//
+// Plugins whose dependency graph is not valid (a cycle, or a required plugin
+// that is not registered) are left in registration order; the server then
+// fails to start with that error. A plugin with an empty Name is treated as
+// the application.
 func WithRequestConfig(injector ConfigInjector) ServerOption {
 	return func(b *builder) {
 		b.configInjectors = append(b.configInjectors, injector)
+		b.injectorOwners = append(b.injectorOwners, b.currentPlugin)
 	}
+}
+
+// orderedConfigInjectors returns the injectors added with WithRequestConfig in
+// the order they run in.
+func (b *builder) orderedConfigInjectors() []ConfigInjector {
+	return orderConfigInjectors(b.configInjectors, b.injectorOwners, b.plugins)
+}
+
+// orderConfigInjectors returns the injectors in the order they run in:
+// registration order, except that the injectors of a plugin's dependencies
+// are moved ahead of the plugin's own. owners[i] names the plugin that added
+// injectors[i], or is "" for one the application added. See WithRequestConfig
+// for the rule.
+//
+// It is the order Registry.Init visits plugins in, applied to their
+// injectors: walk the injectors in registration order and, before emitting
+// one that belongs to a plugin, emit every injector of the plugin's
+// dependencies (and of theirs, first) that has not been emitted yet. An
+// injector only ever moves earlier, and only when something that depends on
+// it was registered ahead of it.
+func orderConfigInjectors(injectors []ConfigInjector, owners []string, r *Registry) []ConfigInjector {
+	// An invalid graph is reported by Init, when the server starts.
+	if len(injectors) != len(owners) || r == nil || r.validate() != nil {
+		return injectors
+	}
+	ordered := make([]ConfigInjector, 0, len(injectors))
+	emitted := make([]bool, len(injectors))
+	emit := func(i int) {
+		emitted[i] = true
+		ordered = append(ordered, injectors[i])
+	}
+	// hoist emits what is left of a plugin's injectors, after those of its
+	// own dependencies. The graph has no cycles; hoisted also keeps each
+	// plugin to one visit.
+	hoisted := map[string]bool{}
+	var hoist func(plugin string)
+	hoist = func(plugin string) {
+		if hoisted[plugin] {
+			return
+		}
+		hoisted[plugin] = true
+		for _, dep := range r.registeredDeps(plugin) {
+			hoist(dep)
+		}
+		for i, owner := range owners {
+			if owner == plugin && !emitted[i] {
+				emit(i)
+			}
+		}
+	}
+	for i, owner := range owners {
+		if emitted[i] {
+			continue
+		}
+		if owner != "" {
+			for _, dep := range r.registeredDeps(owner) {
+				hoist(dep)
+			}
+		}
+		emit(i)
+	}
+	return ordered
 }
 
 // Creates credentials from a cert and key file.

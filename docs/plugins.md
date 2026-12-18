@@ -15,6 +15,35 @@ Plugins in Prefab implement one or more interfaces:
 - `prefab.StartValidatorPlugin`: `ValidateStart(ctx)` is called after every plugin has been initialized and immediately before the server starts listening; returning an error aborts startup. Use it to check the assembled server (for example `prefab.ServerFromContext(ctx)` and `Server.GRPCServiceInfo()`)
 - `prefab.OptionProvider`: Allows plugins to modify server behavior, add services, or handlers
 
+### Registration order
+
+Plugins can be passed to `prefab.WithPlugin` in any order. Two things follow the dependency graph (`Deps()`, and those `OptDeps()` that are registered) rather than the order of registration:
+
+- `Init` is called on a plugin after the plugins it depends on.
+- Request config injectors (`prefab.WithRequestConfig`) added by a plugin run after every injector of the plugins it depends on, directly or through other plugins. A plugin's injector can therefore read what its dependencies put in the request context.
+
+Everything else runs in the order it was added: gRPC interceptors and HTTP handlers always, and injectors unless the rule below moves them. Injectors always run before interceptors and handlers, on unary RPCs, streaming RPCs and plain HTTP handlers alike.
+
+The rule for injectors: when a plugin is registered before one of its dependencies, all of the dependency's injectors are moved up to just before the plugin's first injector. Nothing else moves and nothing moves later. A moved injector overtakes everything registered between the dependent plugin and it, including application injectors and plugins unrelated to both: with `d` depending on `a`, registering `d`, an application injector, an unrelated plugin `u`, then `a` runs the injectors as `a`, `d`, application, `u`. The ones that did not move keep their order.
+
+An injector that the application adds itself with `prefab.WithRequestConfig` has no dependencies and is never moved, so add it after the plugins whose context it reads:
+
+```go
+s := prefab.New(
+    prefab.WithPlugin(oauthPlugin),   // depends on auth; registered first, still runs after it
+    prefab.WithPlugin(auth.Plugin()),
+    prefab.WithRequestConfig(tenantFromBearer), // reads auth's and oauth's context, so it comes after both
+)
+```
+
+In v0.7.0 and earlier, injectors ran strictly in registration order, and on v0.7.0 the oauth plugin lost its scopes when it was registered before the auth plugin. See the [upgrade guide](upgrading-0.7.md#behaviour-changes-scopes).
+
+If you write a plugin:
+
+- Name every plugin your injector, interceptor or handler needs in `Deps()` (or `OptDeps()`): that is what orders the injectors, and what makes a missing plugin a startup error.
+- `Deps()` and `OptDeps()` are called while the server is built (`prefab.New`) as well as at start, so they must not depend on `Init` having run.
+- Give the plugin a non-empty `Name()`. A plugin with an empty name cannot be told apart from the application, and its injectors are not ordered.
+
 ## Common Plugins
 
 ### Authentication (auth)
