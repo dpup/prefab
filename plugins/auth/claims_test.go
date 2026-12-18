@@ -10,6 +10,7 @@ import (
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
+	"github.com/dpup/prefab/internal/keyring"
 	"github.com/dpup/prefab/serverutil"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -727,7 +728,9 @@ func TestAuthPlugin_UsesSigningKey_hmacEquivalentKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := &AuthPlugin{resolvedSigningKey: tt.authKey}
+			ring, err := keyring.New(tt.authKey)
+			require.NoError(t, err)
+			p := &AuthPlugin{resolvedSigningKeys: ring}
 			assert.Equal(t, tt.equivalent, p.UsesSigningKey(tt.other))
 			if len(tt.other) > 0 {
 				// The claim itself: equivalent means the signatures are the same.

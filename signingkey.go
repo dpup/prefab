@@ -547,6 +547,8 @@ func ResolveSigningKey(ctx context.Context, spec SigningKeySpec, key []byte, isS
 	}
 	if ephemeral {
 		warnEphemeralSigningKey(ctx, spec)
+	} else {
+		warnCommaSeparatedSigningKey(ctx, spec, [][]byte{key})
 	}
 	return key, nil
 }

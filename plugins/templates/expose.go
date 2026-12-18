@@ -170,6 +170,7 @@ func configStrings(key string) []string {
 // the rule does not depend on which plugins a binary happens to link.
 var builtinSecrets = []string{
 	"auth.signingKey",
+	"auth.signingKeys",
 	"auth.magiclink.signingKey",
 	"auth.google.secret",
 	"email.smtp.password",
