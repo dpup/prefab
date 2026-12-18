@@ -27,6 +27,7 @@ upload:
   maxFiles: 10        # files per request
   maxMemory: 4194304  # bytes per request (4MB)
   maxFileSize: 0      # bytes per file; 0 = limited only by maxMemory
+  downloadCacheControl: "private, no-cache"  # see Caching
   validTypes:
     - image/jpeg
     - image/png
@@ -42,6 +43,7 @@ upload.Plugin(
     upload.WithMaxFiles(5),
     upload.WithMaxMemory(16 << 20),
     upload.WithMaxFileSize(8 << 20),
+    upload.WithDownloadCacheControl("private, no-cache"),
 )
 ```
 
@@ -195,6 +197,159 @@ const result = await response.json();
 const downloadUrl = `/download/${uploadPath}`;
 ```
 
+Images can be used directly, e.g. `<img src={downloadUrl}>`. Other files are
+sent as downloads. See [Download Responses](#download-responses).
+
+## Allowed Types
+
+`upload.validTypes` (or `upload.WithValidTypes`) lists the content types that
+may be uploaded. Entries are compared case-insensitively, surrounding
+whitespace is trimmed and parameters are ignored, so `Text/HTML` and
+`text/html; charset=utf-8` both mean `text/html`.
+
+- **The type is detected from the file's content** with Go's
+  `http.DetectContentType`. The client's filename and the part's `Content-Type`
+  header are ignored.
+- **The stored extension comes from the detected type** using a fixed table in
+  the plugin (`image/jpeg` is always `.jpg`, `text/html` always `.html`), never
+  from the client's filename and never from the host's MIME database.
+- Only types the detector reports can match. In particular `image/svg+xml`,
+  `text/javascript`, `text/css` and `application/json` never match: SVG is
+  detected as `text/xml` or `text/plain`, and scripts, style sheets and JSON as
+  `text/plain`. The same goes for types Go's detector does not implement, such
+  as `audio/basic` and `image/avif`. The server logs a startup warning for
+  entries that can never match.
+
+**Keep the list to what you need, and prefer passive formats** (the default
+raster images, PDF, audio, video, archives). The server logs a startup warning
+when the list contains a type that can carry active content:
+
+| Type | Why it is risky |
+| --- | --- |
+| `text/html` | HTML runs script |
+| `text/xml` | includes SVG and XHTML, which run script |
+| `text/plain` | everything textual without a signature: JavaScript, CSS, bare SVG and HTML fragments |
+| `application/wasm`, `application/postscript` | executable formats |
+| `application/octet-stream` | anything the detector does not recognise |
+
+Downloads through the plugin are safe for all of these (see below). The
+warning is there because the stored bytes are dangerous to anything *else* that
+serves them: a CDN or bucket in front of the same storage, a static file
+server, or another handler that reads the backend. If you allow such types,
+serve the files only through the plugin's download endpoint, or apply the same
+headers wherever else they are served.
+
+## Download Responses
+
+Uploaded files are attacker-controlled content served from your application's
+origin, so the download endpoint is restrictive for every file, whatever types
+are allowed:
+
+| Stored extension | `Content-Type` | `Content-Disposition` |
+| --- | --- | --- |
+| `.jpg` `.jpeg` `.jpe` `.jfif` `.png` `.gif` `.webp` `.bmp` `.ico` | the image type | `inline` |
+| `.pdf`, `.txt`, audio (`.mp3` `.wav` `.ogg` `.aiff` `.mid`), video (`.mp4` `.webm` `.avi`), fonts, `.zip` `.gz` `.rar` | the real type | `attachment` |
+| anything else, including `.html`, `.xml`, `.svg`, `.js`, `.css`, `.wasm`, `.ps`, unknown or missing extensions | `application/octet-stream` | `attachment` |
+
+Every response from the endpoint, errors included, also carries:
+
+- `X-Content-Type-Options: nosniff`, so the browser uses the type above and
+  never guesses one from the bytes;
+- `Content-Security-Policy: default-src 'none'; sandbox`, so that even if a
+  browser did render the response as a document, it could not run script, load
+  anything or act with the application's origin.
+
+What this means in practice:
+
+- Only raster images are displayed in place. They work in `<img>` and when
+  opened directly.
+- Audio, video and fonts keep their real type, so `<audio>`, `<video>` and
+  `@font-face` work (`Content-Disposition` only applies to navigations), and
+  single `Range` requests are supported for seeking. Opening such a URL
+  directly downloads the file.
+- PDFs download instead of opening in the browser's viewer. **There is no
+  option to serve additional types inline in this release.** The inline list
+  is fixed to raster images; if you need, say, PDFs to open in the browser,
+  serve them from a handler of your own (preferably on a separate origin that
+  holds no session), reading from the same backend.
+- HTML, SVG, XML and anything unrecognised are always downloads typed
+  `application/octet-stream`. They cannot be rendered, and cannot be used from
+  a page as `<script>`, a style sheet or an `<img>`. If you need to show
+  user-supplied SVG, sanitise it server-side and convert it to PNG, or serve
+  it from a separate origin that holds no session.
+- A file that is at once a valid image and valid script or markup (a
+  "polyglot") is stored and served as the image it was detected as, and is
+  inert under these headers.
+- The type is chosen from the stored extension and a table inside the plugin,
+  so it is the same on every operating system.
+- The download filename is the stored name (`<hash>.<ext>`) reduced to
+  `[A-Za-z0-9._-]`. The original filename is not kept.
+
+- Downloads are never gzip-compressed by the server, even when the client
+  sends `Accept-Encoding: gzip`: the bytes sent are the bytes stored. `Range`
+  offsets and the `ETag` therefore mean the same for every client. (Handlers
+  of your own that serve ranges can do the same with
+  `serverutil.UncompressedWriter(r.Context(), w)`.)
+
+### Caching
+
+By default, successful downloads are sent with `Cache-Control: private,
+no-cache` and a strong `ETag`:
+
+- `private` keeps files out of shared caches (proxies, CDNs), which cannot know
+  who may read them.
+- `no-cache` lets the browser keep its copy but requires it to revalidate with
+  the server before each use. Revalidation is an ordinary request: it goes
+  through the authz check, so a user who lost access or logged out gets an
+  error rather than the cached file, and everyone else gets a bodiless `304`.
+- The `ETag` is the file's content hash, taken from the stored name. A
+  revalidation whose `If-None-Match` matches is answered with `304` straight
+  after the authz check, **without reading the file from the backend**, so
+  revalidating costs one authorization and no storage access.
+
+Error responses are always sent with `Cache-Control: no-store`. A `416` (a
+`Range` that cannot be satisfied) carries neither `Cache-Control` nor `ETag`.
+
+Two consequences of answering from the name:
+
+- The `304` means "your copy is the content this path names". It is sent
+  whether or not the backend still has the file, so deleting a file from
+  storage does not evict copies that browsers already hold; they keep
+  revalidating successfully. A request without a matching `If-None-Match` gets
+  a `404` as usual.
+- A name of 64 lower-case hex digits (plus extension) is taken to be the
+  SHA-256 of the file's content. If you place files in the backend yourself,
+  either follow that rule or use names of another shape; for those the `ETag`
+  is computed from the bytes on each request.
+
+#### Choosing another policy
+
+`upload.downloadCacheControl` (or `upload.WithDownloadCacheControl`) replaces
+the header for successful downloads:
+
+```go
+// Files anyone may read, with no authz on download: cache for a year.
+upload.WithDownloadCacheControl("public, max-age=31536000, immutable")
+```
+
+Paths are content-addressed, so this is correct for the bytes: a path never
+serves different content. What you trade away is control:
+
+| Value | Server is asked again | Use when |
+| --- | --- | --- |
+| `private, no-cache` (default) | before every use; re-authorized each time | downloads are access controlled |
+| `private, max-age=N` | after `N` seconds | access controlled, and a revocation may lag by `N` seconds in browsers that already hold the file |
+| `public, max-age=31536000, immutable` | never, until the entry expires; CDNs and proxies may serve it to anyone | every file may be read by anyone |
+| `no-store` | always, with a full transfer; nothing is kept on the user's disk | files too sensitive to leave in a browser cache |
+
+Once a response has been cached under a long `max-age`, removing the file or
+withdrawing a user's access does not take it back. A value with neither
+`private` nor `no-store` lets shared caches keep the file; the server logs a
+startup warning for such a value when the authz plugin is installed, and
+refuses to start if the value is empty or not printable ASCII.
+
+If you put a CDN in front of the download endpoint, it must respect `private`.
+
 ## Authorization Integration
 
 The upload plugin integrates with authz for access control:
@@ -240,6 +395,8 @@ Files are stored under the SHA-256 hash of their contents:
   on download (see [Authorization Integration](#authorization-integration)),
   and only by that. Without authz, or another control in front of the download
   endpoint, a file can be fetched by anyone who can guess or learn its path
+- The extension is derived from the detected content type, not from the
+  uploaded filename
 
 ## Multiple File Upload
 

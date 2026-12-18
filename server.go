@@ -15,6 +15,7 @@ import (
 	"github.com/NYTimes/gziphandler"
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/logging"
+	"github.com/dpup/prefab/serverutil"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
@@ -287,7 +288,9 @@ func (s *Server) Start() error {
 		if r.ProtoMajor == 2 && isGRPCContentType(r.Header.Get("Content-Type")) {
 			grpcHandler.ServeHTTP(w, r)
 		} else {
-			httpHandler.ServeHTTP(w, r)
+			// Handlers that must send their bytes unchanged (byte ranges, strong
+			// ETags) reach past the gzip layer with serverutil.UncompressedWriter.
+			httpHandler.ServeHTTP(w, r.WithContext(serverutil.WithUncompressedWriter(r.Context(), w)))
 		}
 	})
 

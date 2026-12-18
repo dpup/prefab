@@ -72,6 +72,36 @@
 // the path. A path is not a secret or a capability. Who may read a file is
 // decided by the authz check on download, and only by that.
 //
+// # Types and downloads
+//
+// The type of an upload is detected from its content (http.DetectContentType)
+// and must be listed in upload.validTypes. The client's filename and declared
+// content type are ignored, and the stored extension follows from the detected
+// type.
+//
+// Uploaded files are untrusted content served from the application's origin,
+// so the download handler is restrictive whatever types are allowed. Only
+// raster images are served inline. Everything else is sent with
+// Content-Disposition: attachment, and anything a browser could execute (HTML,
+// XML and SVG, scripts, style sheets, unknown extensions) is typed
+// application/octet-stream. Every response carries X-Content-Type-Options:
+// nosniff and a sandboxing Content-Security-Policy. The Content-Type comes from
+// a table in this package keyed by the stored extension, never from the host's
+// MIME database. There is no option to serve further types inline (PDF, for
+// example) in this release. See contenttype.go.
+//
+// Downloads are never compressed by the server's gzip layer: the bytes sent
+// are the bytes stored, so byte ranges and the entity tag mean the same thing
+// for every client.
+//
+// Downloads are sent with an ETag and, by default, "Cache-Control: private,
+// no-cache", so browsers revalidate (and are re-authorized) before reusing a
+// copy. The ETag is the content hash taken from the stored name, so a
+// revalidation that matches is answered with 304 after the authorization
+// check and without reading the file from the backend. Applications whose
+// files are public can choose another policy with upload.downloadCacheControl
+// (WithDownloadCacheControl).
+//
 // # Authorization
 //
 // The plugin optionally integrates with the authz plugin to enforce access
@@ -86,6 +116,7 @@
 package upload
 
 import (
+	"bytes"
 	context "context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -94,15 +125,18 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/internal/config"
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/authz"
+	"github.com/dpup/prefab/serverutil"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -140,6 +174,12 @@ func init() {
 			Default:     0,
 		},
 		prefab.ConfigKeyInfo{
+			Key:         "upload.downloadCacheControl",
+			Description: "Cache-Control header for successful downloads; keep \"private\" unless every file may be read by anyone",
+			Type:        "string",
+			Default:     defaultDownloadCacheControl,
+		},
+		prefab.ConfigKeyInfo{
 			Key:         "upload.validTypes",
 			Description: "Allowed MIME types for uploads",
 			Type:        "[]string",
@@ -174,6 +214,13 @@ func WithBackend(be Backend) UploadOption {
 
 // WithValidTypes configures the valid file types that can be uploaded.
 // Overriding any values from the configuration.
+//
+// Types are matched against the type detected from the file's content, so only
+// types http.DetectContentType reports can match. Allowing types that can
+// carry active content (text/html, text/xml, text/plain,
+// application/octet-stream and similar) logs a warning at startup: downloads
+// through this plugin stay safe, but the stored files are dangerous to anything
+// else that serves them.
 func WithValidTypes(types ...string) UploadOption {
 	return func(p *UploadPlugin) {
 		p.validTypes = types
@@ -207,6 +254,29 @@ func WithMaxMemory(n int64) UploadOption {
 func WithMaxFileSize(n int64) UploadOption {
 	return func(p *UploadPlugin) {
 		p.maxFileSize = n
+	}
+}
+
+// WithDownloadCacheControl sets the Cache-Control header sent with successful
+// downloads, overriding upload.downloadCacheControl. Error responses are
+// always "no-store".
+//
+// The default, "private, no-cache", lets a browser keep its copy but makes it
+// revalidate before every use. Revalidation is an ordinary request: it is
+// authorized first, and answered with a 304 without reading the file. Keep the
+// default whenever downloads are access controlled.
+//
+// Stored paths name their content, so for files that anyone may read a value
+// such as "public, max-age=31536000, immutable" is correct and lets browsers
+// and CDNs serve them without contacting the server again. The price is that
+// the server is no longer asked: once a copy is cached, removing the file or
+// withdrawing somebody's access does not take it back until the cache entry
+// expires. A value without "private" or "no-store" also lets shared caches
+// keep the file and serve it to anyone; Init logs a warning for such a value
+// when the authz plugin is installed.
+func WithDownloadCacheControl(value string) UploadOption {
+	return func(p *UploadPlugin) {
+		p.downloadCacheControl = value
 	}
 }
 
@@ -253,6 +323,9 @@ type UploadPlugin struct {
 
 	// The valid file types that can be uploaded.
 	validTypes []string
+
+	// Cache-Control header for successful downloads.
+	downloadCacheControl string
 
 	// Backend that stores the uploaded files.
 	be Backend
@@ -303,16 +376,18 @@ func (p *UploadPlugin) resolveConfig() {
 	p.maxMemory = prefab.Config.Int64("upload.maxMemory")
 	p.maxFileSize = prefab.Config.Int64("upload.maxFileSize")
 	p.validTypes = prefab.Config.Strings("upload.validTypes")
+	p.downloadCacheControl = prefab.Config.String("upload.downloadCacheControl")
 
 	for _, opt := range p.opts {
 		opt(p)
 	}
+	p.validTypes = normalizeTypes(p.validTypes)
 	p.resolved.Store(true)
 }
 
-// validateLimits rejects limits that would either disable uploads entirely or
-// not mean what they say.
-func (p *UploadPlugin) validateLimits() error {
+// validateSettings rejects limits that would either disable uploads entirely
+// or not mean what they say, and a download Cache-Control that cannot be sent.
+func (p *UploadPlugin) validateSettings() error {
 	if p.maxFiles <= 0 {
 		return errors.Codef(codes.FailedPrecondition,
 			"upload: upload.maxFiles must be greater than zero, got %d", p.maxFiles)
@@ -330,7 +405,7 @@ func (p *UploadPlugin) validateLimits() error {
 			"upload: upload.maxFileSize (%d) is larger than upload.maxMemory (%d), which caps the whole request; raise upload.maxMemory or lower upload.maxFileSize",
 			p.maxFileSize, p.maxMemory)
 	}
-	return nil
+	return validateCacheControl(p.downloadCacheControl)
 }
 
 // From prefab.OptionProvider.
@@ -341,7 +416,7 @@ func (p *UploadPlugin) validateLimits() error {
 // configuration: with a panic from prefab.New. Init only runs at Start.
 func (p *UploadPlugin) ServerOptions() []prefab.ServerOption {
 	p.resolveConfig()
-	if err := p.validateLimits(); err != nil {
+	if err := p.validateSettings(); err != nil {
 		panic("prefab: invalid upload plugin configuration: " + err.Error())
 	}
 	return []prefab.ServerOption{
@@ -353,7 +428,7 @@ func (p *UploadPlugin) ServerOptions() []prefab.ServerOption {
 // From prefab.InitializablePlugin.
 func (p *UploadPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	p.resolveConfig()
-	if err := p.validateLimits(); err != nil {
+	if err := p.validateSettings(); err != nil {
 		return err
 	}
 	if az := r.Get(authz.PluginName); az != nil {
@@ -367,7 +442,44 @@ func (p *UploadPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	if p.be == nil {
 		return errors.NewC("upload: no backend configured", codes.Internal)
 	}
+	// Init may be given a context without a logger, in tests for instance.
+	logCtx := logging.EnsureLogger(ctx)
+	for _, w := range validTypeWarnings(p.validTypes) {
+		logging.Warn(logCtx, w)
+	}
+	if w := cacheControlWarning(p.downloadCacheControl, p.az != nil); w != "" {
+		logging.Warn(logCtx, w)
+	}
 	return nil
+}
+
+// validTypeWarnings returns the startup warnings for the configured upload
+// types: types that can carry active content, and types that can never match.
+func validTypeWarnings(validTypes []string) []string {
+	var active, dead []string
+	for _, t := range validTypes {
+		if _, ok := storedExtensions[t]; !ok {
+			dead = append(dead, t)
+		} else if note, ok := activeTypeNotes[t]; ok {
+			active = append(active, fmt.Sprintf("%s (%s)", t, note))
+		}
+	}
+	sort.Strings(active)
+	sort.Strings(dead)
+
+	var warnings []string
+	if len(active) > 0 {
+		warnings = append(warnings, "upload: upload.validTypes allows active content: "+strings.Join(active, "; ")+
+			". Downloads through this plugin are safe: these files are only ever sent as attachments, typed application/octet-stream or text/plain, never rendered. "+
+			"The stored files are still dangerous to anything else that serves them (a CDN, bucket or static file server reading the same storage). "+
+			"Remove these types unless you need them.")
+	}
+	if len(dead) > 0 {
+		warnings = append(warnings, "upload: upload.validTypes contains types that will never match: "+strings.Join(dead, ", ")+
+			". Uploads are checked against the type detected from the file's content (http.DetectContentType), which does not report these. "+
+			"For example, SVG is detected as text/xml or text/plain, and JavaScript and CSS as text/plain.")
+	}
+	return warnings
 }
 
 // Handles the multipart form data and forwards to the upload service.
@@ -441,32 +553,6 @@ func (p *UploadPlugin) handleUpload(r *http.Request) (any, error) {
 
 	logging.Infow(ctx, "upload: files uploaded", "files", resp.Files)
 	return resp, nil
-}
-
-// canonicalExtensions maps content types to a stable, preferred file
-// extension. mime.ExtensionsByType returns extensions in an order that depends
-// on the host's mime database (e.g. "image/jpeg" may resolve to ".jfif" before
-// ".jpg"), which makes generated upload paths non-deterministic across
-// environments. Pinning the common types keeps stored paths stable.
-var canonicalExtensions = map[string]string{
-	"image/jpeg": ".jpg",
-	"image/png":  ".png",
-	"image/gif":  ".gif",
-	"image/webp": ".webp",
-}
-
-// canonicalExtension returns a deterministic file extension for the given
-// content type. Known types use a pinned extension; anything else falls back to
-// the first extension reported by the mime package.
-func canonicalExtension(contentType string) (string, error) {
-	if ext, ok := canonicalExtensions[contentType]; ok {
-		return ext, nil
-	}
-	exts, err := mime.ExtensionsByType(contentType)
-	if err != nil || len(exts) == 0 {
-		return "", errors.NewC("upload: error detecting file type", codes.InvalidArgument)
-	}
-	return exts[0], nil
 }
 
 // uploadedFile is one validated file part of an upload request.
@@ -633,17 +719,13 @@ func (p *UploadPlugin) readFilePart(part io.Reader, name string, limit int64, st
 		return uploadedFile{}, p.fileTooLarge(limit)
 	}
 
-	contentType := http.DetectContentType(head)
-	if strings.Contains(contentType, ";") {
-		contentType = strings.Split(contentType, ";")[0]
-	}
+	contentType := detectContentType(head)
 	if !slices.Contains(p.validTypes, contentType) {
 		return uploadedFile{}, errors.NewC("upload: invalid file type: "+contentType, codes.InvalidArgument)
 	}
-	ext, err := canonicalExtension(contentType)
-	if err != nil {
-		return uploadedFile{}, err
-	}
+	// The stored extension follows from the detected type alone. It decides
+	// how the file is served later, so it must never come from the client.
+	ext := storedExtension(contentType)
 
 	data := append(store.next(), head...)
 	for !complete {
@@ -714,26 +796,90 @@ func (p *UploadPlugin) bodyReadError(err error) error {
 
 func (p *UploadPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 	p.resolveConfig()
-	if r.Method != http.MethodGet {
-		writeTextError(w, r, errors.NewC("upload: method not allowed", codes.Unimplemented))
-		return
-	}
-	if !strings.HasPrefix(r.URL.Path, p.getDownloadPrefix()) {
-		writeTextError(w, r, errors.NewC("upload: path not allowed", codes.InvalidArgument))
+	// Downloads are never gzip-encoded by the server. A byte range is an
+	// offset into the stored file and the ETag names the stored bytes; both
+	// would be wrong for a compressed copy (the gzip layer would send a 206
+	// whose body is a compressed fragment, under the same strong ETag as the
+	// plain file). Most uploads are already compressed formats in any case.
+	w = serverutil.UncompressedWriter(r.Context(), w)
+	setDownloadSecurityHeaders(w)
+
+	filePath, name, err := p.authorizeDownload(r)
+	if err != nil {
+		writeTextError(w, r, err)
 		return
 	}
 
-	filePath := r.URL.Path[len(p.getDownloadPrefix()):]
+	// From here on the caller is authorized.
+	h := w.Header()
+
+	// Files stored by this plugin are named after the SHA-256 of their
+	// content, so the name is the entity tag and a revalidation can be
+	// answered without fetching the file. The 304 says "the copy you hold is
+	// the content this path names", which is true whether or not the backend
+	// still has the file.
+	etag := nameETag(name)
+	if etag != "" && ifNoneMatchNames(r, etag) {
+		h.Set("Cache-Control", p.downloadCacheControl)
+		h.Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	data, err := p.be.Get(filePath)
+	if err != nil {
+		writeTextError(w, r, clientSafeError(r.Context(), err, "upload: error reading file"))
+		return
+	}
+	if etag == "" {
+		// Not a name this plugin produced, so it says nothing about the
+		// content. Derive the tag from the bytes.
+		etag = contentETag(data)
+	}
+
+	logging.Infow(r.Context(), "upload: downloading file", "file", filePath)
+
+	// The type and disposition follow from the stored extension and the
+	// plugin's own tables. See contenttype.go.
+	contentType, disposition := downloadHeaders(name)
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Disposition", disposition)
+	h.Set("Cache-Control", p.downloadCacheControl)
+	h.Set("ETag", etag)
+
+	// ServeContent answers the remaining conditional requests and single byte
+	// ranges, which media elements need for seeking. A request for several
+	// ranges would be answered as multipart/byteranges, replacing the
+	// Content-Type chosen here, so it is served in full instead. (For a range
+	// that cannot be satisfied ServeContent sends a 416 and, like any error it
+	// writes, removes Cache-Control and ETag from it.)
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		r = r.Clone(r.Context())
+		r.Header.Del("Range")
+	}
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+}
+
+// authorizeDownload validates a download request and checks that the caller
+// may read the file it names. It returns the file's storage path and its name
+// (the last path segment).
+func (p *UploadPlugin) authorizeDownload(r *http.Request) (filePath, name string, err error) {
+	if r.Method != http.MethodGet {
+		return "", "", errors.NewC("upload: method not allowed", codes.Unimplemented)
+	}
+	if !strings.HasPrefix(r.URL.Path, p.getDownloadPrefix()) {
+		return "", "", errors.NewC("upload: path not allowed", codes.InvalidArgument)
+	}
+
+	filePath = r.URL.Path[len(p.getDownloadPrefix()):]
 	parts := strings.Split(filePath, "/")
 	if len(parts) != 3 {
-		writeTextError(w, r, errors.NewC("upload: invalid file path", codes.InvalidArgument))
-		return
+		return "", "", errors.NewC("upload: invalid file path", codes.InvalidArgument)
 	}
 	// http.ServeMux normally cleans ".." out of the URL path, but don't rely on
 	// it: every segment must be a single, literal path component.
 	if err := validatePathSegments(parts...); err != nil {
-		writeTextError(w, r, err)
-		return
+		return "", "", err
 	}
 
 	if p.az != nil {
@@ -746,20 +892,20 @@ func (p *UploadPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 			Info:          "Upload",
 		})
 		if err != nil {
-			writeTextError(w, r, err)
-			return
+			return "", "", err
 		}
 	}
+	return filePath, parts[2], nil
+}
 
-	data, err := p.be.Get(filePath)
-	if err != nil {
-		writeTextError(w, r, clientSafeError(r.Context(), err, "upload: error reading file"))
-		return
-	}
-
-	logging.Infow(r.Context(), "upload: downloading file", "file", filePath)
-	w.Header().Set("Content-Type", mime.TypeByExtension(filePath))
-	w.Write(data)
+// setDownloadSecurityHeaders sets the headers that every response from the
+// download endpoint carries, errors included. The server's security middleware
+// normally adds nosniff too; setting it here means downloads do not depend on
+// how the server is assembled.
+func setDownloadSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", downloadCSP)
 }
 
 func (p *UploadPlugin) getDownloadPrefix() string {
@@ -772,7 +918,10 @@ func (p *UploadPlugin) getDownloadPrefix() string {
 func writeTextError(w http.ResponseWriter, r *http.Request, err error) {
 	logging.Errorw(r.Context(), "upload: error", "error", err)
 
-	w.Header().Set("Content-Type", "text/plain")
+	// Errors are specific to the caller (not found for one user may be a file
+	// for another), so they are never cached.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(errors.HTTPStatusCode(err))
 	w.Write([]byte(err.Error()))
 }
