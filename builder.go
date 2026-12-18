@@ -95,7 +95,7 @@ func newBuilder(opts ...ServerOption) *builder {
 	// option replaces it, so the error is kept until the options have run.
 	b.tlsMinVersion, b.tlsMinVersionErr = parseTLSMinVersion(Config.String("server.tls.minVersion"))
 	if b.tlsMinVersionErr != nil {
-		b.tlsMinVersion = tls.VersionTLS12
+		b.tlsMinVersion = defaultTLSMinVersion
 	}
 	for _, opt := range opts {
 		opt(b)
@@ -283,6 +283,7 @@ func (b *builder) build() *Server {
 	b.configInjectors = append([]ConfigInjector{cookieModeInjector(b.resolveCookieMode(ctx))}, b.configInjectors...)
 
 	b.errorPresenter.warnIfExposing(ctx)
+	b.warnIfTLS12(ctx)
 
 	s := &Server{
 		baseContext: ctx,
@@ -370,7 +371,7 @@ func (b *builder) buildGatewayOpts() []grpc.DialOption {
 		// Tell the gRPC server what the client negotiated, see tlsForwardHeader.
 		b.tlsForwarder = newTLSForwarder()
 		opts = append(opts,
-			grpc.WithTransportCredentials(clientTLSFromFile(b.certFile, b.tlsMinVersion)),
+			grpc.WithTransportCredentials(clientTLSFromFile(b.certFile)),
 			grpc.WithChainUnaryInterceptor(b.tlsForwarder.unaryClientInterceptor),
 			grpc.WithChainStreamInterceptor(b.tlsForwarder.streamClientInterceptor))
 	} else {
@@ -482,17 +483,21 @@ func WithTLS(certFile, keyFile string) ServerOption {
 }
 
 // WithTLSMinVersion sets the minimum TLS version the server accepts:
-// tls.VersionTLS12 (the default) or tls.VersionTLS13. Zero keeps the default
-// (`server.tls.minVersion`, or TLS 1.2). Any other version is rejected at
+// tls.VersionTLS13 (the default) or tls.VersionTLS12. Zero keeps the default
+// (`server.tls.minVersion`, or TLS 1.3). Any other version is rejected at
 // startup when TLS is enabled. The value is neither used nor checked unless
 // TLS is enabled (WithTLS or `server.tls.*`).
 //
-// Go negotiates the hybrid post-quantum key exchange X25519MLKEM768 only on
-// TLS 1.3 connections. With the default minimum, a client that only offers
-// TLS 1.2 still connects, with a classical key exchange. Require TLS 1.3 if
-// every client supports it.
+// Go negotiates the hybrid post-quantum key exchanges (X25519MLKEM768 and
+// friends) only on TLS 1.3 connections. With the default minimum, a client
+// that only offers TLS 1.2 fails the handshake with a protocol_version alert.
+// Pass tls.VersionTLS12 only if you have such clients: they connect with a
+// classical key exchange, and the server logs a warning at startup. The
+// tls.version field of the request log shows whether such clients still
+// exist; to tell which ones, read TLSInfoFromContext next to whatever
+// identifies a client in your application.
 //
-// Config key: `server.tls.minVersion` ("1.2" or "1.3").
+// Config key: `server.tls.minVersion` ("1.3" or "1.2").
 func WithTLSMinVersion(version uint16) ServerOption {
 	return func(b *builder) {
 		if version == 0 {
@@ -832,8 +837,21 @@ func serverTLSFromFile(cert, key string, minVersion uint16) credentials.Transpor
 	return credentials.NewTLS(tlsConfig)
 }
 
+// loopbackClientTLSConfig returns the TLS config of the Gateway's loopback
+// client, which only ever connects to this server. It requires TLS 1.3
+// whatever minimum the server accepts from other clients: the server always
+// supports it, so there is nothing to be compatible with.
+func loopbackClientTLSConfig(roots *x509.CertPool) *tls.Config {
+	tlsConfig := safeTLSConfig()
+	tlsConfig.RootCAs = roots
+	return tlsConfig
+}
+
+// clientTLSFromFile returns the credentials of the Gateway's loopback client,
+// see loopbackClientTLSConfig.
+//
 // Based on credentials.NewClientTLSFromFile.
-func clientTLSFromFile(cert string, minVersion uint16) credentials.TransportCredentials {
+func clientTLSFromFile(cert string) credentials.TransportCredentials {
 	b, err := os.ReadFile(cert)
 	if err != nil {
 		panic(err)
@@ -842,14 +860,16 @@ func clientTLSFromFile(cert string, minVersion uint16) credentials.TransportCred
 	if !cp.AppendCertsFromPEM(b) {
 		panic("Failed to append credentials")
 	}
-	tlsConfig := tlsConfigWithMinVersion(minVersion)
-	tlsConfig.RootCAs = cp
-	return credentials.NewTLS(tlsConfig)
+	return credentials.NewTLS(loopbackClientTLSConfig(cp))
 }
 
-// safeTLSConfig returns the base TLS config for servers and clients: TLS 1.2
-// minimum and HTTP/2. Use tlsConfigWithMinVersion to apply the configured
-// minimum version.
+// defaultTLSMinVersion is the minimum TLS version when neither
+// `server.tls.minVersion` nor WithTLSMinVersion says otherwise.
+const defaultTLSMinVersion = tls.VersionTLS13
+
+// safeTLSConfig returns the base TLS config for servers and clients: TLS 1.3
+// only, and HTTP/2. Use tlsConfigWithMinVersion to apply the configured
+// minimum version to a server.
 //
 // CurvePreferences is deliberately left nil so that Go's default key exchange
 // groups apply. Since Go 1.24 those include the hybrid post-quantum group
@@ -860,31 +880,42 @@ func clientTLSFromFile(cert string, minVersion uint16) credentials.TransportCred
 func safeTLSConfig() *tls.Config {
 	return &tls.Config{
 		NextProtos: []string{"h2"},
-		MinVersion: tls.VersionTLS12,
+		MinVersion: defaultTLSMinVersion,
 		MaxVersion: tls.VersionTLS13,
 	}
 }
 
 // tlsConfigWithMinVersion returns safeTLSConfig with the configured minimum
-// protocol version. Versions below TLS 1.2 are never used: anything other than
-// TLS 1.3 yields the TLS 1.2 baseline. Like safeTLSConfig it leaves
-// CurvePreferences and CipherSuites nil.
+// protocol version. TLS 1.2 is only accepted when it is asked for by exactly
+// that value: anything else, including zero and versions below TLS 1.2,
+// yields the TLS 1.3 default. Like safeTLSConfig it leaves CurvePreferences
+// and CipherSuites nil.
 func tlsConfigWithMinVersion(minVersion uint16) *tls.Config {
 	cfg := safeTLSConfig()
-	if minVersion == tls.VersionTLS13 {
-		cfg.MinVersion = tls.VersionTLS13
+	if minVersion == tls.VersionTLS12 {
+		cfg.MinVersion = tls.VersionTLS12
 	}
 	return cfg
 }
 
+// warnIfTLS12 logs a startup warning when the server terminates TLS and has
+// been configured to accept TLS 1.2.
+func (b *builder) warnIfTLS12(ctx context.Context) {
+	if b.isSecure() && b.tlsMinVersion == tls.VersionTLS12 {
+		logging.Warn(ctx, "⚠️  TLS 1.2 is accepted (server.tls.minVersion / WithTLSMinVersion). TLS 1.2 connections "+
+			"use a classical key exchange, without the hybrid post-quantum groups of TLS 1.3. The tls.version field of "+
+			"the request log shows whether TLS 1.2 is still in use, and for which methods; remove the setting once it is not.")
+	}
+}
+
 // parseTLSMinVersion maps the `server.tls.minVersion` config value to a
-// crypto/tls version constant.
+// crypto/tls version constant. An unset or blank value is the default.
 func parseTLSMinVersion(v string) (uint16, error) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "1.2", "tls1.2":
+	case "", "1.3", "tls1.3":
+		return defaultTLSMinVersion, nil
+	case "1.2", "tls1.2":
 		return tls.VersionTLS12, nil
-	case "1.3", "tls1.3":
-		return tls.VersionTLS13, nil
 	}
 	return 0, errors.Codef(codes.FailedPrecondition, `must be "1.2" or "1.3" (older TLS versions are not supported), got: %q`, v)
 }

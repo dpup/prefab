@@ -940,27 +940,65 @@ server:
   tls:
     certFile: ./certs/cert.pem
     keyFile: ./certs/key.pem
-    minVersion: "1.3"   # "1.2" (default) or "1.3"
+    # minVersion: "1.2"   # only for clients that cannot do TLS 1.3; default "1.3"
 ```
 
 ```go
 prefab.New(
     prefab.WithTLS("./certs/cert.pem", "./certs/key.pem"),
-    prefab.WithTLSMinVersion(tls.VersionTLS13),
+    // prefab.WithTLSMinVersion(tls.VersionTLS12), // only for TLS 1.2 clients
 )
 ```
 
-The minimum version is TLS 1.2 by default. Versions below 1.2 cannot be
-enabled; with TLS on, the server refuses to start. The setting is not checked
-when TLS is off, and `WithTLSMinVersion(0)` keeps the default.
+The minimum version is TLS 1.3 by default. A client that can only speak
+TLS 1.2 fails the handshake: the server answers its ClientHello with a fatal
+`protocol_version` alert, which clients report along the lines of
+`remote error: tls: protocol version not supported` (Go) or
+`tlsv1 alert protocol version`, SSL alert number 70 (OpenSSL, and curl as
+error 35). No request reaches the application, so there is no request log; Go's
+`net/http` writes a line to the standard logger, for example
+`http: TLS handshake error from <addr>: tls: client offered only unsupported versions: [303 302 301]`.
+The list is what that client offered, so it differs between clients (`[303]`
+for one pinned to TLS 1.2; `303` is TLS 1.2).
+
+To keep accepting TLS 1.2, set `server.tls.minVersion: "1.2"` or
+`prefab.WithTLSMinVersion(tls.VersionTLS12)`. The server then logs a warning at
+startup. The `tls.version` field of the request log (see
+[below](#checking-the-negotiated-key-exchange)) shows whether TLS 1.2 is still
+in use and for which methods. It does not say who the client is: the request
+log does not identify callers, and for calls through the Gateway its peer
+address is the Gateway's loopback connection. To identify them, read
+`prefab.TLSInfoFromContext` in an interceptor or handler and log it next to
+whatever identifies a client in your application (the authenticated identity,
+an API key id, your own request logging).
+
+Versions below 1.2 cannot be enabled; with TLS on, the server refuses to
+start. The setting is not checked when TLS is off, and `WithTLSMinVersion(0)`
+keeps the default. The option takes precedence over the config key.
+
+Quote the value in YAML (`minVersion: "1.2"`). An unquoted number is read as a
+float, so `minVersion: 1.20` is the number 1.2 and accepts TLS 1.2 without
+saying so, just as `1.30` means 1.3.
+
+The Gateway's own loopback connection to the gRPC server always requires
+TLS 1.3, whatever minimum is configured for clients.
+
+The minimum applies to every TLS connection that ends at prefab. Behind a
+proxy or load balancer that terminates TLS and forwards plain HTTP, it does
+not apply to anything: the proxy decides what clients may negotiate. Behind
+one that re-encrypts to a prefab server with TLS enabled, it applies to the
+proxy's backend connection, so the proxy must support TLS 1.3 towards its
+backends (or prefab must be set to `"1.2"`), and it still says nothing about
+the clients' connections to the proxy.
 
 **Post-quantum key exchange.** Since Go 1.24 the default key exchange groups
 include the hybrid post-quantum group `X25519MLKEM768`, so servers and clients
 built on prefab negotiate it automatically, but **only on TLS 1.3
-connections**. A client that negotiates TLS 1.2 gets a classical key exchange,
-which is exposed to "harvest now, decrypt later". Set `minVersion: "1.3"` when
-all of your clients support TLS 1.3 to rule that out. Certificates (RSA/ECDSA)
-remain classical either way.
+connections**. With `minVersion: "1.2"`, a client that negotiates TLS 1.2 gets
+a classical key exchange, which is exposed to "harvest now, decrypt later".
+The default minimum rules that out; it does not by itself guarantee a hybrid
+exchange, because a TLS 1.3 client that offers no hybrid group still gets a
+classical one. Certificates (RSA/ECDSA) remain classical either way.
 
 Prefab does not expose `CurvePreferences` or `CipherSuites`: leaving them unset
 is what keeps Go's maintained defaults, including the hybrid group, in effect.
@@ -1041,8 +1079,9 @@ Limits:
 This section tracks the crypto hardening work of
 [issue #51](https://github.com/dpup/prefab/issues/51): what has shipped, what
 in prefab is and is not resistant to an attacker with a large quantum computer,
-and what is left as future work. It describes prefab v0.7.0 built with the Go
-toolchain in `go.mod` (Go 1.26).
+and what is left as future work. It describes prefab v0.7.0, plus the
+unreleased changes marked as such in the table, built with the Go toolchain in
+`go.mod` (Go 1.26).
 
 ### Status
 
@@ -1057,13 +1096,15 @@ toolchain in `go.mod` (Go 1.26).
 | Argon2id is the default password hasher (`pwdauth.DefaultHasher`); bcrypt hashes still verify and are replaced on the next login when the account store implements `pwdauth.PasswordUpdater` | Shipped in 0.7.0 |
 | `gopkg.in/gomail.v2` replaced by `github.com/wneessen/go-mail`; mail is only sent over verified TLS unless `email.smtp.requireTLS` is `false` | Shipped in 0.7.0 |
 | The negotiated TLS version and key exchange group are reported for connections prefab terminates: `tls.version` and `tls.group` on the request log, and `prefab.TLSInfoFromContext` | Unreleased, planned for 0.8.0 |
+| TLS 1.3 is the default minimum for TLS prefab terminates; TLS 1.2 is an opt-in (`server.tls.minVersion: "1.2"`, `prefab.WithTLSMinVersion(tls.VersionTLS12)`) | Unreleased, planned for 0.8.0 |
 | HS256 stays the default for identity tokens | Decided, see below |
 | Opt-in asymmetric signing behind a signer/verifier interface, with a post-quantum algorithm as the target | Future work, not scheduled |
 
 Related hardening that shipped in 0.7.0 outside the issue's list:
 
-- `server.tls.minVersion: "1.3"` and `prefab.WithTLSMinVersion` let a
-  deployment refuse TLS 1.2 (the default minimum is still TLS 1.2).
+- `server.tls.minVersion` and `prefab.WithTLSMinVersion` let a deployment
+  choose the minimum TLS version. In 0.7.0 the default minimum is TLS 1.2; the
+  next release makes it TLS 1.3 (see the table above).
 - Identity tokens are bound to an audience (`auth.audience`,
   `auth.WithAudience`; the default is the server `address`) and must carry
   `sub` and `jti`. Magic-link tokens carry the JWT type `magiclink+jwt`, so the
@@ -1121,11 +1162,16 @@ Related hardening that shipped in 0.7.0 outside the issue's list:
 
 **Not quantum-safe today**
 
-- TLS 1.2 connections. The hybrid key exchanges exist only in TLS 1.3. Prefab
-  accepts TLS 1.2 by default, and a peer that negotiates it gets a classical
-  key exchange, which is exposed to "record now, decrypt later". Set
-  `server.tls.minVersion: "1.3"` (or `prefab.WithTLSMinVersion`) when every
-  client supports TLS 1.3; see [TLS Configuration](#tls-configuration).
+- TLS 1.2 connections. The hybrid key exchanges exist only in TLS 1.3, so a
+  peer that negotiates TLS 1.2 gets a classical key exchange, which is exposed
+  to "record now, decrypt later". Prefab refuses TLS 1.2 by default; this
+  applies to deployments that opt back in with `server.tls.minVersion: "1.2"`
+  (or `prefab.WithTLSMinVersion(tls.VersionTLS12)`), and to prefab 0.7.0 and
+  earlier, where TLS 1.2 was accepted by default. See
+  [TLS Configuration](#tls-configuration).
+- TLS 1.3 connections with a peer that offers no hybrid group. Requiring
+  TLS 1.3 does not require a hybrid key exchange: such a peer connects with a
+  classical one. The `tls.group` field of the request log shows it.
 - TLS certificates. Server authentication uses the RSA or ECDSA certificates
   that certificate authorities issue today, whatever the key exchange. Building
   on a current Go release therefore does not make a deployment "post-quantum
@@ -1164,9 +1210,6 @@ None of the following is scheduled or implemented in 0.7.0.
 - **Post-quantum certificates.** Nothing for prefab to implement: it follows
   from moving the `go` directive to a release whose `crypto/tls` supports
   ML-DSA and from certificate authorities issuing such certificates.
-- **TLS 1.3 as the default minimum.** 0.7.0 adds the switch and keeps TLS 1.2
-  as the default; changing the default would be a breaking change for
-  deployments with TLS 1.2 clients.
 - **Signing key rotation.** Each signing key is a single value: changing
   `auth.signingKey` signs everyone out, and there is no way to accept tokens
   signed with a previous key during a rollover.
