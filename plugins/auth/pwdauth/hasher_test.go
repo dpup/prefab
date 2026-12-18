@@ -34,7 +34,11 @@ func TestArgon2idHasher_format(t *testing.T) {
 	assert.Equal(t, "argon2id", parts[1])
 	assert.Equal(t, "v=19", parts[2])
 	assert.Equal(t, "m=64,t=1,p=1", parts[3])
-	assert.NotContains(t, string(hashed), "pw$")
+	// The password itself is not stored. Compare whole fields: the salt and
+	// key are random base64, so a substring check would fail by chance.
+	for _, part := range parts {
+		assert.NotEqual(t, "pw", part)
+	}
 
 	// Salts are random: the same password hashes differently each time.
 	again, err := fastArgon2.Generate([]byte("pw"))
