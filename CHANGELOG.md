@@ -10,6 +10,7 @@ may change between minor versions).
 ### Security
 
 - A server that terminates TLS no longer accepts connections that cannot use a hybrid post-quantum key exchange because of their protocol version. TLS 1.3 clients that offer no hybrid group still connect with a classical key exchange; `tls.group` on the request log shows them.
+- `oauth.consentSigningKey` is registered as a secret config key, like the other signing keys, and it and `oauth.consentSigningKeys` are on the templates plugin's built-in deny list. Before, the consent key could be exposed to templates by listing it (or `oauth`) in `templates.exposeConfig` / `templates.WithExposedConfig`. Listing it is now a startup error, and a prefix entry skips it.
 
 ### Added
 
@@ -19,6 +20,10 @@ may change between minor versions).
 - Identity tokens carry a `kid` header derived from the signing key. A `kid` that names a configured key is verified against that key only; a token without one (issued by 0.7.0 or earlier), or with a `kid` prefab did not derive, is tried against each configured key. 0.7.0 accepts the new tokens with the same key.
 - `auth.TokenSigner` and `auth.WithTokenSigner`: identity tokens are signed and verified through an interface, with HS256 as the default implementation. Prefab validates expiry, issuer, audience, token type, `sub`, `jti`, `auth_time`, delegation claims and revocation after the signer returns, whatever the implementation.
 - `prefab.ConfigSigningKeys`, `prefab.ResolveSigningKeys`, `prefab.ValidateSigningKeys`, `prefab.MaxSigningKeys` and `SigningKeySpec.SigningKeysConfigKey`, for plugins whose own signing key should be rotatable.
+- Signing key rotation for the remaining signing keys. New config keys `auth.magiclink.signingKeys`, `server.csrfSigningKeys` and `oauth.consentSigningKeys` (a list in a config file; comma-separated in `PF__AUTH__MAGICLINK__SIGNING_KEYS`, `PF__SERVER__CSRF_SIGNING_KEYS` and `PF__OAUTH__CONSENT_SIGNING_KEYS`), and the options `magiclink.WithSigningKeys`, `prefab.WithCSRFSigningKeys` and the OAuth builder's `WithConsentSigningKeys`, take several keys. The first key signs and every key verifies. Lists are validated like `auth.signingKeys`, and no magic-link key may also be an identity token key. The singular keys are still exactly one key.
+- Magic-link tokens carry a `kid` header, handled as for identity tokens. CSRF tokens and OAuth consent forms keep their format and are checked against each configured key.
+- `prefab.CSRFSigningKeysFromContext`, `prefab.VerifyCSRFWithKeys`, `prefab.VerifyCSRFTokenWithKeys` and `prefab.SendCSRFTokenWithKeys`, the key-list forms of the existing CSRF functions.
+- A consent key derived from the server's CSRF key is derived from each CSRF key, so consent forms survive a CSRF key rotation.
 
 ### Changed
 
@@ -27,11 +32,15 @@ may change between minor versions).
 - The Gateway's loopback connection to the gRPC server always requires TLS 1.3, whatever minimum is configured for clients.
 - `AuthPlugin.UsesSigningKey` reports true for any key in the signing key list, not only the first.
 - A YAML list or map under a signing key's singular config key (`auth.signingKey`) is a startup error that names the list key (`auth.signingKeys`). 0.7.0 started with such a value, using its text form (`[a b]`) as the key.
+- `prefab.SendCSRFToken` (and `/api/meta/config`) keeps the CSRF token in the browser's cookie while the key it was given, or any of the server's CSRF keys, verifies it, and issues a new one otherwise. Before, any cookie value was sent back unchanged.
+- A YAML list or map under `auth.magiclink.signingKey`, `server.csrfSigningKey` or `oauth.consentSigningKey` is a startup error that names the list key. 0.7.0 started with such a value, using its text form (`[a b]`) as the key.
 
 ### Documentation
 
 - `docs/security.md` and the plugin's security resource explain how to check what key exchange clients negotiate.
 - `docs/security.md` (TLS configuration, cryptography roadmap), `docs/configuration.md` and the plugin's security resource describe the new default and the opt-out.
+- `docs/security.md`: "Rotating a signing key" (the procedure, why the order matters, how long to keep the old key, that CSRF tokens do not migrate, what 0.7.0 does on a rollback, the `kid` header), and the cryptography roadmap now lists signing key rotation and the signer/verifier interface as planned for 0.8.0.
+- README: handlers that set the CSRF cookie themselves should call `prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))`.
 
 ## [0.7.0] - 2026-12-18
 

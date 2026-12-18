@@ -33,10 +33,10 @@ func newEmailTestPlugin(t *testing.T) (*MagicLinkPlugin, *captureSender) {
 	renderer := templates.Plugin()
 	require.NoError(t, renderer.Load([]string{"../../templates/default"}))
 
-	p := Plugin(
+	p := withOptionKeys(Plugin(
 		WithSigningKey([]byte(strings.Repeat("k", 32))),
 		WithExpiration(15*time.Minute),
-	)
+	))
 	p.emailer = email.Plugin(
 		email.WithFrom("login@example.com"),
 		email.WithSMTP("smtp.example.com", 587, "user", "pass"),

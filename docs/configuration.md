@@ -592,6 +592,19 @@ Signing keys (`auth.signingKey`, `auth.magiclink.signingKey`,
 start with a missing, short, sample or placeholder key; see
 [Signing keys](security.md#signing-keys).
 
+Each signing key also has a list form, of which the first key signs and all
+verify, so that a key can be replaced without signing users out. The list
+form is a separate, plural key (`auth.signingKeys`, `auth.magiclink.signingKeys`,
+`server.csrfSigningKeys`, `oauth.consentSigningKeys`), because the singular
+one is always a single key in which a comma is part of the key:
+
+```bash
+export PF__AUTH__SIGNING_KEYS="<new key>,<old key>"   # instead of PF__AUTH__SIGNING_KEY
+```
+
+See [Rotating a signing key](security.md#rotating-a-signing-key) for the
+order of the steps.
+
 ### 6. Validate Configuration on Startup
 
 Don't wait for runtime errors - validate configuration when the server starts:

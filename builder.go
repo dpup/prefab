@@ -67,22 +67,17 @@ func newBuilder(opts ...ServerOption) *builder {
 	}
 
 	b := &builder{
-		host:              Config.String("server.host"),
-		port:              Config.Int("server.port"),
-		incomingHeaders:   Config.Strings("server.incomingHeaders"),
-		certFile:          Config.String("server.tls.certFile"),
-		keyFile:           Config.String("server.tls.keyFile"),
-		maxMsgSizeBytes:   Config.Int("server.maxMsgSizeBytes"),
-		readHeaderTimeout: configDurationOr("server.readHeaderTimeout", defaultReadHeaderTimeout),
-		readTimeout:       Config.Duration("server.readTimeout"),
-		writeTimeout:      Config.Duration("server.writeTimeout"),
-		idleTimeout:       configDurationOr("server.idleTimeout", defaultIdleTimeout),
-		maxHeaderBytes:    configIntOr("server.maxHeaderBytes", defaultMaxHeaderBytes),
-		csrfSigningKey:    []byte(Config.String("server.csrfSigningKey")),
-		// Exists is true for a key that is present but empty, such as an
-		// environment variable that failed to render: that is a startup error,
-		// not a server that does not use CSRF tokens.
-		csrfSigningKeySet:    Config.Exists("server.csrfSigningKey"),
+		host:                 Config.String("server.host"),
+		port:                 Config.Int("server.port"),
+		incomingHeaders:      Config.Strings("server.incomingHeaders"),
+		certFile:             Config.String("server.tls.certFile"),
+		keyFile:              Config.String("server.tls.keyFile"),
+		maxMsgSizeBytes:      Config.Int("server.maxMsgSizeBytes"),
+		readHeaderTimeout:    configDurationOr("server.readHeaderTimeout", defaultReadHeaderTimeout),
+		readTimeout:          Config.Duration("server.readTimeout"),
+		writeTimeout:         Config.Duration("server.writeTimeout"),
+		idleTimeout:          configDurationOr("server.idleTimeout", defaultIdleTimeout),
+		maxHeaderBytes:       configIntOr("server.maxHeaderBytes", defaultMaxHeaderBytes),
 		ephemeralSigningKeys: Config.Bool(ephemeralSigningKeysConfigKey),
 		errorPresenter:       errorPresenter{exposeDetails: Config.Bool("server.exposeErrorDetails")},
 		securityHeaders:      securityHeadersFromConfig(),
@@ -91,6 +86,12 @@ func newBuilder(opts ...ServerOption) *builder {
 
 		plugins: &Registry{},
 	}
+	// A key that is present but empty, such as an environment variable that
+	// failed to render, counts as set: that is a startup error, not a server
+	// that does not use CSRF tokens. An error in how the keys are written only
+	// matters if no option replaces them, so it is kept until the options
+	// have run.
+	b.csrfSigningKeys, b.csrfSigningKeySet, b.csrfSigningKeysErr = ConfigSigningKeys(csrfSigningKeySpec)
 	// A bad server.tls.minVersion only matters if TLS ends up enabled and no
 	// option replaces it, so the error is kept until the options have run.
 	b.tlsMinVersion, b.tlsMinVersionErr = parseTLSMinVersion(Config.String("server.tls.minVersion"))
@@ -103,11 +104,11 @@ func newBuilder(opts ...ServerOption) *builder {
 
 	// Fail closed on an unusable CSRF signing key. There is no error return from
 	// New, so this panics like the config validation above.
-	csrfSigningKey, ephemeral, err := b.resolveCSRFSigningKey()
+	csrfSigningKeys, ephemeral, err := b.resolveCSRFSigningKeys()
 	if err != nil {
 		panic(err.Error())
 	}
-	b.csrfSigningKey = csrfSigningKey
+	b.csrfSigningKeys = csrfSigningKeys
 	b.csrfSigningKeyEphemeral = ephemeral
 
 	// Add the CSRF header to the safe-lists.
@@ -147,11 +148,13 @@ func (b *builder) signingKeyContext(ctx context.Context) context.Context {
 	switch {
 	case b.csrfSigningKeyEphemeral:
 		warnEphemeralSigningKey(ctx, csrfSigningKeySpec)
-	case b.csrfSigningKey == nil:
+	case len(b.csrfSigningKeys) == 0:
 		logging.Warn(ctx, "⚠️  Signed CSRF tokens are disabled because server.csrfSigningKey is not set. "+
 			"Only requests that send the X-CSRF-Protection header pass the CSRF check, which a plain HTML form "+
 			"cannot do: form posts need a signing key ("+envVarForConfigKey("server.csrfSigningKey")+
 			" or prefab.WithCSRFSigningKey) so that /api/meta/config can issue the `csrf-token` they submit.")
+	default:
+		warnCommaSeparatedSigningKey(ctx, csrfSigningKeySpec, b.csrfSigningKeys)
 	}
 	return ctx
 }
@@ -171,8 +174,14 @@ type builder struct {
 	// Set by buildGatewayOpts when the server terminates TLS.
 	tlsForwarder    *tlsForwarder
 	maxMsgSizeBytes int
-	csrfSigningKey  []byte
-	errorPresenter  errorPresenter
+	// The keys CSRF tokens are signed and verified with: the first signs,
+	// every one verifies. Before the options have run these are the
+	// configured values; afterwards the validated ones (nil: no signed tokens).
+	csrfSigningKeys [][]byte
+	// Error from reading the keys from config; cleared by WithCSRFSigningKey
+	// and WithCSRFSigningKeys.
+	csrfSigningKeysErr error
+	errorPresenter     errorPresenter
 
 	// Limits for the HTTP server, see WithReadHeaderTimeout and friends.
 	readHeaderTimeout time.Duration
@@ -191,7 +200,7 @@ type builder struct {
 	csrfSigningKeySet bool
 	// Opt-in to random per-process signing keys, see WithEphemeralSigningKeys.
 	ephemeralSigningKeys bool
-	// Whether csrfSigningKey was generated because of that opt-in.
+	// Whether the CSRF signing key was generated because of that opt-in.
 	csrfSigningKeyEphemeral bool
 
 	plugins *Registry
@@ -310,8 +319,8 @@ func (b *builder) build() *Server {
 		grpcGateway: gateway,
 		plugins:     b.plugins,
 	}
-	s.csrfSigningKey = b.csrfSigningKey // For plugins, see CSRFSigningKeyFromContext.
-	s.tlsForwarder = b.tlsForwarder     // Set by buildGatewayOpts.
+	s.csrfSigningKeys = b.csrfSigningKeys // For plugins, see CSRFSigningKeysFromContext.
+	s.tlsForwarder = b.tlsForwarder       // Set by buildGatewayOpts.
 
 	for _, fn := range b.serverBuilders {
 		fn(s)
@@ -331,7 +340,7 @@ func (b *builder) build() *Server {
 	}
 
 	// Register the metaservice last so that it can see all the client configs.
-	m := &meta{configs: b.clientConfigs, csrfSigningKey: b.csrfSigningKey}
+	m := &meta{configs: b.clientConfigs, csrfSigningKeys: b.csrfSigningKeys}
 	s.ServiceRegistrar().RegisterService(&MetaService_ServiceDesc, m)
 	_ = RegisterMetaServiceHandlerFromEndpoint(s.GatewayArgs())
 
@@ -346,7 +355,7 @@ func (b *builder) buildGRPCOpts() []grpc.ServerOption {
 			configInterceptor(b.configInjectors),
 			logging.Interceptor(),
 			tlsInfoInterceptor,
-			csrfInterceptor(b.csrfSigningKey),
+			csrfInterceptor(b.csrfSigningKeys...),
 		},
 		b.interceptors...)
 	opts := []grpc.ServerOption{
@@ -620,8 +629,43 @@ const MinSigningKeyBytes = 32
 // Config key: `server.csrfSigningKey`.
 func WithCSRFSigningKey(signingKey string) ServerOption {
 	return func(b *builder) {
-		b.csrfSigningKey = []byte(signingKey)
+		b.csrfSigningKeys = [][]byte{[]byte(signingKey)}
 		b.csrfSigningKeySet = true
+		b.csrfSigningKeysErr = nil
+	}
+}
+
+// WithCSRFSigningKeys sets the keys CSRF tokens are signed and verified with,
+// so that the key can be rotated without invalidating the tokens that
+// browsers hold. The first key signs new tokens; a token signed with any of
+// the keys is accepted. WithCSRFSigningKeys(key) is the same as
+// WithCSRFSigningKey(key).
+//
+// To rotate: add the new key after the current one and deploy that to every
+// instance; then move the new key to the front and deploy; then, once the
+// tokens signed with the old key have expired (six hours after they were
+// last issued), remove the old key. A browser left holding a token that no
+// longer verifies is given a new one the next time it loads
+// /api/meta/config.
+//
+// Every key must pass ValidateSigningKey, the list must not be empty or hold
+// more than MaxSigningKeys keys, and no key may be listed twice: New panics
+// otherwise. Like WithCSRFSigningKey this overrides the configuration.
+//
+// Plugins that derive keys from the CSRF key, such as the OAuth plugin's
+// consent key, derive one from each key in the list.
+//
+// Config key: `server.csrfSigningKeys` (PF__SERVER__CSRF_SIGNING_KEYS,
+// comma-separated in the environment). `server.csrfSigningKey` is always a
+// single key.
+func WithCSRFSigningKeys(signingKeys ...string) ServerOption {
+	return func(b *builder) {
+		b.csrfSigningKeys = make([][]byte, len(signingKeys))
+		for i, key := range signingKeys {
+			b.csrfSigningKeys[i] = []byte(key)
+		}
+		b.csrfSigningKeySet = true
+		b.csrfSigningKeysErr = nil
 	}
 }
 

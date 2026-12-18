@@ -124,7 +124,7 @@ Gateway), because they would let a client forge internal metadata such as
 - If a token cannot be revoked, `Logout` returns `Unavailable` (503) and leaves the cookie in place so the client can retry; it never reports success while a presented token is still valid
 - `auth.IsBlocked` and `auth.ParseIdentityToken` fail with `auth.ErrNoBlocklist` on a context without a blocklist; in handler tests use `auth.WithIdentityForTest` / `auth.WithSigningKeyForTest`, which add one
 - Use HTTPS in production
-- Rotate signing keys periodically
+- Rotate signing keys without signing users out by listing two keys (see Rotating a Signing Key below)
 
 ```yaml
 auth:
@@ -176,7 +176,10 @@ Generate each value once and keep it in a secret store.
   is honoured; a key passed to `WithSigningKey` wins over config.
 - Custom plugins with their own signing key: call
   `prefab.ResolveSigningKey(ctx, spec, key, isSet)` in `Init` and return its
-  error.
+  error. For a key that can be rotated, read it with
+  `prefab.ConfigSigningKeys(spec)` and pass the result to
+  `prefab.ResolveSigningKeys(ctx, spec, keys, isSet)`; sign with the first
+  key, verify with all.
 - Handler tests without a server: `auth.WithSigningKeyForTest(ctx)`,
   `auth.WithIdentityForTest(ctx, identity)`.
 
@@ -393,14 +396,112 @@ if info, ok := prefab.TLSInfoFromContext(ctx); ok && !info.HybridPostQuantum() {
 
 Pass `r.Context()` in plain HTTP handlers. For a Gateway call it describes the client's connection, not the Gateway's loopback connection. `ok` is false and the log fields are absent when Prefab does not terminate TLS (plain HTTP, including behind a TLS-terminating proxy that forwards plain HTTP). Behind any TLS-terminating proxy the client's key exchange is decided by the proxy: check the proxy's logs. If the proxy re-encrypts to a Prefab server with TLS enabled, the values describe the proxy's connection to Prefab, not the client's. The metadata key `prefab-gateway-tls` is reserved for the Gateway's loopback connection.
 
+### Rotating a Signing Key
+
+Every signing key has a list form under its own (plural) config key: **the
+first key signs, every key verifies**. The singular keys are unchanged and
+always hold exactly one key.
+
+| Key | List config key | Environment (comma-separated) | Option |
+| --- | --- | --- | --- |
+| Identity tokens | `auth.signingKeys` | `PF__AUTH__SIGNING_KEYS` | `auth.WithSigningKeys(new, old)` |
+| Magic links | `auth.magiclink.signingKeys` | `PF__AUTH__MAGICLINK__SIGNING_KEYS` | `magiclink.WithSigningKeys(new, old)` |
+| CSRF tokens | `server.csrfSigningKeys` | `PF__SERVER__CSRF_SIGNING_KEYS` | `prefab.WithCSRFSigningKeys(new, old)` |
+| OAuth consent | `oauth.consentSigningKeys` | `PF__OAUTH__CONSENT_SIGNING_KEYS` | `oauth.NewBuilder().WithConsentSigningKeys(new, old)` |
+
+Rotate in three deployments, in this order:
+
+1. `old,new`: add the new key **after** the current one (moving the value from
+   the singular variable to the plural one) and deploy to every instance. The
+   old key still signs; every instance can now verify the new one.
+2. `new,old`: move the new key to the front and deploy. New tokens use the
+   new key, old tokens are still accepted.
+3. `new`: remove the old key once what it signed has expired
+   (`auth.expiration` for identity tokens, `auth.magiclink.expiration` for
+   links, 10 minutes for consent forms).
+
+The order matters because a deployment is not instantaneous: if the new key
+went straight to the front, instances already deployed would sign tokens the
+others cannot verify yet. Do not skip step 1 when there is more than one
+instance. For a leaked key do the opposite of a rotation: replace it outright
+(no list) so that everything it signed stops working.
+
+Rules and gotchas:
+
+- `PF__AUTH__SIGNING_KEY` (singular) is always exactly one key: a comma in it
+  is part of the key (a startup warning is logged when the value looks like
+  `<key>,<key>`), and a YAML list under `auth.signingKey` is a startup error
+  naming `auth.signingKeys`. Setting both the singular and the plural form is
+  a startup error. Keys in the comma-separated form cannot contain commas.
+- Every entry is validated like a single key. An empty list, an empty entry
+  (including an empty item in the comma-separated form, as `"$NEW,$OLD"` with
+  `NEW` unset produces), the same key twice, or more than 8 keys
+  (`prefab.MaxSigningKeys`) stops the server from starting.
+- No magic-link key may also be an identity token key, in any position.
+- Ephemeral mode still generates exactly one key for each key that is not set.
+- **CSRF tokens do not migrate.** A browser keeps its token (and the cookie is
+  extended) for as long as a listed key verifies it, so waiting before step 3
+  does not help active browsers: when the old CSRF key is removed, each
+  browser still holding a token from it has one failed form post and then
+  gets a new token from `/api/meta/config`. Requests using the
+  `X-CSRF-Protection` header are unaffected.
+- Identity and magic-link tokens carry a `kid` header derived from the key
+  (nothing to configure). It is a hint: a `kid` that is the ID of a configured
+  key is checked against that key only; a token without one (issued by
+  v0.7.0), or with a `kid` prefab did not derive, is tried against every
+  key. HS256 is still the only accepted algorithm and all claim checks are
+  unchanged.
+- Upgrade every instance from v0.7.0 before configuring a list, and put the
+  signing key back in the singular variable before rolling back: v0.7.0
+  ignores the plural keys. With only the plural key set, v0.7.0 refuses to
+  start for `auth.signingKeys` and `auth.magiclink.signingKeys`, starts with
+  signed CSRF tokens disabled for `server.csrfSigningKeys`, and for
+  `oauth.consentSigningKeys` derives the consent key from
+  `server.csrfSigningKey` (or refuses to start without one). Tokens are
+  compatible in both directions, so the upgrade itself can be rolled out
+  instance by instance with the existing key.
+- `auth.SigningKeyFromContext` and `prefab.CSRFSigningKeyFromContext` return
+  the first (signing) key. Code that verifies what it signed earlier should use
+  `auth.ParseIdentityToken`, `prefab.VerifyCSRFTokenWithKeys` and
+  `prefab.CSRFSigningKeysFromContext` so that it accepts every listed key. To
+  set the CSRF cookie from a handler, call
+  `prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))`.
+
+### Custom Token Signer
+
+`auth.WithTokenSigner(signer)` replaces how identity tokens are signed and
+verified (a key in a KMS, another algorithm). The default is HS256 over
+`auth.signingKey`.
+
+```go
+type TokenSigner interface {
+    SignToken(ctx context.Context, claims *auth.Claims) (string, error)
+    VerifyToken(ctx context.Context, token string) (*auth.Claims, error)
+}
+```
+
+- `SignToken` must return a compact JWT whose header `typ` is `JWT` or absent.
+  `VerifyToken` must check the signature with an algorithm and key chosen from
+  its own configuration, never from the token's header alone, and return an
+  error for anything it did not sign.
+- The signer covers the signature only. Prefab validates expiry, issuer,
+  audience, token type, `sub`, `jti`, `auth_time`, delegation claims and
+  revocation after `VerifyToken` returns, for every implementation; a custom
+  signer cannot skip them.
+- With the option `auth.signingKey` is not required and is ignored (a warning
+  is logged); combining it with `auth.WithSigningKey(s)` is a startup error,
+  and so is a nil signer, including a nil pointer.
+  Switching signers signs users out unless the new one also verifies the old
+  tokens. Prefab ships no asymmetric implementation.
+
 ## Cryptography Roadmap and Post-Quantum Readiness
 
 Status of the crypto hardening work (issue #51) as of v0.7.0, Go 1.26 toolchain. Full table in `docs/security.md`.
 
 - **Shipped in 0.6.2:** HS256-only token parsing; TLS defaults guarded against narrowing; `sslmode=verify-full` in the Postgres examples.
 - **Shipped in 0.7.0:** signing keys under 32 bytes, blank or placeholder are a startup error with no generated fallback; `go` directive at Go 1.26; Google OAuth `state` signed with an HKDF-derived key; Argon2id as the default password hasher (bcrypt still verifies and is rehashed on login); `go-mail` with mandatory TLS; `server.tls.minVersion`; identity tokens with an audience (`auth.audience`) and required `sub`/`jti`; revocation on by default; OAuth codes and tokens stored as SHA-256 digests.
-- **Unreleased, planned for 0.8.0:** the negotiated TLS version and key exchange group are reported (`tls.version` / `tls.group` on the request log, `prefab.TLSInfoFromContext`); TLS 1.3 is the default minimum, with TLS 1.2 as an opt-in (`server.tls.minVersion: "1.2"`).
-- **Future work, not scheduled:** opt-in asymmetric signing behind a signer/verifier interface; signing key rotation (today each key is a single value and changing `auth.signingKey` signs everyone out).
+- **Unreleased, planned for 0.8.0:** the negotiated TLS version and key exchange group are reported (`tls.version` / `tls.group` on the request log, `prefab.TLSInfoFromContext`); TLS 1.3 is the default minimum, with TLS 1.2 as an opt-in (`server.tls.minVersion: "1.2"`); signing key rotation (every signing key has a list form, the first key signs and all verify; identity and magic-link tokens carry a `kid`); a signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`) with HS256 as the default implementation.
+- **Future work, not scheduled:** opt-in asymmetric signing as an implementation of `auth.TokenSigner`.
 
 What is and is not quantum-safe in prefab:
 

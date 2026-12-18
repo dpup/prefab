@@ -94,8 +94,17 @@ func init() {
 		prefab.ConfigKeyInfo{
 			Key: "oauth.consentSigningKey",
 			Description: "Key that authenticates OAuth consent forms; share it between instances. " +
-				"Defaults to a key derived from the server's CSRF signing key; the server does not start with neither",
-			Type: "string",
+				"Defaults to a key derived from the server's CSRF signing key; the server does not start with neither. " +
+				"Always a single key; see oauth.consentSigningKeys for a list",
+			Type:   "string",
+			Secret: true,
+		},
+		prefab.ConfigKeyInfo{
+			Key: "oauth.consentSigningKeys",
+			Description: "List form of oauth.consentSigningKey, for rotating the key: a list, or comma-separated " +
+				"in the environment. The first key signs, all verify. Set only one of the two",
+			Type:   "[]string",
+			Secret: true,
 		},
 		prefab.ConfigKeyInfo{
 			Key: "oauth.legacyRawTokenLookup",

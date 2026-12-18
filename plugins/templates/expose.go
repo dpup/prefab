@@ -172,9 +172,13 @@ var builtinSecrets = []string{
 	"auth.signingKey",
 	"auth.signingKeys",
 	"auth.magiclink.signingKey",
+	"auth.magiclink.signingKeys",
 	"auth.google.secret",
 	"email.smtp.password",
 	"server.csrfSigningKey",
+	"server.csrfSigningKeys",
+	"oauth.consentSigningKey",
+	"oauth.consentSigningKeys",
 }
 
 // secretKeys returns the config keys that are never exposed: those registered

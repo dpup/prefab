@@ -69,6 +69,7 @@ import (
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
+	"github.com/dpup/prefab/internal/keyring"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/dpup/prefab/plugins/email"
 	"github.com/dpup/prefab/plugins/eventbus"
@@ -117,8 +118,14 @@ func init() {
 	prefab.RegisterConfigKeys(
 		prefab.ConfigKeyInfo{
 			Key:         "auth.magiclink.signingKey",
-			Description: "JWT signing key for magic link tokens (at least 32 random bytes)",
+			Description: "JWT signing key for magic link tokens (at least 32 random bytes). Always a single key; see auth.magiclink.signingKeys for a list",
 			Type:        "string",
+			Secret:      true,
+		},
+		prefab.ConfigKeyInfo{
+			Key:         "auth.magiclink.signingKeys",
+			Description: "List form of auth.magiclink.signingKey, for rotating the key: a list, or comma-separated in the environment. The first key signs, all verify. Set only one of the two",
+			Type:        "[]string",
 			Secret:      true,
 		},
 		prefab.ConfigKeyInfo{
@@ -140,7 +147,32 @@ type MagicLinkOption func(*MagicLinkPlugin)
 // Config key: `auth.magiclink.signingKey`.
 func WithSigningKey(signingKey []byte) MagicLinkOption {
 	return func(p *MagicLinkPlugin) {
-		p.signingKey = signingKey
+		p.signingKeys = [][]byte{signingKey}
+		p.signingKeySet = true
+	}
+}
+
+// WithSigningKeys sets the keys magic link tokens are signed and verified
+// with, so that the key can be rotated without breaking the links that are
+// in people's inboxes. The first key signs; a link signed with any of the
+// keys is accepted. WithSigningKeys(key) is the same as WithSigningKey(key).
+//
+// Rotate as for the identity token key (see auth.WithSigningKeys): add the
+// new key after the current one and deploy everywhere, move it to the front
+// and deploy, then remove the old key once the links signed with it have
+// expired (`auth.magiclink.expiration`).
+//
+// Every key must pass prefab.ValidateSigningKey and differ from every
+// identity token key, the list must not be empty or hold more than
+// prefab.MaxSigningKeys keys, and no key may be listed twice: the server
+// refuses to start otherwise.
+//
+// Config key: `auth.magiclink.signingKeys`
+// (PF__AUTH__MAGICLINK__SIGNING_KEYS, comma-separated in the environment).
+// `auth.magiclink.signingKey` is always a single key.
+func WithSigningKeys(signingKeys ...[]byte) MagicLinkOption {
+	return func(p *MagicLinkPlugin) {
+		p.signingKeys = signingKeys
 		p.signingKeySet = true
 	}
 }
@@ -178,8 +210,12 @@ type MagicLinkPlugin struct {
 	emailer  *email.EmailPlugin
 	renderer *templates.TemplatePlugin
 
-	signingKey      []byte
-	signingKeySet   bool
+	// The keys passed to WithSigningKey or WithSigningKeys, if any.
+	signingKeys   [][]byte
+	signingKeySet bool
+	// The keys links are signed and verified with, set by Init: the first
+	// signs, every one verifies.
+	ring            *keyring.Ring
 	tokenExpiration time.Duration
 }
 
@@ -196,17 +232,23 @@ func (p *MagicLinkPlugin) Deps() []string {
 // From prefab.InitializablePlugin.
 func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	// Fail closed on a missing or weak signing key.
-	configured, isSet := p.signingKey, p.signingKeySet
+	configured, isSet := p.signingKeys, p.signingKeySet
 	if !isSet {
-		// ConfigExists is true for a key that is present but empty, which is an
-		// error rather than "not configured".
-		configured, isSet = prefab.Config.Bytes("auth.magiclink.signingKey"), prefab.ConfigExists("auth.magiclink.signingKey")
+		// A key that is present but empty counts as set, which is an error
+		// rather than "not configured".
+		var err error
+		if configured, isSet, err = prefab.ConfigSigningKeys(signingKeySpec); err != nil {
+			return err
+		}
 	}
-	key, err := prefab.ResolveSigningKey(ctx, signingKeySpec, configured, isSet)
+	keys, err := prefab.ResolveSigningKeys(ctx, signingKeySpec, configured, isSet)
 	if err != nil {
 		return err
 	}
-	p.signingKey = key
+	ring, err := keyring.New(keys...)
+	if err != nil {
+		return errors.Wrap(err, 0).WithCode(codes.FailedPrecondition)
+	}
 	if p.tokenExpiration <= 0 {
 		return errors.New("magiclink: config missing token expiration: set auth.magiclink.expiration " +
 			"(environment variable PF__AUTH__MAGICLINK__EXPIRATION) to a positive duration such as 15m, " +
@@ -218,12 +260,20 @@ func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 
 	ap := r.Get(auth.PluginName).(*auth.AuthPlugin)
 
-	// One key must not sign both kinds of token. The auth plugin is a
-	// dependency, so its key has been resolved by now.
-	if ap.UsesSigningKey(p.signingKey) {
-		return errors.NewC("magiclink: auth.magiclink.signingKey must be different from auth.signingKey. "+
-			"Generate a separate key for each, for example with `openssl rand -hex 32`", codes.FailedPrecondition)
+	// One key must not sign both kinds of token. That holds for every key of
+	// either list, including those that only verify: a key that verifies
+	// identity tokens and signs links (or the other way round) is shared just
+	// the same. The auth plugin is a dependency, so its keys have been
+	// resolved by now.
+	for _, key := range keys {
+		if ap.UsesSigningKey(key) {
+			return errors.NewC("magiclink: auth.magiclink.signingKey must be different from auth.signingKey. "+
+				"Generate a separate key for each, for example with `openssl rand -hex 32`. With key lists, no "+
+				"magic-link key may also be an identity token key, in any position", codes.FailedPrecondition)
+		}
 	}
+	// Nothing is signed or verified unless every check above has passed.
+	p.ring = ring
 
 	ap.AddLoginHandler(ProviderName, p.handleLogin)
 	return nil
@@ -415,9 +465,11 @@ func (p *MagicLinkPlugin) generateToken(email string) (string, error) {
 		},
 		Email: email,
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	token.Header["typ"] = jwtType
-	return token.SignedString(p.signingKey)
+	if p.ring == nil {
+		return "", errors.NewC("magiclink: no signing key: the plugin is not initialized", codes.Internal)
+	}
+	// HS256 with the first key, which the `kid` header names.
+	return p.ring.Sign(claims, jwtType)
 }
 
 // parseToken validates a magic-link token and returns the identity it proves.
@@ -427,14 +479,16 @@ func (p *MagicLinkPlugin) parseToken(tokenString string) (auth.Identity, error) 
 }
 
 func (p *MagicLinkPlugin) parseTokenClaims(tokenString string) (auth.Identity, *Claims, error) {
-	token, err := jwt.ParseWithClaims(
+	if p.ring == nil {
+		return auth.Identity{}, nil, errors.NewC("magiclink: no signing key: the plugin is not initialized", codes.Internal)
+	}
+	// Magic-link tokens are only ever minted with HS256, and the ring accepts
+	// nothing else. A token whose `kid` is the ID of a configured key is
+	// checked against that key only; one without a `kid`, as issued by v0.7.0,
+	// or with a `kid` prefab did not derive, against each configured key.
+	token, err := p.ring.Parse(
 		tokenString,
 		&Claims{},
-		func(token *jwt.Token) (interface{}, error) {
-			return p.signingKey, nil
-		},
-		// Magic-link tokens are only ever minted with HS256; reject anything else.
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(jwtIssuer),
 		jwt.WithAudience(jwtAudience),
 		jwt.WithLeeway(jwtLeeway),

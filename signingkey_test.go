@@ -913,29 +913,29 @@ func TestNewBuilder_csrfSigningKey(t *testing.T) {
 		noSigningKeyConfig(t)
 		key := randomHexKey(t)
 		setConfigForTest(t, "server.csrfSigningKey", key)
-		assert.Equal(t, []byte(key), newBuilder().csrfSigningKey)
+		assert.Equal(t, []byte(key), newBuilder().firstCSRFKey())
 	})
 
 	t.Run("option overrides config", func(t *testing.T) {
 		noSigningKeyConfig(t)
 		setConfigForTest(t, "server.csrfSigningKey", randomHexKey(t))
 		key := randomHexKey(t)
-		assert.Equal(t, []byte(key), newBuilder(WithCSRFSigningKey(key)).csrfSigningKey)
+		assert.Equal(t, []byte(key), newBuilder(WithCSRFSigningKey(key)).firstCSRFKey())
 	})
 
 	// No key and no opt-in: there is no generated key. Signed tokens are off.
 	t.Run("unset means no key at all", func(t *testing.T) {
 		noSigningKeyConfig(t)
 		out := captureLog(t, func() {
-			assert.Nil(t, newBuilder().csrfSigningKey)
+			assert.Nil(t, newBuilder().firstCSRFKey())
 		})
 		assert.NotContains(t, out, "randomly generated")
 	})
 
 	t.Run("ephemeral option", func(t *testing.T) {
 		noSigningKeyConfig(t)
-		a := newBuilder(WithEphemeralSigningKeys()).csrfSigningKey
-		b := newBuilder(WithEphemeralSigningKeys()).csrfSigningKey
+		a := newBuilder(WithEphemeralSigningKeys()).firstCSRFKey()
+		b := newBuilder(WithEphemeralSigningKeys()).firstCSRFKey()
 		assert.Len(t, a, MinSigningKeyBytes)
 		assert.NotEqual(t, a, b)
 
@@ -957,14 +957,14 @@ func TestNewBuilder_csrfSigningKey(t *testing.T) {
 	t.Run("ephemeral config key", func(t *testing.T) {
 		noSigningKeyConfig(t)
 		setConfigForTest(t, ephemeralSigningKeysConfigKey, true)
-		assert.Len(t, newBuilder().csrfSigningKey, MinSigningKeyBytes)
+		assert.Len(t, newBuilder().firstCSRFKey(), MinSigningKeyBytes)
 	})
 
 	t.Run("ephemeral keeps a configured key", func(t *testing.T) {
 		noSigningKeyConfig(t)
 		key := randomHexKey(t)
-		assert.Equal(t, []byte(key), newBuilder(WithEphemeralSigningKeys(), WithCSRFSigningKey(key)).csrfSigningKey)
-		assert.Equal(t, []byte(key), newBuilder(WithCSRFSigningKey(key), WithEphemeralSigningKeys()).csrfSigningKey)
+		assert.Equal(t, []byte(key), newBuilder(WithEphemeralSigningKeys(), WithCSRFSigningKey(key)).firstCSRFKey())
+		assert.Equal(t, []byte(key), newBuilder(WithCSRFSigningKey(key), WithEphemeralSigningKeys()).firstCSRFKey())
 	})
 }
 
@@ -1031,7 +1031,7 @@ func TestSendCSRFToken_noKeyIssuesNothing(t *testing.T) {
 // and submits as both the cookie and the parameter.
 func TestCSRFInterceptor_noKeyFailsClosed(t *testing.T) {
 	noSigningKeyConfig(t)
-	interceptor := csrfInterceptor(newBuilder().csrfSigningKey)
+	interceptor := csrfInterceptor(newBuilder().firstCSRFKey())
 	// Any registered method without a csrf_mode option, so the default ("auto")
 	// applies; the reflection service is linked in by builder.go.
 	info := &grpc.UnaryServerInfo{FullMethod: "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"}

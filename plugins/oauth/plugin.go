@@ -63,10 +63,17 @@ type OAuthPlugin struct {
 	userAuthHandler       server.UserAuthorizationHandler
 
 	consentRenderer ConsentPageRenderer
-	consentKey      []byte     // derived key; nil until WithConsentSigningKey or Init provides one
-	consentKeySet   bool       // WithConsentSigningKey was called
-	consentUsed     *onceGuard // consent forms that have been submitted
-	codeGuard       *onceGuard
+	consentKey      []byte // derived key that signs; nil until WithConsentSigningKey or Init provides one
+	consentKeySet   bool   // WithConsentSigningKey was called
+	// Every derived key that verifies, the signing key first; set by Init.
+	// More than one only while a key is being rotated.
+	consentVerifyKeys [][]byte
+	// The keys passed to WithConsentSigningKeys, before validation and
+	// derivation, and whether it was called.
+	consentKeyList    [][]byte
+	consentKeyListSet bool
+	consentUsed       *onceGuard // consent forms that have been submitted
+	codeGuard         *onceGuard
 }
 
 // Builder provides a fluent interface for configuring the OAuth plugin.
@@ -262,6 +269,34 @@ func (b *Builder) WithConsentPage(render ConsentPageRenderer) *Builder {
 func (b *Builder) WithConsentSigningKey(key []byte) *Builder {
 	b.plugin.consentKey = deriveConsentKey(key)
 	b.plugin.consentKeySet = true
+	b.plugin.consentKeyList, b.plugin.consentKeyListSet = nil, false
+	return b
+}
+
+// WithConsentSigningKeys sets the keys that authenticate consent forms, so
+// that the key can be rotated without rejecting the consent pages that are
+// open in browsers. The first key signs; a form signed with any of the keys
+// is accepted. It takes the place of WithConsentSigningKey and comes from the
+// same sources, in the same order.
+//
+// To rotate: add the new key after the current one and deploy that to every
+// instance; then move the new key to the front and deploy; then remove the
+// old key. A consent form is valid for ten minutes, so the last step can
+// follow shortly after.
+//
+// Every key must pass prefab.ValidateSigningKey, the list must not be empty
+// or hold more than prefab.MaxSigningKeys keys, and no key may be listed
+// twice: the server does not start otherwise.
+//
+// Config key: "oauth.consentSigningKeys" (PF__OAUTH__CONSENT_SIGNING_KEYS,
+// comma-separated in the environment); "oauth.consentSigningKey" is always
+// a single key. When the consent key is derived
+// from the server's CSRF signing key and that is a list
+// (prefab.WithCSRFSigningKeys), one consent key is derived from each.
+func (b *Builder) WithConsentSigningKeys(keys ...[]byte) *Builder {
+	b.plugin.consentKeyList = keys
+	b.plugin.consentKeyListSet = true
+	b.plugin.consentKey, b.plugin.consentKeySet = nil, false
 	return b
 }
 
@@ -544,52 +579,70 @@ func (p *OAuthPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 	}
 	p.issuer = issuer
 
-	consentKey, err := p.resolveConsentSigningKey(ctx)
+	consentKeys, err := p.resolveConsentSigningKeys(ctx)
 	if err != nil {
 		return err
 	}
-	p.consentKey = consentKey
+	p.consentKey = consentKeys[0]
+	p.consentVerifyKeys = consentKeys
 
 	return nil
 }
 
-// resolveConsentSigningKey picks the key that authenticates consent forms.
-// In order: WithConsentSigningKey; the "oauth.consentSigningKey" config key;
-// the server's effective CSRF signing key, which covers both
-// prefab.WithCSRFSigningKey and "server.csrfSigningKey". The consent key is
-// always derived from the chosen key with a fixed label, so consent tokens
-// and CSRF tokens are never interchangeable.
+// resolveConsentSigningKeys picks the keys that authenticate consent forms:
+// the first signs, every one verifies. There is more than one only while a
+// key is being rotated.
+//
+// In order: WithConsentSigningKeys or WithConsentSigningKey; the
+// "oauth.consentSigningKey" config key (or its list form
+// "oauth.consentSigningKeys"); the server's CSRF signing keys, which are
+// what WithCSRFSigningKey(s) or "server.csrfSigningKey" resolved to. The keys
+// are always derived from the chosen keys with a fixed label, so consent
+// tokens and CSRF tokens are never interchangeable.
 //
 // A key that was supplied but is empty is an error: it usually means a
 // secret failed to load, and falling through to another source would hide
 // that. With no source at all, see noConsentSigningKey.
-func (p *OAuthPlugin) resolveConsentSigningKey(ctx context.Context) ([]byte, error) {
+func (p *OAuthPlugin) resolveConsentSigningKeys(ctx context.Context) ([][]byte, error) {
+	if p.consentKeyListSet {
+		keys, err := prefab.ResolveSigningKeys(ctx, consentSigningKeySpec, p.consentKeyList, true)
+		if err != nil {
+			return nil, err
+		}
+		return deriveConsentKeys(keys), nil
+	}
 	if p.consentKeySet {
 		if p.consentKey == nil {
 			return nil, errors.New("oauth: WithConsentSigningKey was called with an empty key")
 		}
-		return p.consentKey, nil
+		return [][]byte{p.consentKey}, nil
 	}
-	if prefab.Config.Exists(consentSigningKeyConfig) {
-		key := prefab.Config.String(consentSigningKeyConfig)
-		if prefab.IsBlankSigningKey(key) {
+	keys, isSet, err := prefab.ConfigSigningKeys(consentSigningKeySpec)
+	if err != nil {
+		return nil, err
+	}
+	if isSet {
+		if len(keys) == 1 && prefab.IsBlankSigningKey(string(keys[0])) {
 			return nil, errors.Errorf("oauth: config key %s is set but empty", consentSigningKeyConfig)
 		}
 		// Since v0.7.0 a key that is too short, or plainly a placeholder,
-		// stops the server from starting like the other signing keys.
-		if err := prefab.ValidateSigningKey(consentSigningKeySpec, []byte(key)); err != nil {
+		// stops the server from starting like the other signing keys. So
+		// does a list that is empty or repeats a key. ResolveSigningKeys
+		// also warns about a single key that looks like a list.
+		keys, err = prefab.ResolveSigningKeys(ctx, consentSigningKeySpec, keys, true)
+		if err != nil {
 			return nil, err
 		}
-		return deriveConsentKey([]byte(key)), nil
+		return deriveConsentKeys(keys), nil
 	}
-	if key := prefab.CSRFSigningKeyFromContext(ctx); len(key) > 0 {
-		return deriveConsentKey(key), nil
+	if keys := prefab.CSRFSigningKeysFromContext(ctx); len(keys) > 0 {
+		return deriveConsentKeys(keys), nil
 	}
 	key, err := noConsentSigningKey(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return deriveConsentKey(key), nil
+	return [][]byte{deriveConsentKey(key)}, nil
 }
 
 // consentSigningKeyConfig is the config key for the consent signing key.

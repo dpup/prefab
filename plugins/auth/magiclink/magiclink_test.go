@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/internal/keyring"
 	"github.com/dpup/prefab/internal/logtest"
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/auth"
@@ -168,10 +169,10 @@ func TestMagicLinkPlugin_handleLogin(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := Plugin(
+			p := withOptionKeys(Plugin(
 				WithSigningKey(signingKey),
 				WithExpiration(15*time.Minute),
-			)
+			))
 
 			resp, err := p.handleLogin(ctx, tt.req)
 
@@ -201,10 +202,10 @@ func TestMagicLinkPlugin_generateToken(t *testing.T) {
 	signingKey := []byte("test-signing-key")
 	expiration := 15 * time.Minute
 
-	p := Plugin(
+	p := withOptionKeys(Plugin(
 		WithSigningKey(signingKey),
 		WithExpiration(expiration),
-	)
+	))
 
 	email := "test@example.com"
 	tokenString, err := p.generateToken(email)
@@ -234,10 +235,10 @@ func TestMagicLinkPlugin_parseToken(t *testing.T) {
 	signingKey := []byte("test-signing-key")
 	expiration := 15 * time.Minute
 
-	p := Plugin(
+	p := withOptionKeys(Plugin(
 		WithSigningKey(signingKey),
 		WithExpiration(expiration),
-	)
+	))
 
 	tests := []struct {
 		name          string
@@ -348,7 +349,7 @@ func TestClaims(t *testing.T) {
 func TestWithSigningKey(t *testing.T) {
 	signingKey := []byte("custom-signing-key")
 	p := Plugin(WithSigningKey(signingKey))
-	assert.Equal(t, signingKey, p.signingKey)
+	assert.Equal(t, signingKey, signingKeyOf(p))
 }
 
 func TestWithExpiration(t *testing.T) {
@@ -361,10 +362,10 @@ func TestHandleToken_TokenValidation(t *testing.T) {
 	ctx := auth.WithBlockist(auth.WithSigningKeyForTest(t.Context()), auth.NewMemoryBlocklist())
 	signingKey := []byte("test-signing-key")
 
-	p := Plugin(
+	p := withOptionKeys(Plugin(
 		WithSigningKey(signingKey),
 		WithExpiration(15*time.Minute),
-	)
+	))
 
 	// Generate a valid token
 	validToken, err := p.generateToken("test@example.com")
@@ -470,7 +471,7 @@ func TestMagicLinkURL(t *testing.T) {
 
 func TestMagicLinkPlugin_parseToken_pinsHS256(t *testing.T) {
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
-	p := Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute))
+	p := withOptionKeys(Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute)))
 
 	original, err := p.generateToken("test@example.com")
 	require.NoError(t, err)
@@ -506,7 +507,7 @@ func TestMagicLinkPlugin_parseToken_pinsHS256(t *testing.T) {
 
 func TestMagicLinkPlugin_parseToken_requiresExpiration(t *testing.T) {
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
-	p := Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute))
+	p := withOptionKeys(Plugin(WithSigningKey(signingKey), WithExpiration(15*time.Minute)))
 
 	original, err := p.generateToken("test@example.com")
 	require.NoError(t, err)
@@ -642,7 +643,7 @@ func TestMagicLinkPlugin_Init_signingKeySources(t *testing.T) {
 	t.Run("option", func(t *testing.T) {
 		p := Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
 		out := captureLog(t, func() { require.NoError(t, p.Init(t.Context(), depsRegistry())) })
-		assert.Equal(t, testStrongKey, p.signingKey)
+		assert.Equal(t, testStrongKey, signingKeyOf(p))
 		assert.NotContains(t, out, "randomly generated")
 	})
 
@@ -650,7 +651,7 @@ func TestMagicLinkPlugin_Init_signingKeySources(t *testing.T) {
 		setConfigForTest(t, "auth.magiclink.signingKey", string(testStrongKey))
 		p := Plugin(WithExpiration(15 * time.Minute))
 		require.NoError(t, p.Init(t.Context(), depsRegistry()))
-		assert.Equal(t, testStrongKey, p.signingKey)
+		assert.Equal(t, testStrongKey, signingKeyOf(p))
 	})
 
 	t.Run("ephemeral", func(t *testing.T) {
@@ -665,8 +666,8 @@ func TestMagicLinkPlugin_Init_signingKeySources(t *testing.T) {
 		assert.Contains(t, warnings[0], "randomly generated magic-link signing key")
 		assert.Contains(t, warnings[0], "will not survive a restart")
 		assert.Contains(t, warnings[0], "configKey=auth.magiclink.signingKey")
-		assert.Len(t, a.signingKey, prefab.MinSigningKeyBytes)
-		assert.NotEqual(t, a.signingKey, b.signingKey)
+		assert.Len(t, signingKeyOf(a), prefab.MinSigningKeyBytes)
+		assert.NotEqual(t, signingKeyOf(a), signingKeyOf(b))
 
 		// A link from one instance is not accepted by another.
 		token, err := a.generateToken("user@example.com")
@@ -681,7 +682,7 @@ func TestMagicLinkPlugin_Init_signingKeySources(t *testing.T) {
 		ctx := prefab.ContextWithEphemeralSigningKeys(t.Context())
 		p := Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
 		require.NoError(t, p.Init(ctx, depsRegistry()))
-		assert.Equal(t, testStrongKey, p.signingKey)
+		assert.Equal(t, testStrongKey, signingKeyOf(p))
 	})
 }
 
@@ -705,7 +706,7 @@ func TestMagicLinkPlugin_Init_configLoadedAfterPlugin(t *testing.T) {
 	t.Run("key and opt-in in a late file: the key is used", func(t *testing.T) {
 		p, rec, err := initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\nserver:\n  ephemeralSigningKeys: true\n")
 		require.NoError(t, err)
-		assert.Equal(t, []byte(lateKey), p.signingKey)
+		assert.Equal(t, []byte(lateKey), signingKeyOf(p))
 		assert.NotContains(t, rec.String(), "randomly generated")
 	})
 
@@ -720,7 +721,7 @@ func TestMagicLinkPlugin_Init_configLoadedAfterPlugin(t *testing.T) {
 	t.Run("the option still wins over a late file", func(t *testing.T) {
 		p, _, err := initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\n", WithSigningKey(testStrongKey))
 		require.NoError(t, err)
-		assert.Equal(t, testStrongKey, p.signingKey)
+		assert.Equal(t, testStrongKey, signingKeyOf(p))
 
 		_, _, err = initLate(t, "auth:\n  magiclink:\n    signingKey: "+lateKey+"\n", WithSigningKey(nil))
 		require.Error(t, err)
@@ -738,5 +739,27 @@ func TestMagicLinkPlugin_Init_ephemeralRefusedOffLoopback(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a loopback address")
 	assert.Contains(t, err.Error(), "auth.magiclink.signingKey")
-	assert.Empty(t, p.signingKey)
+	assert.Empty(t, signingKeyOf(p))
+}
+
+// signingKeyOf returns the key p signs links with: the first key of the
+// ring that Init built, or before Init the first key passed as an option.
+func signingKeyOf(p *MagicLinkPlugin) []byte {
+	if p.ring != nil {
+		return p.ring.SigningKey()
+	}
+	if len(p.signingKeys) > 0 {
+		return p.signingKeys[0]
+	}
+	return nil
+}
+
+// withOptionKeys makes a plugin that has not been through Init sign and
+// verify with the keys passed as options, for tests that call the token
+// functions directly. Init replaces the ring with the validated keys.
+func withOptionKeys(p *MagicLinkPlugin) *MagicLinkPlugin {
+	if ring, err := keyring.New(p.signingKeys...); err == nil {
+		p.ring = ring
+	}
+	return p
 }

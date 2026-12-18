@@ -54,13 +54,44 @@ const (
 // With an empty signing key no token is issued: nothing is sent and the empty
 // string is returned. A token signed with an empty key could be forged by
 // anyone, and VerifyCSRF would reject it anyway.
+//
+// The token already in the request's cookie is sent back unchanged when it
+// verifies with signingKey or with any of the server's own CSRF keys
+// (CSRFSigningKeysFromContext), so a caller that passes one key does not
+// discard a token the server still accepts while its key is being rotated.
+// Prefer SendCSRFTokenWithKeys(ctx, CSRFSigningKeysFromContext(ctx)), which
+// also signs with the key the server signs with.
 func SendCSRFToken(ctx context.Context, signingKey []byte) string {
-	if len(signingKey) == 0 {
+	return SendCSRFTokenWithKeys(ctx, [][]byte{signingKey})
+}
+
+// SendCSRFTokenWithKeys is SendCSRFToken for a server whose CSRF key is
+// being rotated (see WithCSRFSigningKeys and CSRFSigningKeysFromContext): a
+// new token is signed with the first key, and the token in the request's
+// cookie is kept if it verifies with any of the keys, or with any of the
+// server's own CSRF keys when ctx is a request context of a server.
+//
+// A cookie token that verifies with none of them (it was signed with a key
+// that has since been removed, or was not issued by this server) is replaced
+// by a new one, so that a browser is never left resending a token that can
+// no longer pass. With no usable first key nothing is issued and the empty
+// string is returned.
+func SendCSRFTokenWithKeys(ctx context.Context, signingKeys [][]byte) string {
+	if len(signingKeys) == 0 || len(signingKeys[0]) == 0 {
 		return ""
 	}
+	// Keep the browser's token while it is still good, so that a second tab,
+	// or an instance that signs with a different key in the middle of a
+	// rotation, does not invalidate the token the first tab holds.
+	//
+	// "Still good" means that the caller's keys or the server's verify it.
+	// The server's keys count because a caller may hold only one of them (the
+	// single key it has always passed to SendCSRFToken) while the server
+	// accepts several: replacing a token the server accepts would invalidate
+	// it in the browser's other tabs for nothing.
 	ct := csrfTokenFromCookie(ctx)
-	if ct == "" {
-		ct = generateCSRFToken(signingKey)
+	if ct == "" || (verifyCSRFTokenAny(ct, signingKeys) != nil && verifyCSRFTokenAny(ct, serverCSRFKeys(ctx)) != nil) {
+		ct = generateCSRFToken(signingKeys[0])
 	}
 
 	// Resend the cookie so we can push out expiration.
@@ -91,6 +122,15 @@ func SendCSRFToken(ctx context.Context, signingKey []byte) string {
 	return ct
 }
 
+// serverCSRFKeys returns the CSRF keys of the server ctx belongs to, without
+// copying them, or nil. For verification only.
+func serverCSRFKeys(ctx context.Context) [][]byte {
+	if s, ok := ServerFromContext(ctx); ok {
+		return s.csrfSigningKeys
+	}
+	return nil
+}
+
 // VerifyCSRF checks the incoming request for CSRF protection. A request
 // passes in one of two ways:
 //
@@ -104,6 +144,13 @@ func SendCSRFToken(ctx context.Context, signingKey []byte) string {
 //
 // If neither holds an error is returned.
 func VerifyCSRF(ctx context.Context, signingKey []byte) error {
+	return VerifyCSRFWithKeys(ctx, [][]byte{signingKey})
+}
+
+// VerifyCSRFWithKeys is VerifyCSRF for a server whose CSRF key is being
+// rotated: a signed token is accepted if it verifies with any of the keys
+// (see VerifyCSRFTokenWithKeys). Pass CSRFSigningKeysFromContext.
+func VerifyCSRFWithKeys(ctx context.Context, signingKeys [][]byte) error {
 	header := serverutil.HTTPHeaderValues(ctx, csrfHeader)
 	if csrfHeaderSatisfied(header) {
 		return nil
@@ -127,7 +174,7 @@ func VerifyCSRF(ctx context.Context, signingKey []byte) error {
 		return errors.Codef(codes.FailedPrecondition, "csrf: token mismatch")
 	}
 
-	return verifyCSRFToken(fromCookie, signingKey)
+	return verifyCSRFTokenAny(fromCookie, signingKeys)
 }
 
 // csrfHeaderSatisfied reports whether the CSRF header was sent with the
@@ -175,6 +222,18 @@ func VerifyCSRFToken(token string, signingKey []byte) error {
 	return verifyCSRFToken(token, signingKey)
 }
 
+// VerifyCSRFTokenWithKeys is VerifyCSRFToken with several keys: the token is
+// accepted if its signature matches any of them. It is how a token signed
+// before a key rotation keeps verifying while the old key is still listed
+// (sign with the first key, verify with all).
+//
+// The token names no key, so each key is tried: one HMAC-SHA256 over 32
+// bytes per key, compared in constant time. Empty keys are ignored, and with
+// no usable key at all every token is rejected.
+func VerifyCSRFTokenWithKeys(token string, signingKeys [][]byte) error {
+	return verifyCSRFTokenAny(token, signingKeys)
+}
+
 func generateCSRFToken(signingKey []byte) string {
 	randomData := make([]byte, csrfTokenLength)
 	if _, err := rand.Read(randomData); err != nil {
@@ -191,9 +250,21 @@ func generateCSRFToken(signingKey []byte) string {
 }
 
 func verifyCSRFToken(token string, signingKey []byte) error {
-	// With an empty key anyone can compute a valid MAC, so nothing verifies.
-	// This is also the state of a server with no CSRF signing key configured.
-	if len(signingKey) == 0 {
+	return verifyCSRFTokenAny(token, [][]byte{signingKey})
+}
+
+// verifyCSRFTokenAny checks a token's signature against each key.
+func verifyCSRFTokenAny(token string, signingKeys [][]byte) error {
+	// With an empty key anyone can compute a valid MAC, so an empty key
+	// verifies nothing. Having no key at all is also the state of a server
+	// with no CSRF signing key configured.
+	usable := 0
+	for _, key := range signingKeys {
+		if len(key) > 0 {
+			usable++
+		}
+	}
+	if usable == 0 {
 		return errors.Codef(codes.FailedPrecondition, "csrf: signed tokens are disabled because no signing key "+
 			"is configured (server.csrfSigningKey); send the x-csrf-protection header instead")
 	}
@@ -213,11 +284,21 @@ func verifyCSRFToken(token string, signingKey []byte) error {
 		return errors.Codef(codes.FailedPrecondition, "csrf: invalid data")
 	}
 
-	hasher := hmac.New(sha256.New, signingKey)
-	hasher.Write(randomData)
-	expectedMac := hasher.Sum(nil)
-
-	if !hmac.Equal(actualMac, expectedMac) {
+	// The token does not say which key signed it, so every key is tried: one
+	// HMAC per configured key, each compared in constant time. All of them are
+	// computed whichever matches.
+	valid := false
+	for _, key := range signingKeys {
+		if len(key) == 0 {
+			continue
+		}
+		hasher := hmac.New(sha256.New, key)
+		hasher.Write(randomData)
+		if hmac.Equal(actualMac, hasher.Sum(nil)) {
+			valid = true
+		}
+	}
+	if !valid {
 		return errors.Codef(codes.FailedPrecondition, "csrf: signature mismatch")
 	}
 
@@ -264,7 +345,7 @@ func csrfMetadataAnnotator(_ context.Context, r *http.Request) metadata.MD {
 // The decision fails closed. CSRF is skipped only when the key is absent, or
 // has exactly one value which is a safe method. Duplicated, empty or
 // unrecognized values are verified like an unsafe method.
-func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
+func csrfInterceptor(signingKeys ...[]byte) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		mode := csrfModeAuto
 		// By name, as for streams: a method without a proto descriptor has no
@@ -272,7 +353,7 @@ func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 		if v, ok := serverutil.MethodOptionByName(info.FullMethod, E_CsrfMode); ok {
 			mode = strings.ToLower(v.(string))
 		}
-		if err := enforceCSRF(ctx, mode, signingKey); err != nil {
+		if err := enforceCSRF(ctx, mode, signingKeys); err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
@@ -287,13 +368,13 @@ func csrfInterceptor(signingKey []byte) grpc.UnaryServerInterceptor {
 // so in "auto" mode GET streams (including every SSE stream, which is always a
 // GET) and direct gRPC clients are not checked, and streams opened with a
 // non-safe HTTP method are.
-func csrfStreamInterceptor(signingKey []byte) grpc.StreamServerInterceptor {
+func csrfStreamInterceptor(signingKeys ...[]byte) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		mode := csrfModeAuto
 		if v, ok := serverutil.MethodOptionByName(info.FullMethod, E_CsrfMode); ok {
 			mode = strings.ToLower(v.(string))
 		}
-		if err := enforceCSRF(ss.Context(), mode, signingKey); err != nil {
+		if err := enforceCSRF(ss.Context(), mode, signingKeys); err != nil {
 			return err
 		}
 		return handler(srv, ss)
@@ -302,7 +383,7 @@ func csrfStreamInterceptor(signingKey []byte) grpc.StreamServerInterceptor {
 
 // enforceCSRF applies the CSRF mode of a method to the request in ctx. It is
 // shared by the unary and stream interceptors so the two cannot drift.
-func enforceCSRF(ctx context.Context, mode string, signingKey []byte) error {
+func enforceCSRF(ctx context.Context, mode string, signingKeys [][]byte) error {
 	if mode == "off" {
 		logging.Track(ctx, "server.csrf_mode", "off")
 		return nil
@@ -319,7 +400,7 @@ func enforceCSRF(ctx context.Context, mode string, signingKey []byte) error {
 	}
 
 	// If we're here, we need to verify the CSRF token.
-	return VerifyCSRF(ctx, signingKey)
+	return VerifyCSRFWithKeys(ctx, signingKeys)
 }
 
 // csrfRequiredForMethods decides whether "auto" mode enforces CSRF, given every
