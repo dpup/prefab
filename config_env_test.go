@@ -1,8 +1,10 @@
 package prefab
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dpup/prefab/internal/config"
@@ -28,6 +30,21 @@ func useEmptyConfig(t *testing.T) {
 		envValues = origEnv
 		envValuesMu.Unlock()
 	})
+}
+
+// freshNamespaces counts the namespaces handed out by freshNamespace.
+var freshNamespaces atomic.Int64
+
+// freshNamespace returns a config namespace in which no key has been
+// registered, and the prefix of the environment variables that map to it.
+//
+// Registered keys and deprecated aliases live in a process-wide registry that
+// has no way to remove an entry. A test that checks what happens before a key
+// is registered therefore needs names of its own each time it runs, or it
+// passes once and fails on the second run of `go test -count=2`.
+func freshNamespace() (ns, envPrefix string) {
+	n := freshNamespaces.Add(1)
+	return fmt.Sprintf("envlisttest%d", n), fmt.Sprintf("PF__ENVLISTTEST%d__", n)
 }
 
 func TestEnvList_CoreKeysAreSplit(t *testing.T) {
@@ -62,35 +79,37 @@ func TestEnvList_OtherTypesAreNeverSplit(t *testing.T) {
 // environment.
 func TestEnvList_KeyRegisteredAfterEnvIsLoaded(t *testing.T) {
 	useEmptyConfig(t)
-	t.Setenv("PF__ENVLISTTEST__LATE_LIST", "one, two")
-	t.Setenv("PF__ENVLISTTEST__LATE_STRING", "one, two")
-	t.Setenv("PF__ENVLISTTEST__LATE_MANY", "x,y")
+	ns, env := freshNamespace()
+	lateList, lateString, lateMany := ns+".lateList", ns+".lateString", ns+".lateMany"
+	t.Setenv(env+"LATE_LIST", "one, two")
+	t.Setenv(env+"LATE_STRING", "one, two")
+	t.Setenv(env+"LATE_MANY", "x,y")
 	require.NoError(t, loadEnvConfig())
 
 	// Not registered yet: still the raw string.
-	assert.Equal(t, "one, two", ConfigString("envlisttest.lateList"))
-	assert.Empty(t, ConfigStrings("envlisttest.lateList"))
+	assert.Equal(t, "one, two", ConfigString(lateList))
+	assert.Empty(t, ConfigStrings(lateList))
 
-	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.lateList", Type: "[]string"})
-	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.lateString", Type: "string"})
-	RegisterConfigKeys(ConfigKeyInfo{Key: "envlisttest.lateMany", Type: "[]string"})
+	RegisterConfigKey(ConfigKeyInfo{Key: lateList, Type: "[]string"})
+	RegisterConfigKey(ConfigKeyInfo{Key: lateString, Type: "string"})
+	RegisterConfigKeys(ConfigKeyInfo{Key: lateMany, Type: "[]string"})
 
-	assert.Equal(t, []string{"one", "two"}, ConfigStrings("envlisttest.lateList"))
-	assert.Equal(t, "one, two", ConfigString("envlisttest.lateString"))
-	assert.Equal(t, []string{"x", "y"}, ConfigStrings("envlisttest.lateMany"))
+	assert.Equal(t, []string{"one", "two"}, ConfigStrings(lateList))
+	assert.Equal(t, "one, two", ConfigString(lateString))
+	assert.Equal(t, []string{"x", "y"}, ConfigStrings(lateMany))
 
 	// Registering again is harmless.
-	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.lateList", Type: "[]string"})
-	assert.Equal(t, []string{"one", "two"}, ConfigStrings("envlisttest.lateList"))
+	RegisterConfigKey(ConfigKeyInfo{Key: lateList, Type: "[]string"})
+	assert.Equal(t, []string{"one", "two"}, ConfigStrings(lateList))
 
 	// Defaults do not replace a value that came from the environment.
-	config.RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.lateList", Type: "[]string", Default: []string{"default"}})
+	config.RegisterConfigKey(ConfigKeyInfo{Key: lateList, Type: "[]string", Default: []string{"default"}})
 	for key, val := range config.DefaultConfigs() {
 		if !Config.Exists(key) {
 			require.NoError(t, Config.Set(key, val))
 		}
 	}
-	assert.Equal(t, []string{"one", "two"}, ConfigStrings("envlisttest.lateList"))
+	assert.Equal(t, []string{"one", "two"}, ConfigStrings(lateList))
 }
 
 func TestEnvList_EmptyValueGivesEmptyList(t *testing.T) {
@@ -238,37 +257,39 @@ func TestEnvList_TypeIsMatchedCaseInsensitively(t *testing.T) {
 
 func TestEnvList_DeprecatedAliasOfListKey(t *testing.T) {
 	useEmptyConfig(t)
-	t.Setenv("PF__ENVLISTTEST__OLD_BEFORE", "p,q")
-	t.Setenv("PF__ENVLISTTEST__OLD_AFTER", "r,s")
-	t.Setenv("PF__ENVLISTTEST__OLD_STRING", "t,u")
-	t.Setenv("PF__ENVLISTTEST__OLD_CHAIN", "v,w")
-	t.Setenv("PF__ENVLISTTEST__LOOP_A", "x,y")
+	ns, env := freshNamespace()
+	key := func(name string) string { return ns + "." + name }
+	t.Setenv(env+"OLD_BEFORE", "p,q")
+	t.Setenv(env+"OLD_AFTER", "r,s")
+	t.Setenv(env+"OLD_STRING", "t,u")
+	t.Setenv(env+"OLD_CHAIN", "v,w")
+	t.Setenv(env+"LOOP_A", "x,y")
 	require.NoError(t, loadEnvConfig())
 
 	// Alias registered after its replacement.
-	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.newAfter", Type: "[]string"})
-	RegisterDeprecatedKey("envlisttest.oldAfter", "envlisttest.newAfter")
-	assert.Equal(t, []string{"r", "s"}, ConfigStrings("envlisttest.oldAfter"))
+	RegisterConfigKey(ConfigKeyInfo{Key: key("newAfter"), Type: "[]string"})
+	RegisterDeprecatedKey(key("oldAfter"), key("newAfter"))
+	assert.Equal(t, []string{"r", "s"}, ConfigStrings(key("oldAfter")))
 
 	// Alias registered before its replacement.
-	RegisterDeprecatedKey("envlisttest.oldBefore", "envlisttest.newBefore")
-	assert.Equal(t, "p,q", Config.Get("envlisttest.oldBefore"), "the replacement's type is not known yet")
-	RegisterConfigKeys(ConfigKeyInfo{Key: "envlisttest.newBefore", Type: "[]string"})
-	assert.Equal(t, []string{"p", "q"}, ConfigStrings("envlisttest.oldBefore"))
+	RegisterDeprecatedKey(key("oldBefore"), key("newBefore"))
+	assert.Equal(t, "p,q", Config.Get(key("oldBefore")), "the replacement's type is not known yet")
+	RegisterConfigKeys(ConfigKeyInfo{Key: key("newBefore"), Type: "[]string"})
+	assert.Equal(t, []string{"p", "q"}, ConfigStrings(key("oldBefore")))
 
 	// Alias of an alias.
-	RegisterDeprecatedKey("envlisttest.oldChain", "envlisttest.oldAfter")
-	assert.Equal(t, []string{"v", "w"}, ConfigStrings("envlisttest.oldChain"))
+	RegisterDeprecatedKey(key("oldChain"), key("oldAfter"))
+	assert.Equal(t, []string{"v", "w"}, ConfigStrings(key("oldChain")))
 
 	// Alias of a key that is not a list.
-	RegisterConfigKey(ConfigKeyInfo{Key: "envlisttest.newString", Type: "string"})
-	RegisterDeprecatedKey("envlisttest.oldString", "envlisttest.newString")
-	assert.Equal(t, "t,u", Config.Get("envlisttest.oldString"))
+	RegisterConfigKey(ConfigKeyInfo{Key: key("newString"), Type: "string"})
+	RegisterDeprecatedKey(key("oldString"), key("newString"))
+	assert.Equal(t, "t,u", Config.Get(key("oldString")))
 
 	// Aliases that point at each other do not hang and are not split.
-	RegisterDeprecatedKey("envlisttest.loopA", "envlisttest.loopB")
-	RegisterDeprecatedKey("envlisttest.loopB", "envlisttest.loopA")
-	assert.Equal(t, "x,y", Config.Get("envlisttest.loopA"))
+	RegisterDeprecatedKey(key("loopA"), key("loopB"))
+	RegisterDeprecatedKey(key("loopB"), key("loopA"))
+	assert.Equal(t, "x,y", Config.Get(key("loopA")))
 }
 
 // A later source that sets a list key to a string identical to the environment
