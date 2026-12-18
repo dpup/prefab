@@ -67,7 +67,7 @@ func TestExpirationFromContext(t *testing.T) {
 		ctx := t.Context()
 		exp := expirationFromContext(ctx)
 		// Should return default 30 days
-		assert.Equal(t, time.Hour*24*30, exp)
+		assert.Equal(t, defaultTokenExpiration, exp)
 	})
 }
 

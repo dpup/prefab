@@ -8,6 +8,7 @@ import (
 
 	"github.com/dpup/prefab"
 	"github.com/dpup/prefab/errors"
+	"github.com/dpup/prefab/serverutil"
 	"google.golang.org/grpc/codes"
 )
 
@@ -40,7 +41,12 @@ func init() {
 			Key:         "auth.expiration",
 			Description: "How long identity tokens should be valid for",
 			Type:        "duration",
-			Default:     "24h",
+			Default:     defaultTokenExpiration.String(),
+		},
+		prefab.ConfigKeyInfo{
+			Key:         "auth.audience",
+			Description: "Audience (aud claim) identity tokens are issued for and must carry; defaults to the server address",
+			Type:        "string",
 		},
 		prefab.ConfigKeyInfo{
 			Key:         "auth.redirectAllowlist",
@@ -68,11 +74,31 @@ func init() {
 	)
 }
 
-const defaultTokenExpiration = time.Hour * 24 * 30
+// defaultTokenExpiration is the identity token lifetime when neither
+// `auth.expiration` nor WithExpiration sets one. It is also the registered
+// default for `auth.expiration`.
+const defaultTokenExpiration = 24 * time.Hour
 
 type signingKey struct{}
 
 type tokenExpiration struct{}
+
+type tokenAudience struct{}
+
+func injectAudience(audience string) prefab.ConfigInjector {
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, tokenAudience{}, audience)
+	}
+}
+
+// audienceFromContext returns the audience identity tokens are issued for and
+// checked against: the configured one, or the server address.
+func audienceFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(tokenAudience{}).(string); ok && v != "" {
+		return v
+	}
+	return serverutil.AddressFromContext(ctx)
+}
 
 func injectSigningKey(key []byte) prefab.ConfigInjector {
 	return func(ctx context.Context) context.Context {
@@ -118,7 +144,7 @@ func WithSigningKeyForTest(ctx context.Context) context.Context {
 }
 
 func expirationFromContext(ctx context.Context) time.Duration {
-	if v, ok := ctx.Value(tokenExpiration{}).(time.Duration); ok {
+	if v, ok := ctx.Value(tokenExpiration{}).(time.Duration); ok && v > 0 {
 		return v
 	}
 	return defaultTokenExpiration

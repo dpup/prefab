@@ -680,6 +680,31 @@ When using authentication plugins, follow these security practices:
    auth:
      expiration: 1h  # Short-lived tokens for sensitive operations
    ```
+   The default is 24h. A value under one second, or one that does not parse,
+   stops the server at startup. Always write a unit: a bare `3600` is 3600
+   nanoseconds, not an hour, and is refused for that reason.
+
+   **Bind tokens to the service.** Identity tokens are issued with the server
+   `address` as issuer (`iss`) and, by default, as audience (`aud`), and are
+   only accepted when both match exactly. Services that share a signing key
+   and would otherwise share an audience (the same `address`, or one set
+   explicitly) accept each other's tokens; give each its own audience:
+   ```yaml
+   auth:
+     audience: billing-api   # or auth.WithAudience("billing-api")
+   ```
+   An audience that is set but blank (`PF__AUTH__AUDIENCE=`) stops the server
+   at startup, as a blank signing key does; leave it unset for the default.
+
+   A token must also carry a subject (`sub`) and an ID (`jti`), which is what
+   revocation keys on; tokens where either is missing or blank are rejected,
+   and so is an ID in the `magiclink:` namespace, which the magiclink plugin
+   uses for its own blocklist records.
+
+   Every reason an identity token is refused (bad signature, expired, revoked,
+   wrong issuer or audience, missing claims) is reported as `Unauthenticated`
+   (HTTP 401). `auth.ErrInvalidToken` carried `InvalidArgument` (HTTP 400)
+   before v0.7.0.
 
 3. **Enable token revocation** with a storage plugin:
    ```go

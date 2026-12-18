@@ -115,7 +115,10 @@ Gateway), because they would let a client forge internal metadata such as
 ## Authentication Security
 
 - Signing keys are mandatory: at least 32 random bytes each (see Signing Keys below)
-- Set appropriate token expiration
+- Set appropriate token expiration (`auth.expiration`, default 24h). Always give a unit: anything under one second, including a bare `3600` (nanoseconds), is a startup error
+- Identity tokens are bound to the server: `iss` is the server `address` and `aud` is `auth.audience` (default: the address). Give services that share a signing key different audiences. An `auth.audience` that is set but blank is a startup error
+- Tokens without `sub` or `jti` (missing or blank), or with a `jti` starting with `magiclink:`, are rejected. Custom login providers must set `Identity.Subject`; a missing `SessionID` is generated when the token is issued
+- Every rejected identity token is `Unauthenticated` (HTTP 401), including `auth.ErrInvalidToken`, which was `InvalidArgument` (400) before v0.7.0
 - Enable token revocation with storage plugin
 - Use HTTPS in production
 - Rotate signing keys periodically

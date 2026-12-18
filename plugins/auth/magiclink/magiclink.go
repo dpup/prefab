@@ -157,8 +157,10 @@ func (p *MagicLinkPlugin) Init(ctx context.Context, r *prefab.Registry) error {
 		return err
 	}
 	p.signingKey = key
-	if p.tokenExpiration == 0 {
-		return errors.New("magiclink: config missing token expiration")
+	if p.tokenExpiration <= 0 {
+		return errors.New("magiclink: config missing token expiration: set auth.magiclink.expiration " +
+			"(environment variable PF__AUTH__MAGICLINK__EXPIRATION) to a positive duration such as 15m, " +
+			"or use magiclink.WithExpiration")
 	}
 
 	p.emailer = r.Get(email.PluginName).(*email.EmailPlugin)

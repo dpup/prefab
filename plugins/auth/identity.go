@@ -2,11 +2,14 @@ package auth
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/serverutil"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
@@ -81,18 +84,31 @@ func IdentityFromContext(ctx context.Context) (Identity, error) {
 }
 
 // IdentityToken creates a signed JWT for the given identity.
+//
+// The identity must have a Subject. If it has no SessionID a random one is
+// generated, so that every token carries a `jti` and can be revoked.
 func IdentityToken(ctx context.Context, identity Identity) (string, error) {
-	// Both issuer and audience are set to the current server, indicating that the
-	// token was created by this server and is only intended to be used for this
-	// server.
-	address := serverutil.AddressFromContext(ctx)
+	if strings.TrimSpace(identity.Subject) == "" {
+		return "", errors.NewC("auth: cannot issue an identity token for an identity with no subject", codes.Internal)
+	}
+	sessionID := identity.SessionID
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = uuid.NewString()
+	}
+	if hasReservedTokenIDPrefix(sessionID) {
+		return "", errors.NewC("auth: cannot issue an identity token whose session ID starts with a reserved "+
+			"prefix (magiclink:)", codes.Internal)
+	}
 
+	// The issuer is this server. The audience is this server too unless one is
+	// configured (`auth.audience`): the token was created by this server and is
+	// only intended to be used with it.
 	claims := &Claims{
 		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        identity.SessionID,
+			ID:        sessionID,
 			Subject:   identity.Subject,
-			Audience:  jwt.ClaimStrings{address},
-			Issuer:    address,
+			Audience:  jwt.ClaimStrings{audienceFromContext(ctx)},
+			Issuer:    serverutil.AddressFromContext(ctx),
 			IssuedAt:  jwt.NewNumericDate(timeFunc()),
 			ExpiresAt: jwt.NewNumericDate(timeFunc().Add(expirationFromContext(ctx))),
 		},
@@ -128,7 +144,8 @@ func IdentityToken(ctx context.Context, identity Identity) (string, error) {
 // ParseIdentityToken takes a signed JWT, validates it, and returns the identity
 // information encoded within. Invalid and expired tokens will error.
 func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, error) {
-	address := serverutil.AddressFromContext(ctx)
+	issuer := serverutil.AddressFromContext(ctx)
+	audience := audienceFromContext(ctx)
 
 	// A missing key is a server misconfiguration, not a bad token: report it as
 	// such instead of letting it surface as an unverifiable token.
@@ -147,8 +164,8 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 		// algorithm guards against algorithm confusion should the key func ever
 		// return a non-HMAC key.
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		jwt.WithIssuer(address), // TODO: Possibly relax to allow tokens created by other issuers.
-		jwt.WithAudience(address),
+		jwt.WithIssuer(issuer),
+		jwt.WithAudience(audience),
 		jwt.WithLeeway(jwtLeeway),
 		jwt.WithTimeFunc(timeFunc),
 		jwt.WithIssuedAt(),
@@ -165,6 +182,9 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 
 	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
 		if err := claims.Validate(); err != nil {
+			return Identity{}, err
+		}
+		if err := validateRegisteredClaims(claims, issuer, audience); err != nil {
 			return Identity{}, err
 		}
 		// auth_time is dereferenced below; a signed token that omits it is
@@ -208,21 +228,91 @@ func ParseIdentityToken(ctx context.Context, tokenString string) (Identity, erro
 	return Identity{}, errors.Mark(ErrInvalidToken, 0).Append("invalid claims")
 }
 
+// reservedTokenIDPrefixes are prefixes an identity token's `jti` may not
+// have. Token IDs are blocklist keys (see Blocklist), and plugins that keep
+// other records in the blocklist put them under a prefix: the magiclink plugin
+// records redeemed links as "magiclink:<link id>". An identity token whose ID
+// sat in such a namespace could be revoked by, or could revoke, a record of
+// another kind, so none is issued or accepted.
+var reservedTokenIDPrefixes = []string{"magiclink:"}
+
+func hasReservedTokenIDPrefix(id string) bool {
+	for _, prefix := range reservedTokenIDPrefixes {
+		if strings.HasPrefix(id, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateRegisteredClaims checks the registered claims the JWT library does
+// not insist on.
+//
+// The library skips the issuer check when the expected issuer is empty, and
+// the audience check when the expected audience is empty (a context with an
+// empty `address`), so issuer and audience are compared again here, exactly,
+// whatever the expected values are. A token minted for another issuer or
+// audience is never accepted.
+//
+// `sub` and `jti` must be present and not blank: a token without a subject
+// identifies no one, and a token without an ID cannot be revoked. The ID must
+// also stay out of the blocklist namespaces of other plugins.
+//
+// Every failure is ErrInvalidToken, which is Unauthenticated like the
+// library's own failures.
+func validateRegisteredClaims(claims *Claims, issuer, audience string) error {
+	if claims.Issuer != issuer {
+		return errors.Mark(ErrInvalidToken, 0).Append("wrong issuer")
+	}
+	if !slices.Contains(claims.Audience, audience) {
+		return errors.Mark(ErrInvalidToken, 0).Append("wrong audience")
+	}
+	if strings.TrimSpace(claims.Subject) == "" {
+		return errors.Mark(ErrInvalidToken, 0).Append("missing sub")
+	}
+	if strings.TrimSpace(claims.ID) == "" {
+		return errors.Mark(ErrInvalidToken, 0).Append("missing jti")
+	}
+	if hasReservedTokenIDPrefix(claims.ID) {
+		return errors.Mark(ErrInvalidToken, 0).Append("reserved jti")
+	}
+	return nil
+}
+
 // WithIdentityForTest creates a new context with the given identity
 // attached. This is useful for testing, where we want to simulate a request
 // with a given identity.
+//
+// When the identity has a Subject and a SessionID, a signed identity token for
+// it is attached as the `authorization` metadata, exactly as a client would
+// send it, and IdentityFromContext returns what that token carries: the same
+// identity, with AuthTime in whole seconds. The request is a first-party
+// session, so it can use AssumeIdentity.
+//
+// An identity without a Subject or without a SessionID is not one a token
+// carries (a token needs `sub`, and always has a `jti`). It is supplied as
+// given by an extractor of its own instead, with no token attached. That is
+// enough for handlers that only call IdentityFromContext; it is not a
+// first-party session.
 //
 // If the context has no signing key, a random per-process test key is added,
 // see WithSigningKeyForTest.
 func WithIdentityForTest(ctx context.Context, identity Identity) context.Context {
 	ctx = WithIdentityExtractorsForTest(ctx)
 	if identity == (Identity{}) {
-		// Short-circuity to avoid serialization/deserialization of empty identity.
+		// No identity: only the default extractors.
 		return ctx
 	}
-	tokenString, _ := IdentityToken(ctx, identity)
-	md := metadata.Pairs("authorization", tokenString)
-	return metadata.NewIncomingContext(ctx, md)
+	if identity.Subject != "" && identity.SessionID != "" {
+		if tokenString, err := IdentityToken(ctx, identity); err == nil {
+			return metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", tokenString))
+		}
+	}
+	return WithIdentityExtractors(ctx,
+		func(context.Context) (Identity, error) { return identity, nil },
+		identityFromAuthHeader,
+		identityFromCookie,
+	)
 }
 
 // WithIdentityExtractorsForTest returns a context with the default identity
