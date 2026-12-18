@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,6 +82,11 @@ type Server struct {
 
 	// Time allowed for HTTP drain, and then again for plugins, on Shutdown.
 	shutdownGracePeriod time.Duration
+
+	// httpMu guards httpServer and httpStopped, which Start and Shutdown may
+	// touch from different goroutines.
+	httpMu      sync.Mutex
+	httpStopped bool
 
 	// Context that is propagated to gateway handlers.
 	baseContext context.Context
@@ -258,7 +264,9 @@ func (s *Server) Start() error {
 	s.warnOnUnprotectedStreams()
 
 	addr := fmt.Sprintf("%s:%d", s.host, s.port)
-	s.httpServer = s.newHTTPServer(ctx, addr)
+	// Configured through a local variable and only then published: Shutdown
+	// may run concurrently with the rest of Start.
+	srv := s.newHTTPServer(ctx, addr)
 
 	var done = make(chan struct{})
 	var err error
@@ -285,7 +293,7 @@ func (s *Server) Start() error {
 		defer ln.Close()
 	} else {
 		addr = ln.Addr().String()
-		s.httpServer.Addr = addr
+		srv.Addr = addr
 	}
 
 	grpcHandler := s.grpcServer
@@ -300,21 +308,9 @@ func (s *Server) Start() error {
 		}
 	})
 
-	if s.certFile != "" {
-		s.httpServer.Handler = handler
-		s.httpServer.TLSConfig = tlsConfigWithMinVersion(s.tlsMinVersion)
-		logging.Infof(s.baseContext, "🚀  Listening for traffic on https://%s\n", addr)
-		err = s.httpServer.ServeTLS(ln, s.certFile, s.keyFile)
-	} else {
-		// Enable cleartext HTTP/2 (h2c) alongside HTTP/1.1 so that gRPC traffic
-		// works without TLS. This replaces the deprecated h2c.NewHandler wrapper.
-		protocols := new(http.Protocols)
-		protocols.SetHTTP1(true)
-		protocols.SetUnencryptedHTTP2(true)
-		s.httpServer.Handler = handler
-		s.httpServer.Protocols = protocols
-		logging.Infof(s.baseContext, "🚀  Listening for traffic on http://%s\n", addr)
-		err = s.httpServer.Serve(ln)
+	stopped, err := s.serve(srv, ln, handler, addr)
+	if stopped {
+		return nil
 	}
 
 	if !errors.Is(err, http.ErrServerClosed) {
@@ -323,6 +319,46 @@ func (s *Server) Start() error {
 
 	<-done
 	return nil
+}
+
+// serve publishes srv and serves ln until the server is shut down. stopped is
+// true when Shutdown was called before the server started serving.
+func (s *Server) serve(srv *http.Server, ln net.Listener, handler http.Handler, addr string) (stopped bool, err error) {
+	srv.Handler = handler
+	scheme := "https"
+	if s.certFile != "" {
+		srv.TLSConfig = tlsConfigWithMinVersion(s.tlsMinVersion)
+	} else {
+		// Enable cleartext HTTP/2 (h2c) alongside HTTP/1.1 so that gRPC traffic
+		// works without TLS. This replaces the deprecated h2c.NewHandler wrapper.
+		scheme = "http"
+		srv.Protocols = new(http.Protocols)
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
+	}
+
+	if !s.publishHTTPServer(srv) {
+		// Shutdown was called before the server started serving.
+		_ = ln.Close()
+		return true, nil
+	}
+	logging.Infof(s.baseContext, "🚀  Listening for traffic on %s://%s\n", scheme, addr)
+	if s.certFile != "" {
+		return false, srv.ServeTLS(ln, s.certFile, s.keyFile)
+	}
+	return false, srv.Serve(ln)
+}
+
+// publishHTTPServer makes srv the server that Shutdown stops. It reports false
+// when Shutdown has already been called, in which case srv must not serve.
+func (s *Server) publishHTTPServer(srv *http.Server) bool {
+	s.httpMu.Lock()
+	defer s.httpMu.Unlock()
+	if s.httpStopped {
+		return false
+	}
+	s.httpServer = srv
+	return true
 }
 
 // Shutdown gracefully shuts down the server. In-flight HTTP requests get the
@@ -340,13 +376,22 @@ func (s *Server) Shutdown() error {
 	ctx, cancel := context.WithTimeout(s.baseContext, grace)
 	defer cancel()
 
-	err := s.httpServer.Shutdown(ctx)
+	// Shutdown may be called while Start is still setting up, or before it.
+	s.httpMu.Lock()
+	s.httpStopped = true
+	srv := s.httpServer
+	s.httpServer = nil
+	s.httpMu.Unlock()
+
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
 	if err != nil {
 		logging.Infof(s.baseContext, "❌ HTTP shutdown error: %v", err)
 	} else {
 		logging.Info(s.baseContext, "👍 HTTP connections drained")
 	}
-	s.httpServer = nil
 
 	// Close the shared SSE client connection if it exists
 	if s.sseClientConn != nil {

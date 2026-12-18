@@ -374,9 +374,10 @@ func TestPool_ShutdownHonoursContextAndAbandons(t *testing.T) {
 		require.NoError(t, p.Submit(func() { ran.Add(1) }))
 	}
 
+	// Taken before the deadline is set, so the elapsed time cannot read short.
+	begin := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	begin := time.Now()
 	require.ErrorIs(t, p.Wait(ctx), context.DeadlineExceeded)
 	assert.Less(t, time.Since(begin), 5*time.Second)
 

@@ -314,9 +314,10 @@ func TestBus_ShutdownHonoursDeadline(t *testing.T) {
 		bus.Publish("queued", i)
 	}
 
+	// Taken before the deadline is set, so the elapsed time cannot read short.
+	begin := time.Now()
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	begin := time.Now()
 	var err error
 	within(t, "Shutdown", func() { err = bus.Shutdown(ctx) })
 	require.Error(t, err)
