@@ -209,6 +209,7 @@ func TestIsReservedMetadataKey(t *testing.T) {
 		"authorization", "Authorization", "cookie", "csrf-token", "x-forwarded-for",
 		"x-forwarded-host", "x-forwarded-proto", "X-Forwarded-Proto", " forwarded ", "Forwarded",
 		"x-real-ip", "X-Real-IP\t", "content-type", "user-agent", "host", "te", "connection",
+		"prefab-gateway-tls", "Prefab-Gateway-Tls",
 	}
 	for _, k := range reserved {
 		if !IsReservedMetadataKey(k) {

@@ -969,6 +969,73 @@ custom listener), do not set `CurvePreferences` unless you have to: setting it
 without including `tls.X25519MLKEM768` silently disables the hybrid key
 exchange.
 
+### Checking the negotiated key exchange
+
+Nothing fails when a connection falls back to a classical key exchange, so
+prefab reports what each connection it terminates actually negotiated.
+
+**In logs.** The request log of every gRPC call (the `finished call` line of
+the logging interceptor, for unary and streaming methods, called directly or
+through the Gateway or SSE) carries two more fields:
+
+| Field | Values |
+| --- | --- |
+| `tls.version` | `1.3` or `1.2` |
+| `tls.group` | the key exchange group as `crypto/tls` names it: `X25519MLKEM768`, `SecP256r1MLKEM768` or `SecP384r1MLKEM1024` for a hybrid post-quantum exchange; `X25519`, `CurveP256`, `CurveP384` or `CurveP521` for a classical one; `none` for a TLS 1.2 connection with a legacy RSA key exchange |
+
+```json
+{"logger":"/myapp.Service/Get","msg":"finished call with code OK","tls.version":"1.3","tls.group":"X25519MLKEM768"}
+```
+
+(Abridged: the other fields of the request log are unchanged.)
+
+To find the clients that do not get a hybrid key exchange, search the request
+logs for a `tls.group` that does not contain `MLKEM`, or a `tls.version` of
+`1.2`.
+
+No log line is added: the fields ride on the request log prefab already
+writes, and a connection that completes a handshake without sending a request
+logs nothing, as before. Failed handshakes are not reported by this mechanism
+(Go's `net/http` writes them to the standard logger, also as before).
+
+**In code.** `prefab.TLSInfoFromContext` returns the same values in handlers
+and interceptors:
+
+```go
+if info, ok := prefab.TLSInfoFromContext(ctx); ok && !info.HybridPostQuantum() {
+    // info.Version (tls.VersionTLS13), info.Group (tls.X25519), or by name:
+    // info.VersionName() == "1.3", info.GroupName() == "X25519"
+}
+```
+
+It works in gRPC handlers and interceptors and, with `r.Context()`, in HTTP
+handlers. For a call that came through the Gateway or SSE it describes the
+client's connection, not the Gateway's own loopback connection to the gRPC
+server. `HybridPostQuantum` is about the key exchange only; the certificate is
+classical either way.
+
+Limits:
+
+- The values describe the TLS connection that ends at prefab, which is the
+  client's own connection only when nothing terminates TLS in front of it.
+  Behind a TLS-terminating proxy or load balancer, the proxy decides the key
+  exchange with the client and prefab cannot see it; check the proxy's own
+  logs. If the proxy forwards over plain HTTP, nothing is reported (`ok` is
+  false, and the log fields are absent). If it re-encrypts to a prefab server
+  that has TLS enabled, the values are those of the proxy's connection to
+  prefab, and say nothing about the client.
+- A direct gRPC client that sends the reserved `prefab-gateway-tls` metadata
+  key reports nothing for that call. The key belongs to the Gateway's loopback
+  connection, is removed from every request and cannot be allow-listed with
+  `server.incomingHeaders`.
+- The fields are on the gRPC request log. Plain HTTP handlers
+  (`WithHTTPHandler`) have no request log of their own; use
+  `TLSInfoFromContext` there.
+- A request served on a resumed TLS session reports the group of the
+  handshake that resumed it (TLS 1.3) or of the original session (TLS 1.2).
+- Outbound connections the application makes (databases, SMTP, HTTP clients)
+  are not covered; read `tls.ConnectionState.CurveID` on those yourself.
+
 ## Cryptography Roadmap and Post-Quantum Readiness
 
 This section tracks the crypto hardening work of
@@ -989,6 +1056,7 @@ toolchain in `go.mod` (Go 1.26).
 | Google OAuth `state` is signed with a key derived from the client secret (HKDF-SHA256 with a fixed label), not with the secret itself | Shipped in 0.7.0 |
 | Argon2id is the default password hasher (`pwdauth.DefaultHasher`); bcrypt hashes still verify and are replaced on the next login when the account store implements `pwdauth.PasswordUpdater` | Shipped in 0.7.0 |
 | `gopkg.in/gomail.v2` replaced by `github.com/wneessen/go-mail`; mail is only sent over verified TLS unless `email.smtp.requireTLS` is `false` | Shipped in 0.7.0 |
+| The negotiated TLS version and key exchange group are reported for connections prefab terminates: `tls.version` and `tls.group` on the request log, and `prefab.TLSInfoFromContext` | Unreleased, planned for 0.8.0 |
 | HS256 stays the default for identity tokens | Decided, see below |
 | Opt-in asymmetric signing behind a signer/verifier interface, with a post-quantum algorithm as the target | Future work, not scheduled |
 
@@ -1046,7 +1114,10 @@ Related hardening that shipped in 0.7.0 outside the issue's list:
     unset or lists a hybrid group.
 
   Nothing fails when a condition does not hold: the handshake quietly uses a
-  classical key exchange.
+  classical key exchange. To check what your clients actually get, read the
+  `tls.version` and `tls.group` fields of the request log or call
+  `prefab.TLSInfoFromContext`; see
+  [Checking the negotiated key exchange](#checking-the-negotiated-key-exchange).
 
 **Not quantum-safe today**
 
