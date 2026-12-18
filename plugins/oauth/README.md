@@ -41,7 +41,7 @@ Before going to production, make sure you've done the following:
 - [ ] **List each client's `Scopes`.** A client is granted only the scopes it lists, and a client with no `Scopes` is granted none (see [Scopes](#scopes)). Avoid `AllowAnyScope`. Consider `WithDefinedScopes` so a misspelt scope fails at startup.
 - [ ] **Use a persistent `TokenStore`** (see [Storage](#storage)). The default in-memory store loses all tokens on restart and doesn't scale past a single instance.
 - [ ] **Mark only your own clients `Trusted`.** Every other client gets a consent prompt on each authorization request (see [Consent](#consent)). Never set `Trusted` from user input or for a client a third party registered.
-- [ ] **Share the consent signing key across instances**: set `server.csrfSigningKey` / `prefab.WithCSRFSigningKey`, or a dedicated `oauth.consentSigningKey` / `WithConsentSigningKey`, otherwise an approval rendered by one instance is rejected by another.
+- [ ] **Set the consent signing key, the same on every instance**: `server.csrfSigningKey` / `prefab.WithCSRFSigningKey`, or a dedicated `oauth.consentSigningKey` / `WithConsentSigningKey`. The server does not start without one of them, even if no client is ever asked for consent (see [Consent](#consent)). Instances with different keys reject each other's approvals.
 - [ ] **Several instances on one token store?** Implement `oauth.CodeConsumer` on the store so an authorization code is single use across instances, and return `oauth.ErrInvalidGrant` for missing records (see [Persistent Storage](#persistent-storage)).
 - [ ] **Store client secrets hashed.** Generate secrets with `oauth.GenerateClientSecret()` and persist only the stored form it returns (see [Client secrets](#client-secrets)). Confidential clients must have a non-empty secret — `WithClient` panics if `Public: false` and `Secret` is empty.
 - [ ] **Require `state` on all authorization requests** from your clients as a CSRF defense (OAuth 2.0 §10.12).
@@ -166,7 +166,7 @@ oauth.NewBuilder().
 |-----|------|---------|-------------|
 | `oauth.enforcePkce` | bool | `true` | Require PKCE (`S256`) for public clients. Accepts `true`/`false`, `1`/`0`, `t`/`f`, `yes`/`no`, `on`/`off` in any case. A missing key enforces; any other value is a startup error naming the key (only a logged warning when `WithEnforcePKCE` is used, which always wins) |
 | `oauth.issuer` | string | `address` config | Public origin of the OAuth server: the issuer and the prefix of every metadata endpoint URL. Must be `http(s)://host[:port]` with no path |
-| `oauth.consentSigningKey` | string | derived from the server's CSRF signing key | Key that authenticates consent forms. Share it between instances. See [Consent](#consent) |
+| `oauth.consentSigningKey` | string | derived from the server's CSRF signing key | Key that authenticates consent forms, at least 32 random bytes. Share it between instances. Required when the server has no CSRF signing key: with neither, startup fails. See [Consent](#consent) |
 | `oauth.legacyRawTokenLookup` | bool | `false` | Migration aid: also look up codes and tokens by raw value, for token stores written before v0.7.0. See [Tokens at rest](#tokens-at-rest) |
 
 ## Client Types
@@ -321,7 +321,15 @@ Consent is **not remembered**. Every authorization request for an untrusted clie
 - Anything that fails these checks shows the consent page again. It is never treated as approval.
 - The page is served with `Cache-Control: no-store`, `X-Frame-Options: DENY` and a Content-Security-Policy with `frame-ancestors 'none'` and `default-src 'none'`, contains no script, and escapes every value it displays.
 
-The signing key comes from the first of: `WithConsentSigningKey`; the `oauth.consentSigningKey` config key; the server's CSRF signing key, whether that was set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`. The consent key is always derived from the chosen key, so consent forms and CSRF tokens are not interchangeable. A key that is supplied but empty fails startup, and so does an `oauth.consentSigningKey` that is shorter than 32 bytes or plainly a placeholder (see [Signing keys](../../docs/security.md#signing-keys)). If none of the three is set, or the server's CSRF key is a random per-process key (`prefab.WithEphemeralSigningKeys()`), the consent key is random too, a warning is logged, and approvals do not survive a restart or cross instances.
+The signing key comes from the first of: `WithConsentSigningKey`; the `oauth.consentSigningKey` config key; the server's CSRF signing key, whether that was set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`. The consent key is always derived from the chosen key, so consent forms and CSRF tokens are not interchangeable. A key that is supplied but empty fails startup, and so does an `oauth.consentSigningKey` that is shorter than 32 bytes or plainly a placeholder (see [Signing keys](../../docs/security.md#signing-keys)).
+
+**One of the three is required.** Since v0.7.0 a server with the OAuth plugin and none of them does not start: `Server.Start()` returns an error that names all three. There is no generated fallback key. The rule does not depend on your clients: it applies equally to a server that only issues client-credentials tokens, or whose clients are all `Trusted`, and so never shows a consent page. Whether a page will be shown depends on each client, and clients can be added to a `ClientStore` at runtime, so the plugin cannot tell at startup; requiring the key always means `/oauth/authorize` is never left to sign a form with a key the other instances do not have. A server that already sets `server.csrfSigningKey` needs nothing more. Otherwise:
+
+```bash
+export PF__OAUTH__CONSENT_SIGNING_KEY="$(openssl rand -hex 32)"   # generate once, store it, share it between instances
+```
+
+For local development and tests only, `prefab.WithEphemeralSigningKeys()` (or `server.ephemeralSigningKeys: true`) lets the server start without a key: the CSRF key is then random for each process, the consent key is derived from it, a warning is logged, and approvals do not survive a restart or cross instances. The opt-in is refused unless `address` is a loopback address.
 
 ### Who can use the authorization endpoint
 

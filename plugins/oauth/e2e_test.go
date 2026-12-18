@@ -504,6 +504,105 @@ func TestE2E_ConsentKeyFollowsWithCSRFSigningKey(t *testing.T) {
 // is a bearer credential. This pins what the documentation says about that:
 // a script holding a session cookie can obtain a grant as the browser can,
 // the grant outlives that session's logout, and /oauth/revoke ends it.
+// e2eSetConfig sets a config key for the length of a test.
+func e2eSetConfig(t *testing.T, key string, value any) {
+	t.Helper()
+	existed, orig := prefab.Config.Exists(key), prefab.Config.Get(key)
+	require.NoError(t, prefab.Config.Set(key, value))
+	t.Cleanup(func() {
+		prefab.Config.Delete(key)
+		if existed {
+			require.NoError(t, prefab.Config.Set(key, orig))
+		}
+	})
+}
+
+// A server with the OAuth plugin and no consent key from any source must not
+// start, whatever its clients are: there is no random fallback key. This is
+// the path an application takes (prefab.New and Start), without the
+// development opt-in that TestMain sets for the rest of the package.
+func TestE2E_ConsentKeyIsRequiredToStart(t *testing.T) {
+	e2eSetConfig(t, "server.ephemeralSigningKeys", false)
+	require.False(t, prefab.Config.Exists("server.csrfSigningKey"), "the sample config must not set a CSRF key")
+	require.False(t, prefab.Config.Exists("oauth.consentSigningKey"))
+
+	server := func(client oauth.Client, opts ...prefab.ServerOption) (*prefab.Server, int) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := ln.Addr().(*net.TCPAddr).Port
+		require.NoError(t, ln.Close())
+		p := oauth.NewBuilder().WithClient(client).WithIssuer(fmt.Sprintf("http://127.0.0.1:%d", port)).Build()
+		return prefab.New(append([]prefab.ServerOption{
+			prefab.WithHost("127.0.0.1"), prefab.WithPort(port),
+			prefab.WithPlugin(auth.Plugin(auth.WithSigningKey(e2eAuthSigningKey))),
+			prefab.WithPlugin(p),
+		}, opts...)...), port
+	}
+
+	clients := map[string]oauth.Client{
+		"asked for consent":       {ID: "third", Secret: "third-secret", RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read"}},
+		"trusted":                 {ID: "first", Secret: "first-secret", Trusted: true, RedirectURIs: []string{e2eRedirect}, Scopes: []string{"read"}},
+		"client credentials only": {ID: "machine", Secret: "machine-secret", Scopes: []string{"read"}},
+	}
+	for name, client := range clients {
+		t.Run("refused: "+name, func(t *testing.T) {
+			srv, _ := server(client)
+			done := make(chan error, 1)
+			go func() { done <- srv.Start() }()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(5 * time.Second):
+				_ = srv.Shutdown()
+				t.Fatal("the server started without a consent signing key")
+			}
+			require.Error(t, err)
+			for _, want := range []string{
+				"oauth.consentSigningKey", "PF__OAUTH__CONSENT_SIGNING_KEY", "oauth.WithConsentSigningKey",
+				"server.csrfSigningKey", "PF__SERVER__CSRF_SIGNING_KEY", "prefab.WithCSRFSigningKey",
+				"prefab.WithEphemeralSigningKeys()",
+			} {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+
+	// Either key is enough: the server gets past plugin initialisation and
+	// serves the metadata document.
+	starts := func(t *testing.T, srv *prefab.Server, port int) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start() }()
+		t.Cleanup(func() { _ = srv.Shutdown() })
+		url := fmt.Sprintf("http://127.0.0.1:%d/.well-known/oauth-authorization-server", port)
+		require.Eventually(t, func() bool {
+			select {
+			case err := <-done:
+				require.NoError(t, err, "the server must start")
+			default:
+			}
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode == http.StatusOK
+		}, 5*time.Second, 20*time.Millisecond, "server did not start")
+	}
+	t.Run("starts with the CSRF signing key", func(t *testing.T) {
+		srv, port := server(clients["client credentials only"],
+			prefab.WithCSRFSigningKey("csrf-key-x-set-through-the-option-0123456789"))
+		starts(t, srv, port)
+	})
+	t.Run("starts with oauth.consentSigningKey", func(t *testing.T) {
+		e2eSetConfig(t, "oauth.consentSigningKey", "consent key from the configuration 123")
+		srv, port := server(clients["client credentials only"])
+		starts(t, srv, port)
+	})
+}
+
 func TestE2E_SessionCookieIsABearerCredential(t *testing.T) {
 	s := startE2E(t)
 	authorize := "/oauth/authorize?" + e2eAuthorizeQuery("first-spa", "read").Encode()

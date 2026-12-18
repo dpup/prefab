@@ -17,11 +17,13 @@ import (
 	"time"
 
 	"github.com/dpup/prefab"
+	"github.com/dpup/prefab/errors"
 	"github.com/dpup/prefab/internal/config"
 	"github.com/dpup/prefab/logging"
 	"github.com/dpup/prefab/plugins/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 const otherRedirectURI = "https://app.example.com/alt-callback"
@@ -826,14 +828,78 @@ func TestInit_ConsentSigningKey(t *testing.T) {
 		}
 	})
 
-	t.Run("with no source at all a key is still resolved, by noConsentSigningKey", func(t *testing.T) {
+	t.Run("with no source at all startup fails and the error names every source", func(t *testing.T) {
 		unsetConfig(t, "oauth.consentSigningKey")
+		setConfig(t, "server.ephemeralSigningKeys", "false")
 		// initPlugin passes a context without a server, so there is no CSRF key.
+		// What the clients are makes no difference: the key is always required.
+		for name, mod := range map[string]func(*Builder){
+			"no clients": nil,
+			"a client that is asked": func(b *Builder) {
+				b.WithClient(Client{ID: "third", Secret: "s", RedirectURIs: []string{testRedirectURI}})
+			},
+			"only a trusted client": func(b *Builder) {
+				b.WithClient(Client{ID: "first", Secret: "s", Trusted: true, RedirectURIs: []string{testRedirectURI}})
+			},
+			"only client-credentials use":  func(b *Builder) { b.WithClient(Client{ID: "machine", Secret: "s", Scopes: []string{"read"}}) },
+			"a custom consent page is set": func(b *Builder) { b.WithConsentPage(func(http.ResponseWriter, *http.Request, ConsentRequest) {}) },
+		} {
+			p := build(mod)
+			err := initPlugin(p)
+			require.Error(t, err, name)
+			assert.Equal(t, codes.FailedPrecondition, errors.Code(err), name)
+			assert.Empty(t, p.consentSigningKey(), "%s: no key may be left in place", name)
+			for _, want := range []string{
+				"OAuth consent signing key is not set",
+				"oauth.consentSigningKey", "PF__OAUTH__CONSENT_SIGNING_KEY", "oauth.WithConsentSigningKey",
+				"server.csrfSigningKey", "PF__SERVER__CSRF_SIGNING_KEY", "prefab.WithCSRFSigningKey",
+				"prefab.WithEphemeralSigningKeys()", "server.ephemeralSigningKeys",
+			} {
+				assert.Contains(t, err.Error(), want, name)
+			}
+		}
+	})
+
+	t.Run("with the development opt-in a random key is used on a loopback address", func(t *testing.T) {
+		unsetConfig(t, "oauth.consentSigningKey")
+		setConfig(t, "server.ephemeralSigningKeys", "true")
+		setConfig(t, "address", "http://localhost:8000")
 		p1, p2 := build(nil), build(nil)
 		require.NoError(t, initPlugin(p1))
 		require.NoError(t, initPlugin(p2))
 		assert.Len(t, p1.consentSigningKey(), 32)
 		assert.NotEqual(t, p1.consentSigningKey(), p2.consentSigningKey(), "random per plugin, never a fixed key")
+	})
+
+	t.Run("the development opt-in is refused on an address that is not loopback", func(t *testing.T) {
+		unsetConfig(t, "oauth.consentSigningKey")
+		setConfig(t, "server.ephemeralSigningKeys", "true")
+		setConfig(t, "address", "https://auth.example.com")
+		p := build(nil)
+		err := initPlugin(p)
+		require.Error(t, err)
+		assert.Empty(t, p.consentSigningKey())
+		for _, want := range []string{
+			"not a loopback address", "oauth.consentSigningKey", "oauth.WithConsentSigningKey",
+			"server.csrfSigningKey", "prefab.WithCSRFSigningKey",
+		} {
+			assert.Contains(t, err.Error(), want)
+		}
+	})
+
+	t.Run("a supplied key is enough without the opt-in, on any address", func(t *testing.T) {
+		unsetConfig(t, "oauth.consentSigningKey")
+		setConfig(t, "server.ephemeralSigningKeys", "false")
+		setConfig(t, "address", "https://auth.example.com")
+		p := build(func(b *Builder) { b.WithConsentSigningKey(testConsentKey) })
+		require.NoError(t, initPlugin(p))
+		assert.Equal(t, deriveConsentKey(testConsentKey), p.consentSigningKey())
+
+		// unsetConfig above removes the key again when the test ends.
+		require.NoError(t, prefab.Config.Set(consentSigningKeyConfig, "consent key from the configuration 123"))
+		p = build(nil)
+		require.NoError(t, initPlugin(p))
+		assert.Equal(t, deriveConsentKey([]byte("consent key from the configuration 123")), p.consentSigningKey())
 	})
 }
 
@@ -1449,7 +1515,7 @@ func TestInit_Issuer(t *testing.T) {
 	t.Run("falls back to the configured address", func(t *testing.T) {
 		setConfig(t, "oauth.issuer", "")
 		setConfig(t, "address", "https://svc.example.com/")
-		p := NewBuilder().Build()
+		p := NewBuilder().WithConsentSigningKey(testConsentKey).Build()
 		require.NoError(t, initPlugin(p))
 		assert.Equal(t, "https://svc.example.com", p.issuer)
 	})
@@ -1457,7 +1523,7 @@ func TestInit_Issuer(t *testing.T) {
 	t.Run("oauth.issuer wins over address", func(t *testing.T) {
 		setConfig(t, "oauth.issuer", "https://auth.example.com")
 		setConfig(t, "address", "https://svc.example.com")
-		p := NewBuilder().Build()
+		p := NewBuilder().WithConsentSigningKey(testConsentKey).Build()
 		require.NoError(t, initPlugin(p))
 		assert.Equal(t, "https://auth.example.com", p.issuer)
 	})
@@ -1490,7 +1556,7 @@ func TestIssuer_IgnoresRequestHeaders(t *testing.T) {
 
 	for name, p := range map[string]*OAuthPlugin{
 		"WithIssuer":       authorizeTestPlugin(nil, nil),
-		"address fallback": NewBuilder().WithClient(Client{ID: "web", Secret: "web-secret"}).Build(),
+		"address fallback": NewBuilder().WithClient(Client{ID: "web", Secret: "web-secret"}).WithConsentSigningKey(testConsentKey).Build(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, initPlugin(p))

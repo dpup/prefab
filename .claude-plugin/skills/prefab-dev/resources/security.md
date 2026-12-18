@@ -158,6 +158,11 @@ Generate each value once and keep it in a secret store.
 
 - `auth.signingKey` is required whenever `auth.Plugin()` is registered, and
   `auth.magiclink.signingKey` whenever `magiclink.Plugin()` is.
+- The OAuth server plugin (`oauth.NewBuilder()`) needs a consent signing key:
+  `oauth.consentSigningKey` (`PF__OAUTH__CONSENT_SIGNING_KEY`),
+  `oauth.WithConsentSigningKey`, or `server.csrfSigningKey`, from which it is
+  derived. With none of them the server does not start, even if no client is
+  ever asked for consent.
 - `server.csrfSigningKey` may be left unset. Signed CSRF tokens are then
   disabled (`/api/meta/config` returns an empty token, a warning is logged at
   startup) and requests must send the `X-CSRF-Protection` header. Plain form

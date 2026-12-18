@@ -29,6 +29,11 @@
 // protected against CSRF and bound to the exact request shown. Use
 // WithConsentPage to render the page yourself.
 //
+// Consent forms are authenticated with a signing key, which the server
+// requires at startup whether or not any client is ever asked: set
+// WithConsentSigningKey or "oauth.consentSigningKey", or the server's CSRF
+// signing key, from which one is derived. See WithConsentSigningKey.
+//
 // The endpoint is for an interactive browser session. A request that carries
 // an Authorization header (an OAuth access token, an identity token sent as
 // a bearer, an API key) or a delegated identity is refused: holding a token
@@ -89,7 +94,7 @@ func init() {
 		prefab.ConfigKeyInfo{
 			Key: "oauth.consentSigningKey",
 			Description: "Key that authenticates OAuth consent forms; share it between instances. " +
-				"Defaults to a key derived from the server's CSRF signing key",
+				"Defaults to a key derived from the server's CSRF signing key; the server does not start with neither",
 			Type: "string",
 		},
 		prefab.ConfigKeyInfo{
