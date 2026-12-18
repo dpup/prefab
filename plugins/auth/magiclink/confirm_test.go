@@ -521,10 +521,10 @@ func TestConfirm_invalidRequests(t *testing.T) {
 	ctx := confirmCtx(t, bl)
 	link, err := p.generateToken("user@example.com")
 	require.NoError(t, err)
-	other := Plugin(WithSigningKey([]byte("1f3a5c7e9b2d4f6081a3c5e7f9b1d3052c4e6a8f0b2d4c6e")), WithExpiration(time.Minute))
+	other := withOptionKeys(Plugin(WithSigningKey([]byte("1f3a5c7e9b2d4f6081a3c5e7f9b1d3052c4e6a8f0b2d4c6e")), WithExpiration(time.Minute)))
 	forged, err := other.generateToken("victim@example.com")
 	require.NoError(t, err)
-	expired, err := Plugin(WithSigningKey(testStrongKey), WithExpiration(-time.Minute)).generateToken("user@example.com")
+	expired, err := withOptionKeys(Plugin(WithSigningKey(testStrongKey), WithExpiration(-time.Minute))).generateToken("user@example.com")
 	require.NoError(t, err)
 
 	tests := []struct {

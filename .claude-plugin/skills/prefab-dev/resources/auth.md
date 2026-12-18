@@ -20,7 +20,10 @@ s := prefab.New(
 The auth plugin needs a signing key and the server will not start without one.
 Supply at least 32 random bytes (`openssl rand -hex 32`) as
 `PF__AUTH__SIGNING_KEY`; for local development and tests add
-`prefab.WithEphemeralSigningKeys()` to `prefab.New(...)` instead.
+`prefab.WithEphemeralSigningKeys()` to `prefab.New(...)` instead. To change the
+key later without signing users out, list two keys in
+`PF__AUTH__SIGNING_KEYS` (plural; the first signs, both verify): see
+"Rotating a Signing Key" in the security resource.
 
 Configure via YAML:
 ```yaml

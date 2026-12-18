@@ -91,8 +91,9 @@ type Server struct {
 	// Context that is propagated to gateway handlers.
 	baseContext context.Context
 
-	// The key the server signs CSRF tokens with, see CSRFSigningKeyFromContext.
-	csrfSigningKey []byte
+	// The keys the server signs and verifies CSRF tokens with, see
+	// CSRFSigningKeysFromContext. The first signs.
+	csrfSigningKeys [][]byte
 
 	// Handles original request and multiplexes to grpcServer or httpMux.
 	httpServer *http.Server
@@ -486,10 +487,38 @@ func (s *Server) GRPCServiceInfo() map[string]grpc.ServiceInfo {
 // a key that was set through the option. Never sign with the returned key
 // directly: derive a purpose-specific key from it (for example an HMAC of a
 // fixed label), so that tokens of different kinds are not interchangeable.
+//
+// When several keys are configured (WithCSRFSigningKeys) this is the first
+// one, the key that signs. A plugin that verifies what it signed earlier
+// should use CSRFSigningKeysFromContext, so that it keeps accepting what was
+// signed before the key was rotated.
 func CSRFSigningKeyFromContext(ctx context.Context) []byte {
-	s, ok := ServerFromContext(ctx)
-	if !ok || len(s.csrfSigningKey) == 0 {
+	keys := CSRFSigningKeysFromContext(ctx)
+	if len(keys) == 0 {
 		return nil
 	}
-	return append([]byte(nil), s.csrfSigningKey...)
+	return keys[0]
+}
+
+// CSRFSigningKeysFromContext returns every key the server accepts CSRF
+// tokens for, in order: the first is the key it signs with, the rest are
+// keys that are being rotated out and still verify. It returns nil when ctx
+// does not come from a server (the context passed to a plugin's Init does,
+// as do request contexts) or the server has no CSRF signing key. The result
+// is a copy.
+//
+// Like CSRFSigningKeyFromContext it exists so that a plugin can derive keys
+// of its own at Init: derive one from each key, sign with the first and
+// verify with all of them, and the plugin's tokens survive a rotation of the
+// CSRF key. Never sign with the returned keys directly.
+func CSRFSigningKeysFromContext(ctx context.Context) [][]byte {
+	s, ok := ServerFromContext(ctx)
+	if !ok || len(s.csrfSigningKeys) == 0 {
+		return nil
+	}
+	keys := make([][]byte, len(s.csrfSigningKeys))
+	for i, key := range s.csrfSigningKeys {
+		keys[i] = append([]byte(nil), key...)
+	}
+	return keys
 }

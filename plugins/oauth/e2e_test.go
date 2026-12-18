@@ -2,6 +2,8 @@ package oauth_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -497,6 +499,45 @@ func TestE2E_ConsentKeyFollowsWithCSRFSigningKey(t *testing.T) {
 	resp, body = sameKey.do(t, browser, http.MethodPost, "/oauth/authorize", form(), nil)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "an instance with the same CSRF key must accept the form: %s", body)
 	assert.Contains(t, resp.Header.Get("Location"), "code=")
+}
+
+// When the consent key is derived from the CSRF key and the CSRF key is being
+// rotated, a consent key is derived from each CSRF key: forms from before
+// the rotation are accepted for as long as the old CSRF key is listed.
+func TestE2E_ConsentKeyFollowsCSRFKeyRotation(t *testing.T) {
+	random := func() string {
+		b := make([]byte, 32)
+		_, err := rand.Read(b)
+		require.NoError(t, err)
+		return hex.EncodeToString(b)
+	}
+	oldKey, newKey := random(), random()
+	before := startE2E(t, prefab.WithCSRFSigningKey(oldKey))
+	rotating := startE2E(t, prefab.WithCSRFSigningKeys(newKey, oldKey))
+	rotated := startE2E(t, prefab.WithCSRFSigningKeys(newKey))
+
+	browser := before.browser(t)
+	form := func(from *e2eServer) url.Values {
+		resp, page := from.do(t, browser, http.MethodGet, "/oauth/authorize?"+e2eAuthorizeQuery("third", "read").Encode(), nil, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, page)
+		f := e2eConsentForm(page)
+		require.NotNil(t, f)
+		f.Set(oauth.ConsentDecisionField, oauth.ConsentApprove)
+		return f
+	}
+
+	resp, body := rotating.do(t, browser, http.MethodPost, "/oauth/authorize", form(before), nil)
+	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "the old CSRF key is still listed: %s", body)
+	assert.Contains(t, resp.Header.Get("Location"), "code=")
+
+	resp, body = rotated.do(t, browser, http.MethodPost, "/oauth/authorize", form(rotating), nil)
+	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "signed with the new key: %s", body)
+	assert.Contains(t, resp.Header.Get("Location"), "code=")
+
+	resp, body = rotated.do(t, browser, http.MethodPost, "/oauth/authorize", form(before), nil)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "the old CSRF key has been removed: ask again")
+	assert.NotNil(t, e2eConsentForm(body))
+	assert.Empty(t, resp.Header.Get("Location"))
 }
 
 // The authorization endpoint refuses credentials in the Authorization header.

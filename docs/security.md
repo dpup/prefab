@@ -554,6 +554,12 @@ export PF__SERVER__CSRF_SIGNING_KEY="$(openssl rand -hex 32)"
 (Generate the values once and store them. A new key on every start logs
 everyone out.)
 
+Each of these keys, and the OAuth consent key, also has a **list form** under
+a config key of its own (`auth.signingKeys`, with an S), of which the first
+key signs and all verify. That is how a key is replaced without invalidating
+what the previous one signed: see
+[Rotating a signing key](#rotating-a-signing-key).
+
 **The server refuses to start** when a key it needs is unusable. There is no
 built-in key and no silent fallback:
 
@@ -628,6 +634,177 @@ tokens are disabled rather than signed with a generated key (see
 The exception is a server with the oauth plugin and no consent key of its own,
 which must set the CSRF key or `oauth.consentSigningKey`.
 
+### Rotating a signing key
+
+A signing key can be replaced without signing users out, breaking the magic
+links in their inboxes or rejecting the consent pages they have open. (CSRF
+tokens are the exception: browsers that hold a token from the old key lose it
+at the last step, see below.) Each key has a list form: **the first key
+signs, every key in the list verifies.**
+
+| Key | List config key | Environment (comma-separated) | Option |
+| --- | --- | --- | --- |
+| Identity tokens | `auth.signingKeys` | `PF__AUTH__SIGNING_KEYS` | `auth.WithSigningKeys(new, old)` |
+| Magic links | `auth.magiclink.signingKeys` | `PF__AUTH__MAGICLINK__SIGNING_KEYS` | `magiclink.WithSigningKeys(new, old)` |
+| CSRF tokens | `server.csrfSigningKeys` | `PF__SERVER__CSRF_SIGNING_KEYS` | `prefab.WithCSRFSigningKeys(new, old)` |
+| OAuth consent forms | `oauth.consentSigningKeys` | `PF__OAUTH__CONSENT_SIGNING_KEYS` | `WithConsentSigningKeys(new, old)` on the OAuth builder |
+
+```bash
+# The list form has its own variable, with an S at the end.
+export PF__AUTH__SIGNING_KEYS="5f0c...new,9a1e...old"
+```
+
+```yaml
+auth:
+  signingKeys: # in a file: a list, or the same comma-separated string
+    - 5f0c...new
+    - 9a1e...old
+```
+
+The list has a config key of its own because the existing one,
+`auth.signingKey` / `PF__AUTH__SIGNING_KEY`, is and stays exactly one key:
+
+- A comma in it is part of the key, as it always was. If the value looks like
+  `<key>,<key>` (every comma-separated part would be a valid key by itself)
+  the server logs a warning at startup that it is being used as one key, and
+  names the plural variable. It never logs the key.
+- A YAML list under it is a startup error that names the plural key. v0.7.0
+  would have started with such a value, using its text form (`[5f0c... 9a1e...]`)
+  as the key, which is why the list form could not share the name.
+- Set one of the two forms, not both: with both set the server does not start,
+  because it would not be clear which key signs.
+
+Keys in the comma-separated form cannot contain a comma or leading or trailing
+whitespace (hex and base64 keys never do).
+
+**The procedure.** Three deployments, in this order:
+
+1. **Add the new key after the current one** (`old,new`), moving the value
+   from the singular variable to the plural one, and deploy that to every
+   instance. Nothing changes yet: the old key still signs. Every instance can
+   now verify the new key.
+2. **Move the new key to the front** (`new,old`) and deploy. New tokens are
+   signed with the new key; tokens signed with the old key are still accepted.
+3. **Remove the old key** (`new`, in either variable) once nothing signed with
+   it is still in use, and deploy.
+
+How long to wait before step 3:
+
+| Key | Wait for | Because |
+| --- | --- | --- |
+| Identity tokens | `auth.expiration` (24h by default), or the longer of that and `auth.delegation.expiration` | a session lasts as long as its token |
+| Magic links | `auth.magiclink.expiration` | a link is good until it expires |
+| OAuth consent forms | about 10 minutes | a consent form's lifetime |
+| CSRF tokens | waiting does not help browsers that stay active; see below | a token is kept, and its cookie extended, for as long as its key is listed |
+
+**CSRF tokens do not migrate.** A browser keeps the token it has: every load
+of `/api/meta/config` sends the same token back and extends its cookie by 6
+hours, as long as some listed key verifies it. So a browser that got its
+token from the old key and keeps using the application still holds that token
+at step 3, however long you wait. When the old key is removed, **each such
+browser has one failed form post** (the request is refused with a CSRF error;
+nothing is accepted that should not be), and gets a new token the next time it
+loads `/api/meta/config`. Browsers that were idle for more than 6 hours, and
+browsers that first arrived during step 2, are unaffected, as are requests
+that use the `X-CSRF-Protection` header and no token. Applications whose
+forms cannot tolerate that should reload the token before submitting, or
+retry once after fetching a new one.
+
+**Why the order matters.** With more than one instance, a deployment is never
+instantaneous: for a while some instances run the old configuration and some
+the new. If the new key went straight to the front, the instances already
+deployed would sign tokens that the others cannot verify yet, and users would
+be signed out, or see CSRF failures, at random depending on which instance
+answered. Step 1 exists so that every instance can verify the new key before
+any instance signs with it. Step 3 is separate from step 2 for the mirror
+reason: remove the old key too early and whatever it signed stops working.
+With a single instance, steps 1 and 2 can be one deployment.
+
+A rotation in response to a **leaked key** is different: the point is that
+what the old key signed must stop working. Replace the key outright (the new
+key alone, no list) and accept that every user signs in again. A stolen
+*token* does not need a new key: revoke it (logout, or `auth.Block` with its
+session ID).
+
+**What is checked at startup.** Every key in a list goes through the same
+validation as a single key (see above). In addition the server does not start
+when a list is empty, has an empty entry, lists the same key twice, or has
+more than 8 keys (`prefab.MaxSigningKeys`; a rotation needs two). An empty
+item in the comma-separated form (`"$NEW,$OLD"` with `NEW` unset) is refused,
+not skipped: skipping it would quietly make the old key the signing key. No
+magic-link key may be an identity token key, in any position of either list.
+With [ephemeral keys](#ephemeral-keys-for-development-and-tests) a key that is
+not set is still replaced by one random key.
+
+**Upgrade every instance before configuring a list, and before rolling
+back, put the key back in the singular variable.** v0.7.0 does not know the
+plural keys and ignores them. Tokens themselves are compatible in both
+directions, so upgrading with the key you already have (in the singular
+variable) is safe to do instance by instance. What a v0.7.0 instance does
+when only the plural key is set, for example after a rollback in the middle
+of a rotation:
+
+| Key | v0.7.0 with only the plural key set |
+| --- | --- |
+| `auth.signingKeys` | does not start: "the identity token signing key is not set" |
+| `auth.magiclink.signingKeys` | does not start: "the magic-link signing key is not set" |
+| `server.csrfSigningKeys` | starts **without a CSRF key**: signed CSRF tokens are disabled (a startup warning says so), `/api/meta/config` returns no token and form posts that rely on one are refused; requests with the `X-CSRF-Protection` header keep working |
+| `oauth.consentSigningKeys` | with `server.csrfSigningKey` set, starts and derives the consent key from that, so consent pages rendered by other instances are shown again instead of being accepted; with no CSRF key either, does not start |
+
+None of these accepts anything it should not, and the two keys that protect
+sessions fail at startup, where a deploy notices. (With the development-only
+`server.ephemeralSigningKeys` opt-in, v0.7.0 generates random keys instead.)
+To roll back cleanly, set each singular variable to the key that currently
+signs (the first of the list) before deploying v0.7.0; tokens signed with the
+other key then fail on those instances, as they would after step 3.
+
+**Key IDs.** Identity tokens and magic-link tokens name the key that signed
+them in the JWT `kid` header. The ID is the first 8 bytes of
+`HMAC-SHA256(key, "prefab/signing-key-id/v1")`, base64url encoded. It is
+derived from the key, so there is nothing to configure and every instance
+computes the same one, and it is the output of a keyed function, so it tells
+someone without the key no more than a token's own signature does. It is not
+secret: it is in every token, and shows that two tokens were signed with the
+same key. The `kid` is a hint for choosing the key, never a reason to accept
+a token. When a token is verified:
+
+- a `kid` that is the ID of a configured key selects that key, and the token
+  is checked against it and no other: a token whose `kid` names one
+  configured key but that was signed with another is refused;
+- a token without a `kid` (issued by v0.7.0 or earlier) is checked against
+  each configured key in turn;
+- so is a token whose `kid` prefab did not derive, or that is not a string.
+  An application that signs tokens itself with `auth.SigningKeyFromContext`
+  and a library that sets its own `kid` was accepted by v0.7.0, and still is.
+  A token that names a key that has since been removed fails like any token
+  with an invalid signature, because no configured key verifies it;
+- HS256 remains the only algorithm accepted, and every check on the claims
+  (expiry, issuer, audience, token type, `sub`, `jti`, revocation) applies
+  whichever key verified the token.
+
+CSRF tokens and consent forms have no header to carry an ID and keep their
+v0.7.0 format; they are checked against each configured key. Either way,
+verifying costs at most one HMAC per configured key, and there are at most 8.
+
+**Code that handles the keys itself.** `auth.SigningKeyFromContext` and
+`prefab.CSRFSigningKeyFromContext` return the first key, the one that signs.
+Code that verifies should accept every listed key: use
+`auth.ParseIdentityToken` for identity tokens, and for CSRF tokens
+`prefab.VerifyCSRFWithKeys` / `prefab.VerifyCSRFTokenWithKeys` with
+`prefab.CSRFSigningKeysFromContext(ctx)`. A handler that sets the CSRF cookie
+itself should call
+`prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))`.
+`prefab.SendCSRFToken(ctx, key)` still works: it keeps the browser's token
+when the given key or any of the server's keys verifies it, and replaces a
+token that none of them verifies (v0.7.0 sent any cookie value back as it
+was).
+
+Plugins that sign with their own keys can offer the same: read the key with
+`prefab.ConfigSigningKeys`, validate it with `prefab.ResolveSigningKeys`, sign
+with the first key and verify with all of them. A plugin that derives its key
+from the CSRF key should derive one from each of
+`prefab.CSRFSigningKeysFromContext(ctx)`.
+
 ### Ephemeral keys for development and tests
 
 For local development and tests, opt in to random per-process keys with one
@@ -666,7 +843,8 @@ examples pass `prefab.WithEphemeralSigningKeys()` in code, and prefab's own
 tests enable it per package.
 
 Plugins that sign with their own keys should call `prefab.ResolveSigningKey`
-from `Init`, which applies the same rules and honors the opt-in.
+(or `prefab.ResolveSigningKeys`, for a key that can be rotated) from `Init`,
+which applies the same rules and honors the opt-in.
 
 In tests that call handlers without a server, `auth.WithSigningKeyForTest(ctx)`
 (also applied by `auth.WithIdentityForTest` and
@@ -1098,7 +1276,9 @@ unreleased changes marked as such in the table, built with the Go toolchain in
 | The negotiated TLS version and key exchange group are reported for connections prefab terminates: `tls.version` and `tls.group` on the request log, and `prefab.TLSInfoFromContext` | Unreleased, planned for 0.8.0 |
 | TLS 1.3 is the default minimum for TLS prefab terminates; TLS 1.2 is an opt-in (`server.tls.minVersion: "1.2"`, `prefab.WithTLSMinVersion(tls.VersionTLS12)`) | Unreleased, planned for 0.8.0 |
 | HS256 stays the default for identity tokens | Decided, see below |
-| Opt-in asymmetric signing behind a signer/verifier interface, with a post-quantum algorithm as the target | Future work, not scheduled |
+| Signing key rotation: every signing key has a list form (the first key signs, all verify), and identity and magic-link tokens carry a `kid` (see [Rotating a signing key](#rotating-a-signing-key)) | Unreleased, planned for 0.8.0 |
+| Signer/verifier interface for identity tokens (`auth.TokenSigner`, `auth.WithTokenSigner`), with HS256 as the default implementation | Unreleased, planned for 0.8.0 |
+| Opt-in asymmetric signing as an implementation of that interface, with a post-quantum algorithm as the target | Future work, not scheduled |
 
 Related hardening that shipped in 0.7.0 outside the issue's list:
 
@@ -1109,7 +1289,7 @@ Related hardening that shipped in 0.7.0 outside the issue's list:
   `auth.WithAudience`; the default is the server `address`) and must carry
   `sub` and `jti`. Magic-link tokens carry the JWT type `magiclink+jwt`, so the
   two kinds of token cannot stand in for each other, and the magiclink plugin
-  refuses to start when its key is the same as `auth.signingKey`.
+  refuses to start when one of its keys is also an identity token key.
 - Tokens are revocable out of the box: the auth plugin always has a blocklist
   (in memory unless a storage plugin or `auth.WithBlocklist` supplies a shared
   one), and logout fails rather than reporting success when a token could not
@@ -1195,13 +1375,25 @@ Related hardening that shipped in 0.7.0 outside the issue's list:
   issue them. Services that share a key should each set their own
   `auth.audience`, so that a token issued for one is not accepted by another.
 
+- **Identity tokens are signed and verified through an interface,
+  `auth.TokenSigner`.** The default implementation is HS256 over the keys in
+  `auth.signingKey`; `auth.WithTokenSigner` supplies another, for a key held
+  in a KMS or, later, another algorithm. The interface covers the signature
+  and nothing else: it turns claims into a compact JWT and a presented JWT
+  back into claims, choosing the algorithm and key from its own configuration.
+  Expiry, issuer, audience, token type, `sub`, `jti`, `auth_time`, the
+  delegation claims and revocation are checked by prefab after the signer
+  returns, whatever the implementation, so replacing the signer cannot switch
+  any of them off. Prefab ships no asymmetric implementation.
+
 ### Future work
 
-None of the following is scheduled or implemented in 0.7.0.
+None of the following is scheduled or implemented.
 
 - **Opt-in asymmetric signing**, for third parties to verify tokens without
-  the shared key. It will sit behind a signer/verifier interface rather than a
-  second hardcoded algorithm. The long-term target is ML-DSA (FIPS 204), or a
+  the shared key. The seam for it exists (`auth.TokenSigner`, above), so it
+  will be an implementation of that interface rather than a second hardcoded
+  algorithm. The long-term target is ML-DSA (FIPS 204), or a
   hybrid of a classical and a post-quantum signature during the transition;
   RS256 and ES256 would be interim choices at most and never the default. Go
   1.26 has no public ML-DSA package (`crypto/mldsa` is new in Go 1.27, per its
@@ -1210,9 +1402,10 @@ None of the following is scheduled or implemented in 0.7.0.
 - **Post-quantum certificates.** Nothing for prefab to implement: it follows
   from moving the `go` directive to a release whose `crypto/tls` supports
   ML-DSA and from certificate authorities issuing such certificates.
-- **Signing key rotation.** Each signing key is a single value: changing
-  `auth.signingKey` signs everyone out, and there is no way to accept tokens
-  signed with a previous key during a rollover.
+- **A stock HS256 signer for applications to wrap.** An application that
+  moves to its own `auth.TokenSigner` cannot yet ask prefab for the default
+  one, to keep verifying the tokens it issued before the switch; changing the
+  signer therefore signs users out, as changing the key once did.
 
 ### What to do now: keep tokens short-lived and revocable
 
@@ -1231,5 +1424,6 @@ however.
   in-memory blocklist a revocation holds only in the process that recorded it
   and is lost when it restarts (a startup warning says so). Register a storage
   plugin on a shared database or pass `auth.WithBlocklist`. The remedy of last
-  resort for a stolen token is still rotating `auth.signingKey`, which signs
-  everyone out.
+  resort for a stolen token is still replacing `auth.signingKey` outright,
+  which signs everyone out; a planned change of key no longer has to (see
+  [Rotating a signing key](#rotating-a-signing-key)).

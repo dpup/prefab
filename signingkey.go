@@ -670,15 +670,19 @@ func (b *builder) checkEphemeralSigningKeysAllowed() error {
 		envVarForConfigKey("auth.magiclink.signingKey"), MinSigningKeyBytes)
 }
 
-// resolveCSRFSigningKey decides which key signs CSRF tokens once all options
-// have been applied. It returns a nil key, and no error, when no key was
-// supplied and ephemeral keys are off: signed CSRF tokens are then disabled
-// (see csrfInterceptor and SendCSRFToken), which is safe because nothing is
-// signed or accepted without a key. ephemeral reports that the key was
-// generated; build logs that once a logger is available.
-func (b *builder) resolveCSRFSigningKey() (key []byte, ephemeral bool, err error) {
+// resolveCSRFSigningKeys decides which keys sign and verify CSRF tokens once
+// all options have been applied: the first signs, every one verifies. It
+// returns no keys, and no error, when none was supplied and ephemeral keys
+// are off: signed CSRF tokens are then disabled (see csrfInterceptor and
+// SendCSRFToken), which is safe because nothing is signed or accepted without
+// a key. ephemeral reports that the key was generated; build logs that once a
+// logger is available.
+func (b *builder) resolveCSRFSigningKeys() (keys [][]byte, ephemeral bool, err error) {
 	if err := b.checkEphemeralSigningKeysAllowed(); err != nil {
 		return nil, false, err
+	}
+	if b.csrfSigningKeysErr != nil {
+		return nil, false, b.csrfSigningKeysErr
 	}
 	if !b.csrfSigningKeySet && !b.ephemeralSigningKeys {
 		return nil, false, nil
@@ -687,5 +691,5 @@ func (b *builder) resolveCSRFSigningKey() (key []byte, ephemeral bool, err error
 	if b.ephemeralSigningKeys {
 		ctx = ContextWithEphemeralSigningKeys(ctx)
 	}
-	return resolveSigningKey(ctx, csrfSigningKeySpec, b.csrfSigningKey, b.csrfSigningKeySet)
+	return resolveSigningKeys(ctx, csrfSigningKeySpec, b.csrfSigningKeys, b.csrfSigningKeySet)
 }

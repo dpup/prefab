@@ -331,12 +331,14 @@ The token can also be read from its cookie, which is named `__Host-pf-ct` when
 cookies are Secure (any HTTPS deployment) and `pf-ct` on plain-http localhost.
 Prefer the config endpoint, which works the same in both. If you are using the
 cookie instead of requesting the token from the config endpoint then your server
-code will need to call `prefab.SendCSRFToken(ctx, signingKey)` at somepoint in
-the user journey to ensure the cookie is set. Server code can get the name from
+code will need to call
+`prefab.SendCSRFTokenWithKeys(ctx, prefab.CSRFSigningKeysFromContext(ctx))` at
+some point in the user journey to ensure the cookie is set. Server code can get the name from
 `prefab.CSRFCookieName(ctx)`.
 
 Signed tokens need `server.csrfSigningKey` (`PF__SERVER__CSRF_SIGNING_KEY`, at
-least 32 random bytes). Without it the config endpoint returns no token and only
+least 32 random bytes), or `server.csrfSigningKeys` while the key is being
+[rotated](docs/security.md#rotating-a-signing-key). Without it the config endpoint returns no token and only
 the `X-CSRF-Protection` header passes the check.
 
 Example XHR:

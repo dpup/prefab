@@ -130,12 +130,35 @@ func deriveConsentKey(base []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// consentSigningKey returns the key that authenticates consent forms. It is
-// set by WithConsentSigningKey or resolved in Init. It is nil only when the
-// handler is used without either, in which case consent cannot be asked for
-// and the authorization request fails (see consentDecision).
+// deriveConsentKeys derives a consent key from each base key, in order.
+func deriveConsentKeys(base [][]byte) [][]byte {
+	keys := make([][]byte, len(base))
+	for i, key := range base {
+		keys[i] = deriveConsentKey(key)
+	}
+	return keys
+}
+
+// consentSigningKey returns the key that signs consent forms. It is set by
+// WithConsentSigningKey or resolved in Init. It is nil only when the handler
+// is used without either, in which case consent cannot be asked for and the
+// authorization request fails (see consentDecision).
 func (p *OAuthPlugin) consentSigningKey() []byte {
 	return p.consentKey
+}
+
+// consentVerifyingKeys returns every key a consent form or consent cookie
+// may have been signed with: the signing key first, then any key that is
+// being rotated out. It is empty exactly when consentSigningKey is nil.
+func (p *OAuthPlugin) consentVerifyingKeys() [][]byte {
+	if len(p.consentKey) == 0 {
+		return nil
+	}
+	if len(p.consentVerifyKeys) == 0 || !hmac.Equal(p.consentVerifyKeys[0], p.consentKey) {
+		// The handler is in use without Init, with WithConsentSigningKey.
+		return [][]byte{p.consentKey}
+	}
+	return p.consentVerifyKeys
 }
 
 // newConsentFormID returns the random identifier of one rendered consent
@@ -201,6 +224,20 @@ func verifyConsentToken(key []byte, token, nonce, userID string, params authoriz
 	return hmac.Equal([]byte(want), []byte(token))
 }
 
+// verifyConsentTokenAny is verifyConsentToken for a key that is being
+// rotated: the token is accepted if it verifies with any of the keys. The
+// token does not name its key, so each is tried, one HMAC per key, each
+// compared in constant time; an empty key is never tried.
+func verifyConsentTokenAny(keys [][]byte, token, nonce, userID string, params authorizeParams, now time.Time) bool {
+	valid := false
+	for _, key := range keys {
+		if len(key) > 0 && verifyConsentToken(key, token, nonce, userID, params, now) {
+			valid = true
+		}
+	}
+	return valid
+}
+
 // consentNonce returns the nonce from the request's consent cookie, if the
 // cookie is present and was issued by this server.
 func (p *OAuthPlugin) consentNonce(r *http.Request) (string, bool) {
@@ -208,7 +245,7 @@ func (p *OAuthPlugin) consentNonce(r *http.Request) (string, bool) {
 	if err != nil || c.Value == "" {
 		return "", false
 	}
-	if prefab.VerifyCSRFToken(c.Value, p.consentSigningKey()) != nil {
+	if prefab.VerifyCSRFTokenWithKeys(c.Value, p.consentVerifyingKeys()) != nil {
 		return "", false
 	}
 	return c.Value, true
@@ -274,7 +311,7 @@ func (p *OAuthPlugin) consentDecision(w http.ResponseWriter, r *http.Request, cl
 		return consentUnavailable
 	}
 
-	if outcome := p.submittedConsent(w, r, key, client, userID, params); outcome != consentPending {
+	if outcome := p.submittedConsent(w, r, p.consentVerifyingKeys(), client, userID, params); outcome != consentPending {
 		return outcome
 	}
 
@@ -318,7 +355,7 @@ func (p *OAuthPlugin) consentDecision(w http.ResponseWriter, r *http.Request, cl
 // submittedConsent evaluates the decision carried by a consent form POST. It
 // returns consentPending when the request carries no decision that can be
 // accepted, in which case the caller shows the consent page.
-func (p *OAuthPlugin) submittedConsent(w http.ResponseWriter, r *http.Request, key []byte, client *Client, userID string, params authorizeParams) consentOutcome {
+func (p *OAuthPlugin) submittedConsent(w http.ResponseWriter, r *http.Request, keys [][]byte, client *Client, userID string, params authorizeParams) consentOutcome {
 	if r.Method != http.MethodPost {
 		return consentPending
 	}
@@ -331,7 +368,7 @@ func (p *OAuthPlugin) submittedConsent(w http.ResponseWriter, r *http.Request, k
 	}
 	nonce, ok := p.consentNonce(r)
 	valid := ok && len(r.PostForm[ConsentDecisionField]) == 1 && len(r.PostForm[consentTokenField]) == 1 &&
-		verifyConsentToken(key, token, nonce, userID, params, time.Now())
+		verifyConsentTokenAny(keys, token, nonce, userID, params, time.Now())
 	known := decision == ConsentApprove || decision == ConsentDeny
 	// Claim the form last, so that only a submission that would otherwise be
 	// accepted uses it up.

@@ -534,3 +534,11 @@ func TestResolveSigningKeys_warnsAboutACommaSeparatedSingleKey(t *testing.T) {
 		assert.Contains(t, rec.String(), spec.SigningKeysConfigKey())
 	})
 }
+
+// firstCSRFKey returns the key the builder signs CSRF tokens with, or nil.
+func (b *builder) firstCSRFKey() []byte {
+	if len(b.csrfSigningKeys) == 0 {
+		return nil
+	}
+	return b.csrfSigningKeys[0]
+}

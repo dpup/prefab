@@ -28,5 +28,5 @@ func TestCSRFSigningKeyFromContext(t *testing.T) {
 
 	// The caller gets a copy.
 	probe.got[0] = 'X'
-	assert.Equal(t, byte('a'), s.csrfSigningKey[0])
+	assert.Equal(t, byte('a'), s.csrfSigningKeys[0][0])
 }

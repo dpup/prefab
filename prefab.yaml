@@ -105,6 +105,11 @@ auth:
   # Signing key for identity tokens. Required when the auth plugin is used
   # (PF__AUTH__SIGNING_KEY). Must be at least 32 random bytes, e.g.
   # `openssl rand -hex 32`; use a different value for each signing key.
+  # To replace a key without signing everyone out, set `signingKeys` (plural;
+  # PF__AUTH__SIGNING_KEYS, comma-separated) instead: the first key signs, all
+  # of them verify. `signingKey` itself is always a single key. The other
+  # signing keys work the same way; see "Rotating a signing key" in
+  # docs/security.md for the order of the steps.
   # signingKey: <openssl rand -hex 32>
 
   # Origins that a login or logout `redirect_uri` may point at, in addition to

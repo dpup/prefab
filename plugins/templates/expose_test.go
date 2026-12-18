@@ -319,6 +319,18 @@ func TestExposeConfig_RejectsSecretsAndWildcards(t *testing.T) {
 		"server.csrfSigningKey",
 		"auth.google.secret",
 		"email.smtp.password",
+		// The list forms of the signing keys, and the OAuth consent key in
+		// both forms. Refused whether or not the plugin that owns the key is
+		// linked into the binary (the templates tests do not import oauth).
+		"auth.signingKeys",
+		"auth.magiclink.signingKeys",
+		"server.csrfSigningKeys",
+		"oauth.consentSigningKey",
+		"oauth.consentSigningKeys",
+		"auth.signing_keys",
+		"OAUTH.CONSENTSIGNINGKEYS",
+		"oauth.consent_signing_key",
+		"auth.signingKeys.0",
 		// Other spellings of them, and keys beneath them.
 		"AUTH.SIGNINGKEY",
 		"auth.signingkey",
@@ -362,6 +374,25 @@ func TestExposeConfig_RejectsSecretsAndWildcards(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `lists "auth.signingKey", but "auth.signingKey" is registered as a secret config key and is never exposed`)
 		assert.Contains(t, err.Error(), "pass it in the data given to Render")
+	})
+
+	t.Run("a prefix never includes a signing key list or the consent key", func(t *testing.T) {
+		setConfig(t, map[string]any{
+			"auth.signingKeys":           []string{"AA-MUST-NOT-LEAK", "AB-MUST-NOT-LEAK"},
+			"auth.magiclink.signingKeys": []any{"AC-MUST-NOT-LEAK"},
+			"server.csrfSigningKeys":     "AD-MUST-NOT-LEAK,AE-MUST-NOT-LEAK",
+			"oauth.consentSigningKey":    "AF-MUST-NOT-LEAK",
+			"oauth.consentSigningKeys":   []string{"AG-MUST-NOT-LEAK"},
+			"oauth.issuer":               "https://auth.example.com",
+		})
+		p := Plugin(WithExposedConfig("auth", "server", "oauth"))
+		require.NoError(t, p.Load([]string{dir}))
+		cfg := p.exposedConfig()
+		assert.Equal(t, "https://auth.example.com", cfg["oauth.issuer"], "control: the prefix is exposed")
+		for key, value := range cfg {
+			assert.NotContains(t, strings.ToLower(key), "signingkey", key)
+			assert.NotContains(t, fmt.Sprint(value), "MUST-NOT-LEAK", key)
+		}
 	})
 
 	t.Run("a later valid option does not clear the error", func(t *testing.T) {

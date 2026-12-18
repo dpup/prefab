@@ -147,8 +147,10 @@ How an entry is treated depends on whether it names a key or a prefix:
 
 - **Registered secrets are never exposed.** Keys registered with
   `prefab.ConfigKeyInfo{Secret: true}` (prefab does this for `auth.signingKey`,
-  `auth.magiclink.signingKey`, `auth.google.secret`, `email.smtp.password` and
-  `server.csrfSigningKey`; do it for your own credentials) cannot be listed
+  `auth.magiclink.signingKey`, `auth.google.secret`, `email.smtp.password`,
+  `server.csrfSigningKey`, `oauth.consentSigningKey` and the list form of each
+  signing key, such as `auth.signingKeys`; do it for your own credentials)
+  cannot be listed
   (startup error) and are skipped under a prefix.
 - **An exact entry (`auth.expiration`) is exposed as it is**, without any check
   of its name or value. Only list keys whose values may appear in output.
@@ -228,7 +230,7 @@ s := prefab.New(
 )
 ```
 
-A plugin that signs something of its own can base its key on the server's CSRF signing key: `prefab.CSRFSigningKeyFromContext(ctx)`, called with the context `Init` receives, returns the key the server actually uses (set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`), or nil if there is none. Do not sign with it directly; derive a purpose-specific key from it, for example an HMAC of a fixed label.
+A plugin that signs something of its own can base its key on the server's CSRF signing key: `prefab.CSRFSigningKeyFromContext(ctx)`, called with the context `Init` receives, returns the key the server actually uses (set with `prefab.WithCSRFSigningKey` or `server.csrfSigningKey`), or nil if there is none. Do not sign with it directly; derive a purpose-specific key from it, for example an HMAC of a fixed label. When the CSRF key is being rotated there are several: `prefab.CSRFSigningKeysFromContext(ctx)` returns all of them, the signing key first. Derive a key from each, sign with the first and verify with all, and what the plugin signed survives the rotation.
 
 ## Registering Plugin Configuration
 

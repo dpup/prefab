@@ -41,7 +41,7 @@ func redeemCtx(t *testing.T, bl auth.Blocklist) context.Context {
 }
 
 func newLinkPlugin() *MagicLinkPlugin {
-	return Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
+	return withOptionKeys(Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute)))
 }
 
 func TestHandleToken_linkIsSingleUse(t *testing.T) {
@@ -280,7 +280,7 @@ func TestParseToken_rejectsIdentityTokens(t *testing.T) {
 	sharedKey, err := auth.SigningKeyFromContext(ctx)
 	require.NoError(t, err)
 	// Constructed directly, as Init refuses to share the key.
-	p := Plugin(WithSigningKey(sharedKey), WithExpiration(15*time.Minute))
+	p := withOptionKeys(Plugin(WithSigningKey(sharedKey), WithExpiration(15*time.Minute)))
 	bl := auth.NewMemoryBlocklist()
 
 	identity := auth.Identity{Provider: "pwdauth", Subject: "attacker", SessionID: "s1", Email: "victim@example.com", AuthTime: time.Now()}
@@ -337,7 +337,7 @@ func TestMagicLinkToken_isNotAnIdentityToken(t *testing.T) {
 	ctx := serverutil.WithAddress(auth.WithIdentityExtractorsForTest(t.Context()), jwtIssuer)
 	sharedKey, err := auth.SigningKeyFromContext(ctx)
 	require.NoError(t, err)
-	p := Plugin(WithSigningKey(sharedKey), WithExpiration(15*time.Minute))
+	p := withOptionKeys(Plugin(WithSigningKey(sharedKey), WithExpiration(15*time.Minute)))
 
 	link, err := p.generateToken("victim@example.com")
 	require.NoError(t, err)
@@ -378,7 +378,7 @@ func TestMagicLinkPlugin_Init_rejectsSharedSigningKey(t *testing.T) {
 		assert.Contains(t, err.Error(), "auth.magiclink.signingKey must be different from auth.signingKey", name)
 	}
 
-	p = Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute))
+	p = withOptionKeys(Plugin(WithSigningKey(testStrongKey), WithExpiration(15*time.Minute)))
 	require.NoError(t, p.Init(t.Context(), newRegistry("5e7a9c1b3d2f4068b1d3f5a7c9e0b2d4f6a8c0e2b4d6f8a1")))
 }
 

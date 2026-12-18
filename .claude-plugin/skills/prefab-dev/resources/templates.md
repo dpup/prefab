@@ -105,7 +105,8 @@ Rules:
 - **Keys registered as secret are never exposed.** Every credential prefab
   reads is registered with `Secret: true` (`auth.signingKey`,
   `auth.magiclink.signingKey`, `auth.google.secret`, `email.smtp.password`,
-  `server.csrfSigningKey`). Listing one is a startup error; a prefix entry
+  `server.csrfSigningKey`, `oauth.consentSigningKey`, and the list form of
+  each signing key, such as `auth.signingKeys`). Listing one is a startup error; a prefix entry
   skips it. Mark your own credentials the same way:
 
   ```go
